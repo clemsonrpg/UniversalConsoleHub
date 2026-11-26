@@ -6,6 +6,7 @@ use universal_console_hub_lib::adapters::discovery::xex_stfs::{
 };
 use universal_console_hub_lib::adapters::registry::AdapterRegistry;
 use universal_console_hub_lib::application::services::AppServices;
+use universal_console_hub_lib::domain::console_profile::{DataOrigin, EmulatorStatus, SyncTrigger};
 use universal_console_hub_lib::infrastructure::db::manager::DatabaseManager;
 
 /// Builds a strictly synthetic XEX2 header carrying only Execution Info (0x00040006) with a Title ID.
@@ -225,4 +226,215 @@ fn xbox360_scanner_discovers_default_xex_iso_zar_and_god_skips_dash_data_and_sav
     assert_eq!(second.games_added, 0);
     assert_eq!(second.versions_added, 0);
     assert_eq!(second.skipped_existing, 5);
+}
+
+#[test]
+fn syncs_xenia_canary_profiles_saves_stfs_covers_honestly_and_preserves_missing_history() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("xenia_profile.db");
+    let backup_dir = tmp.path().join("backups");
+    let cover_dir = tmp.path().join("covers");
+    let db = DatabaseManager::open(&db_path).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        backup_dir,
+        cover_dir.clone(),
+    );
+
+    let xenia_dir = tmp
+        .path()
+        .join("Área de Trabalho")
+        .join("Xenia Canary Portable");
+    let content_dir = xenia_dir.join("content");
+    let kprofile_dir = content_dir.join("FFFE07D1").join("00010000");
+    let alt_profile_dir = content_dir.join("FFFE07D1").join("00000001");
+    let gpd_dir = kprofile_dir.join("E000000011223344.dir");
+    let nested_save_1 = content_dir
+        .join("E000000011223344")
+        .join("4D5307E6")
+        .join("00000001");
+    let nested_save_2 = content_dir
+        .join("0000000000000000")
+        .join("4D53085B")
+        .join("00000001");
+    let flat_save_3 = content_dir.join("4D530877").join("00000001");
+    let god_game_dir = content_dir
+        .join("0000000000000000")
+        .join("4D53085B")
+        .join("00007000");
+
+    for dir in [
+        &kprofile_dir,
+        &alt_profile_dir,
+        &gpd_dir,
+        &nested_save_1,
+        &nested_save_2,
+        &flat_save_3,
+        &god_game_dir,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let exe_path = xenia_dir.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-xenia-exe").unwrap();
+    fs::write(xenia_dir.join("portable.txt"), b"").unwrap();
+    fs::write(
+        xenia_dir.join("xenia.log"),
+        "i> F8000001 Build: canary_experimental@aabbcc11\n",
+    )
+    .unwrap();
+    fs::write(
+        xenia_dir.join("xenia-canary.config.toml"),
+        "[Profiles]\nlogged_profile_slot_0_xuid = \"E000000011223344\"\n",
+    )
+    .unwrap();
+
+    // Profile 1: opaque/encrypted retail Account bytes (NO decryption keys -> honest fallback label)
+    let prof1_path = kprofile_dir.join("E000000011223344");
+    fs::write(
+        &prof1_path,
+        b"\xDE\xAD\xBE\xEFencrypted-account-placeholder",
+    )
+    .unwrap();
+    fs::write(gpd_dir.join("4D5307E6.gpd"), b"XDBF-synthetic-gpd").unwrap();
+
+    // Profile 2: plaintext CON STFS header with readable display name
+    let prof2_path = alt_profile_dir.join("E0000000AABBCCDD");
+    fs::write(
+        &prof2_path,
+        build_synthetic_stfs(b"CON ", 0x0001_0000, 0xFFFE_07D1, "Spartan 117", None),
+    )
+    .unwrap();
+
+    // 3 real title saves across upstream per-XUID and flat layouts
+    fs::write(nested_save_1.join("checkpoint.sav"), b"save1").unwrap();
+    fs::write(nested_save_2.join("campaign.sav"), b"save2").unwrap();
+    fs::write(flat_save_3.join("slot1.sav"), b"save3").unwrap();
+
+    // GOD package with embedded 1x1 PNG thumbnail inside content/
+    let god_file = god_game_dir.join("1A2B3C4D");
+    fs::write(
+        &god_file,
+        build_synthetic_stfs(
+            b"LIVE",
+            0x0000_7000,
+            0x4D53_085B,
+            "Halo: Reach",
+            Some(&minimal_valid_png()),
+        ),
+    )
+    .unwrap();
+
+    // Configuring emulator automatically triggers sync_console_profile("xbox360", EmulatorConfigured)
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia-canary");
+
+    let overview = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .expect("xbox360 profile overview");
+    assert_eq!(
+        overview.emulator_status.value,
+        Some(EmulatorStatus::Available)
+    );
+    assert_eq!(
+        overview.emulator_version.value.as_deref(),
+        Some("canary_experimental@aabbcc11")
+    );
+    assert_eq!(overview.native_save_count.value, Some(3));
+    assert_eq!(overview.local_users.len(), 2);
+    assert!(overview.local_users.iter().any(|u| {
+        u.native_user_key == "E000000011223344"
+            && u.display_name == "Perfil Xbox 360 (E000000011223344)"
+    }));
+    assert!(overview
+        .local_users
+        .iter()
+        .any(|u| u.native_user_key == "E0000000AABBCCDD" && u.display_name == "Spartan 117"));
+
+    // Trophy readiness MUST honestly describe experimental .gpd status (not claim Xbox 360 has no achievements)
+    assert_eq!(overview.trophy_readiness.origin, DataOrigin::Unavailable);
+    assert!(overview.trophy_readiness.value.is_none());
+    let trophy_note = overview.trophy_readiness.notes.as_deref().unwrap_or("");
+    assert!(
+        trophy_note.contains(".gpd") && trophy_note.contains("Fase 5.1"),
+        "unexpected xbox360 trophy note: {trophy_note}"
+    );
+
+    // Embedded STFS PNG cover MUST have been cached safely inside cover_dir
+    let games = services.list_games_sanitized().expect("list games");
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].title, "Halo: Reach");
+    let cover_path = games[0]
+        .cover_path
+        .as_deref()
+        .expect("embedded STFS PNG cover must be imported into CoverCache");
+    assert!(
+        cover_path.ends_with(".png"),
+        "expected cached .png cover, got {cover_path}"
+    );
+
+    // 2nd sync MUST be 100% idempotent
+    let second_sync = services
+        .console_profile_sync_service()
+        .sync_console_profile("xbox360", SyncTrigger::Manual)
+        .expect("second sync");
+    assert_eq!(second_sync.games_discovered, 0);
+    assert_eq!(second_sync.covers_imported, 0);
+    assert_eq!(second_sync.local_users_detected, 2);
+
+    // Removing files on disk MUST preserve history as `missing_on_disk`
+    fs::remove_file(&god_file).unwrap();
+    fs::remove_file(&prof2_path).unwrap();
+    let after_remove = services
+        .console_profile_sync_service()
+        .sync_console_profile("xbox360", SyncTrigger::Manual)
+        .expect("sync after file removal");
+    assert_eq!(after_remove.versions_marked_missing, 1);
+    assert_eq!(after_remove.local_users_marked_missing, 1);
+
+    let overview_after = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .expect("overview after removal");
+    assert_eq!(overview_after.local_users.len(), 2);
+    assert!(overview_after
+        .local_users
+        .iter()
+        .any(|u| u.native_user_key == "E0000000AABBCCDD"
+            && u.availability_status == "missing_on_disk"));
+}
+
+#[test]
+fn xenia_profile_provider_never_fabricates_users_when_content_dir_is_empty() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("xenia_empty.db");
+    let db = DatabaseManager::open(&db_path).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    let xenia_dir = tmp.path().join("XeniaEmpty");
+    fs::create_dir_all(xenia_dir.join("content")).unwrap();
+    let exe_path = xenia_dir.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-exe").unwrap();
+    fs::write(xenia_dir.join("portable.txt"), b"").unwrap();
+
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure");
+    let overview = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .expect("overview");
+    assert!(
+        overview.local_users.is_empty(),
+        "must NEVER invent Xbox 360 users when content/ has no real profiles"
+    );
+    assert_eq!(overview.native_save_count.value, Some(0));
 }

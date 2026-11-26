@@ -361,6 +361,7 @@ impl ConsoleProfileProvider for Ps3ProfileProvider {
             game_file_path: game_file_path.to_path_buf(),
             icon_path,
             background_path,
+            embedded_icon_bytes: None,
         })
     }
 }

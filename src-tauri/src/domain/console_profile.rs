@@ -194,6 +194,8 @@ pub struct NativeConsoleArtworkCandidate {
     pub game_file_path: PathBuf,
     pub icon_path: Option<PathBuf>,
     pub background_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_icon_bytes: Option<Vec<u8>>,
 }
 
 /// Read-only snapshot collected by a platform-specific `ConsoleProfileProvider`.

@@ -1,4 +1,5 @@
 pub mod ps3_profile;
+pub mod xenia_canary_profile;
 
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use crate::domain::console_profile::{
 use crate::infrastructure::system::security::SecurityManager;
 
 pub use ps3_profile::Ps3ProfileProvider;
+pub use xenia_canary_profile::XeniaCanaryProfileProvider;
 
 /// Honest platform-aware fallback provider for Phase 5 consoles prior to their
 /// dedicated platform readers. Never fabricates users, firmware, or native trophies.
@@ -114,11 +116,7 @@ pub fn profile_provider_for_console(console_slug: &str) -> Box<dyn ConsoleProfil
         "ps2" => Box::new(GenericPlatformProfileProvider::new("ps2", "pcsx2", false)),
         "wii" => Box::new(GenericPlatformProfileProvider::new("wii", "dolphin", false)),
         "xbox" => Box::new(GenericPlatformProfileProvider::new("xbox", "xemu", false)),
-        "xbox360" => Box::new(GenericPlatformProfileProvider::new(
-            "xbox360",
-            "xenia_canary",
-            true,
-        )),
+        "xbox360" => Box::new(XeniaCanaryProfileProvider::new()),
         "ps4" => Box::new(GenericPlatformProfileProvider::new("ps4", "shadps4", true)),
         _ => Box::new(GenericPlatformProfileProvider::new(
             "unknown", "unknown", false,

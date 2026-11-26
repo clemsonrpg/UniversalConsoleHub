@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::domain::error::DomainError;
 
 use super::security::SecurityManager;
@@ -99,6 +101,65 @@ impl CoverCache {
             fs::copy(&valid_src, &tmp_dest).map_err(|e| {
                 DomainError::Io(format!(
                     "failed to copy cover image into cache '{}': {e}",
+                    tmp_dest.display()
+                ))
+            })?;
+            if let Err(err) = fs::rename(&tmp_dest, &destination) {
+                let _ = fs::remove_file(&tmp_dest);
+                if !destination.is_file() {
+                    return Err(DomainError::Io(format!(
+                        "failed to finalize cached cover '{}': {err}",
+                        destination.display()
+                    )));
+                }
+            }
+        }
+
+        Self::validate_authorized_cover_path(&destination, cache_dir)
+    }
+
+    /// Validates raw image bytes (e.g., an embedded STFS/GOD PNG thumbnail) by real magic bytes,
+    /// size (<= 10 MB), and SHA-256, storing deduplicated strictly inside `cache_dir`.
+    pub fn import_image_bytes(bytes: &[u8], cache_dir: &Path) -> Result<PathBuf, DomainError> {
+        let size = bytes.len() as u64;
+        if size == 0 {
+            return Err(DomainError::Validation(
+                "cover image bytes cannot be empty".to_string(),
+            ));
+        }
+        if size > MAX_COVER_BYTES {
+            return Err(DomainError::Validation(format!(
+                "cover image exceeds maximum allowed size of {} bytes (got {} bytes)",
+                MAX_COVER_BYTES, size
+            )));
+        }
+        let ext = Self::detect_image_extension(bytes).ok_or_else(|| {
+            DomainError::Validation(
+                "unsupported or spoofed image format (only genuine PNG, JPEG, or WebP bytes are accepted)"
+                    .to_string(),
+            )
+        })?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = format!("{:x}", hasher.finalize());
+
+        fs::create_dir_all(cache_dir).map_err(|e| {
+            DomainError::Io(format!(
+                "failed to create cover cache directory '{}': {e}",
+                cache_dir.display()
+            ))
+        })?;
+
+        let file_name = format!("{sha256}.{ext}");
+        let destination = SecurityManager::ensure_within_base(cache_dir, Path::new(&file_name))?;
+
+        if !destination.is_file() {
+            let tmp_name = format!("{sha256}.{ext}.tmp");
+            let tmp_dest = SecurityManager::ensure_within_base(cache_dir, Path::new(&tmp_name))?;
+            fs::write(&tmp_dest, bytes).map_err(|e| {
+                DomainError::Io(format!(
+                    "failed to write embedded cover image into cache '{}': {e}",
                     tmp_dest.display()
                 ))
             })?;

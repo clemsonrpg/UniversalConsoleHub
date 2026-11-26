@@ -225,9 +225,19 @@ impl ConsoleProfileSyncService {
                 });
                 if !existing_cover_valid && games_with_cover_checked.insert(ver.game_id.clone()) {
                     if let Some(art) = provider.find_native_artwork_for_game(file_path) {
-                        let chosen_art = art.icon_path.or(art.background_path);
-                        if let Some(src_art) = chosen_art {
-                            match CoverCache::import_local_image(&src_art, &self.cover_cache_dir) {
+                        let import_result =
+                            if let Some(src_art) = art.icon_path.or(art.background_path) {
+                                Some(CoverCache::import_local_image(
+                                    &src_art,
+                                    &self.cover_cache_dir,
+                                ))
+                            } else {
+                                art.embedded_icon_bytes.as_deref().map(|bytes| {
+                                    CoverCache::import_image_bytes(bytes, &self.cover_cache_dir)
+                                })
+                            };
+                        if let Some(result) = import_result {
+                            match result {
                                 Ok(cached_path) => {
                                     if self
                                         .details_repo
@@ -244,7 +254,7 @@ impl ConsoleProfileSyncService {
                                 Err(err) => {
                                     diagnostics.push(format!(
                                         "Arte nativa ignorada ('{}'): {err}",
-                                        src_art.display()
+                                        file_path.display()
                                     ));
                                 }
                             }
@@ -393,9 +403,19 @@ impl ConsoleProfileSyncService {
             let readiness_parsed = TrophySyncReadiness::parse(&rec.trophy_sync_readiness)
                 .unwrap_or(TrophySyncReadiness::Unavailable);
             let trophy_field = match readiness_parsed {
-                TrophySyncReadiness::Unavailable => ProfileField::unavailable(
-                    "Esta plataforma não possui sistema nativo de troféus/conquistas.",
-                ),
+                TrophySyncReadiness::Unavailable => {
+                    if console_slug == "xbox360" {
+                        ProfileField::unavailable(if rec.native_trophy_dir_present {
+                            "Arquivos .gpd locais detectados no perfil; leitura local experimental de conquistas Xbox 360 (.gpd) ainda não ativada na Fase 5.1."
+                        } else {
+                            "Leitura local experimental de conquistas Xbox 360 (.gpd) ainda não ativada na Fase 5.1."
+                        })
+                    } else {
+                        ProfileField::unavailable(
+                            "Esta plataforma não possui sistema nativo de troféus/conquistas.",
+                        )
+                    }
+                }
                 TrophySyncReadiness::Phase4Planned => ProfileField::native_with_note(
                     TrophySyncReadiness::Phase4Planned,
                     if rec.native_trophy_dir_present {
