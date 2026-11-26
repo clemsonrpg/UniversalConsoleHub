@@ -18,6 +18,17 @@ pub trait WindowLifecycleHook: Send + Sync {
     ) -> bool {
         false
     }
+    /// Brings a visible OS modal dialog (e.g. Xenia Canary's first-run disclaimer `#32770`
+    /// MessageBox) cleanly above the Hub's fullscreen Boot Curtain WITHOUT resizing it or
+    /// stripping its chrome, returning the dialog HWND so the watcher keeps waiting for the
+    /// actual render viewport after the user dismisses the prompt.
+    fn surface_blocking_dialog(
+        &self,
+        _pid: u32,
+        _already_surfaced_hwnd: Option<isize>,
+    ) -> Option<isize> {
+        None
+    }
     fn focus_emulator_window(&self, _pid: u32) -> bool {
         false
     }
@@ -95,6 +106,13 @@ pub fn is_transient_progress_title(title: &str) -> bool {
         || lower.contains("spu cache")
 }
 
+/// Identifies standard Win32 modal MessageBox/dialog windows (`#32770`, such as Xenia Canary's
+/// first-run disclaimer) so they are surfaced intact above the Boot Curtain instead of being
+/// hidden behind it or stretched into borderless fullscreen.
+pub fn is_system_dialog_class(class_name: &str) -> bool {
+    class_name == "#32770"
+}
+
 /// Real Windows Tauri 2 seamless console window manager:
 /// - Keeps the Hub full-screen with its dark Boot Curtain covering the Windows desktop while the
 ///   emulator initializes (zero desktop/taskbar flash).
@@ -145,6 +163,18 @@ impl WindowLifecycleHook for TauriWindowManager {
             return false;
         };
         promote_window_seamless(hwnd, pid, promote_fullscreen)
+    }
+
+    fn surface_blocking_dialog(
+        &self,
+        pid: u32,
+        already_surfaced_hwnd: Option<isize>,
+    ) -> Option<isize> {
+        let dialog_hwnd = find_visible_dialog_window(pid)?;
+        if already_surfaced_hwnd != Some(dialog_hwnd) {
+            surface_dialog_window(dialog_hwnd, pid);
+        }
+        Some(dialog_hwnd)
     }
 
     fn focus_emulator_window(&self, pid: u32) -> bool {
@@ -214,6 +244,7 @@ extern "system" {
     fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
     fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
     fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
     fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
@@ -265,6 +296,15 @@ extern "system" fn find_render_window_cb(hwnd: isize, lparam: isize) -> i32 {
         }
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
+        }
+        // Never treat Win32 `#32770` modal MessageBoxes as the main rendering viewport
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_system_dialog_class(&class_name) {
+                return 1;
+            }
         }
         // Ignore child/owned modal dialogs when looking for the main rendering frame
         if !ctx.allow_small_fallback && GetWindow(hwnd, GW_OWNER) != 0 {
@@ -341,6 +381,98 @@ pub fn find_primary_render_window(
     _include_transient_dialogs: bool,
 ) -> Option<isize> {
     None
+}
+
+#[cfg(windows)]
+struct DialogSearchContext {
+    target_pid: u32,
+    dialog_hwnd: isize,
+}
+
+#[cfg(windows)]
+extern "system" fn find_dialog_window_cb(hwnd: isize, lparam: isize) -> i32 {
+    // SAFETY: `lparam` points to stack-allocated `DialogSearchContext` alive during `EnumWindows`.
+    let ctx = unsafe { &mut *(lparam as *mut DialogSearchContext) };
+    let mut pid: u32 = 0;
+    // SAFETY: Standard Win32 queries on `hwnd` provided by `EnumWindows`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.target_pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_system_dialog_class(&class_name) {
+                ctx.dialog_hwnd = hwnd;
+                return 0;
+            }
+        }
+    }
+    1
+}
+
+/// Locates a visible Win32 `#32770` modal dialog belonging to `target_pid`.
+#[cfg(windows)]
+pub fn find_visible_dialog_window(target_pid: u32) -> Option<isize> {
+    let mut ctx = DialogSearchContext {
+        target_pid,
+        dialog_hwnd: 0,
+    };
+    // SAFETY: Passing valid pointer to stack `ctx` for synchronous `EnumWindows` callback.
+    unsafe {
+        let _ = EnumWindows(
+            find_dialog_window_cb,
+            (&mut ctx as *mut DialogSearchContext) as isize,
+        );
+    }
+    if ctx.dialog_hwnd != 0 {
+        Some(ctx.dialog_hwnd)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn find_visible_dialog_window(_target_pid: u32) -> Option<isize> {
+    None
+}
+
+/// Brings a Win32 `#32770` dialog cleanly above the fullscreen Boot Curtain without altering
+/// its window style or dimensions so the user can see and click its buttons immediately.
+#[cfg(windows)]
+pub fn surface_dialog_window(hwnd: isize, target_pid: u32) -> bool {
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SW_SHOW: i32 = 5;
+
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: Standard Win32 Z-order & focus calls on verified visible dialog `hwnd`.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = AllowSetForegroundWindow(target_pid);
+        force_focus_hwnd(hwnd);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn surface_dialog_window(_hwnd: isize, _target_pid: u32) -> bool {
+    false
 }
 
 /// Strips emulator window chrome into borderless fullscreen (if requested and not already
@@ -480,3 +612,19 @@ pub fn force_focus_hwnd(hwnd: isize) {
 
 #[cfg(not(windows))]
 pub fn force_focus_hwnd(_hwnd: isize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_win32_modal_dialogs_and_transient_progress_titles() {
+        assert!(is_system_dialog_class("#32770"));
+        assert!(!is_system_dialog_class("XeniaWindowClass"));
+        assert!(!is_system_dialog_class("Qt662QWindowIcon"));
+        assert!(is_transient_progress_title("Compiling PPU modules..."));
+        assert!(!is_transient_progress_title(
+            "Xenia-canary | Xbox Dashboard"
+        ));
+    }
+}

@@ -275,10 +275,12 @@ impl LiveSessionOrchestrator {
         let orchestrator = self.clone();
         tokio::spawn(async move {
             let started = tokio::time::Instant::now();
-            // Keep watching long enough for first-time PPU/SPU shader compilation without
-            // prematurely promoting a transient Qt progress dialog.
-            let max_wait = Duration::from_secs(90);
+            // Keep watching long enough for first-time PPU/SPU shader compilation or an initial
+            // emulator disclaimer prompt without prematurely promoting a transient dialog.
+            let mut max_wait = Duration::from_secs(90);
             let fallback_after = Duration::from_secs(30);
+            let mut surfaced_dialog: Option<isize> = None;
+            let mut extended_for_dialog = false;
             loop {
                 let still_running = orchestrator
                     .runtime
@@ -301,6 +303,14 @@ impl LiveSessionOrchestrator {
                     hooks.event_sink.on_session_window_ready(target_pid);
                     break;
                 }
+                let dialog_hwnd = hooks
+                    .window_hook
+                    .surface_blocking_dialog(target_pid, surfaced_dialog);
+                if dialog_hwnd.is_some() && !extended_for_dialog {
+                    max_wait = Duration::from_secs(180);
+                    extended_for_dialog = true;
+                }
+                surfaced_dialog = dialog_hwnd;
                 tokio::time::sleep(Duration::from_millis(75)).await;
             }
         });

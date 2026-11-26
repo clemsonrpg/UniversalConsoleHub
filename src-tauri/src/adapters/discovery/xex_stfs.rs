@@ -20,6 +20,7 @@ pub const STFS_CONTENT_GAME_DEMO: u32 = 0x0008_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Xex2Metadata {
     pub title_id: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +80,7 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
     let capped_count = header_count.min(MAX_XEX2_OPT_HEADERS);
 
     let mut title_id = None;
+    let mut version = None;
     for i in 0..capped_count {
         let entry_off = 24usize.checked_add(i.checked_mul(8)?)?;
         let Some(key) = read_u32_be(bytes, entry_off) else {
@@ -90,6 +92,17 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
         if key == XEX2_OPT_EXECUTION_INFO {
             let exec_off = usize::try_from(value_or_offset).ok()?;
             // Execution Info layout: media_id (4), version (4), base_version (4), title_id (4)
+            if let Some(ver_off) = exec_off.checked_add(4) {
+                if let Some(ver) = read_u32_be(bytes, ver_off) {
+                    if ver != 0 {
+                        let major = (ver >> 28) & 0xF;
+                        let minor = (ver >> 24) & 0xF;
+                        let build = (ver >> 8) & 0xFFFF;
+                        let qfe = ver & 0xFF;
+                        version = Some(format!("{major}.{minor}.{build}.{qfe}"));
+                    }
+                }
+            }
             if let Some(tid_off) = exec_off.checked_add(12) {
                 if let Some(tid) = read_u32_be(bytes, tid_off) {
                     if tid != 0 {
@@ -101,7 +114,7 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
         }
     }
 
-    Some(Xex2Metadata { title_id })
+    Some(Xex2Metadata { title_id, version })
 }
 
 /// Parses an Xbox 360 STFS (`CON `, `LIVE`, `PIRS`) metadata header safely with strict bounds checks.
@@ -178,6 +191,23 @@ mod tests {
         buf[28..32].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
         let parsed = parse_xex2_metadata(&buf).expect("valid XEX2 magic");
         assert!(parsed.title_id.is_none());
+        assert!(parsed.version.is_none());
+    }
+
+    #[test]
+    fn xex2_parser_decodes_execution_version_and_title_id() {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"XEX2");
+        buf[20..24].copy_from_slice(&1u32.to_be_bytes());
+        buf[24..28].copy_from_slice(&XEX2_OPT_EXECUTION_INFO.to_be_bytes());
+        buf[28..32].copy_from_slice(&40u32.to_be_bytes());
+        // version = 2.0.1888.0 -> (2 << 28) | (1888 << 8) = 0x2007_6000
+        buf[44..48].copy_from_slice(&0x2007_6000u32.to_be_bytes());
+        buf[52..56].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+
+        let parsed = parse_xex2_metadata(&buf).expect("valid XEX2");
+        assert_eq!(parsed.title_id.as_deref(), Some("FFFE07D1"));
+        assert_eq!(parsed.version.as_deref(), Some("2.0.1888.0"));
     }
 
     #[test]

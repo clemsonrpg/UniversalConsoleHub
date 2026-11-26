@@ -19,6 +19,7 @@ export interface HomePageProps {
   rpcs3Ready?: boolean;
   ps3XmbReady?: boolean;
   readyConsoleSlugs?: ReadonlySet<string>;
+  systemBootReadySlugs?: ReadonlySet<string>;
   activeSession?: ActiveSessionSnapshot | null;
   onNavigate: (section: HubSectionId) => void;
   onSelectConsole: (slug: string) => void;
@@ -32,6 +33,7 @@ export function HomePage({
   rpcs3Ready = false,
   ps3XmbReady = false,
   readyConsoleSlugs,
+  systemBootReadySlugs,
   activeSession,
   onNavigate,
   onSelectConsole,
@@ -45,6 +47,11 @@ export function HomePage({
     if (rpcs3Ready) next.add('ps3');
     return next;
   }, [readyConsoleSlugs, rpcs3Ready]);
+  const effectiveSystemBootSlugs = useMemo(() => {
+    const next = new Set<string>(systemBootReadySlugs ?? []);
+    if (ps3XmbReady) next.add('ps3');
+    return next;
+  }, [systemBootReadySlugs, ps3XmbReady]);
 
   // Section B — Continuar jogando: ONLY games with real recorded sessions (`lastPlayedAt !== null`)
   const playedGames = useMemo<GameRecord[]>(() => {
@@ -300,13 +307,17 @@ export function HomePage({
                 <p className={homeStyles.heroMeta}>
                   {focusedConsole.slug === 'ps3' && rpcs3Ready
                     ? 'Emulador RPCS3 configurado. Acesse o ambiente do console para abrir o XMB original ou sincronizar seus jogos locais.'
-                    : focusedConsole.slug === 'xbox360' && effectiveReadySlugs.has('xbox360')
-                      ? 'Emulador Xenia Canary configurado. Acesse o ambiente do Xbox 360 para escanear jogos (.xex, .iso, .zar, GOD/XBLA) ou jogar diretamente.'
-                      : focusedConsole.notes}
+                    : focusedConsole.slug === 'xbox360' && effectiveSystemBootSlugs.has('xbox360')
+                      ? 'Xenia Canary e dash.xex (Dashboard Parcial) validados localmente. Inicie o dashboard parcial diretamente ou entre no ambiente do Xbox 360 para seus jogos.'
+                      : focusedConsole.slug === 'xbox360' && effectiveReadySlugs.has('xbox360')
+                        ? 'Emulador Xenia Canary configurado. Acesse o ambiente do Xbox 360 para escanear jogos (.xex, .iso, .zar, GOD/XBLA) ou jogar diretamente.'
+                        : focusedConsole.notes}
                 </p>
 
                 <div className={homeStyles.heroActions}>
-                  {focusedConsole.slug === 'ps3' && ps3XmbReady && onLaunchConsoleSystem ? (
+                  {focusedConsole.slug === 'ps3' &&
+                  effectiveSystemBootSlugs.has('ps3') &&
+                  onLaunchConsoleSystem ? (
                     <>
                       <button
                         type="button"
@@ -325,6 +336,30 @@ export function HomePage({
                         onClick={() => onSelectConsole('ps3')}
                       >
                         <span>Entrar no PlayStation 3</span>
+                      </button>
+                    </>
+                  ) : focusedConsole.slug === 'xbox360' &&
+                    effectiveSystemBootSlugs.has('xbox360') &&
+                    onLaunchConsoleSystem ? (
+                    <>
+                      <button
+                        type="button"
+                        className={homeStyles.ctaPlay}
+                        data-focus-default="true"
+                        data-focus-id="home-hero-primary"
+                        disabled={sessionBusy}
+                        title="Iniciar Dashboard Parcial (PARTIAL_DASHBOARD) via dash.xex validado localmente"
+                        onClick={() => void onLaunchConsoleSystem('xbox360')}
+                      >
+                        <Power size={15} aria-hidden="true" />
+                        <span>Ligar Xbox 360 (dash.xex)</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={homeStyles.ctaGhost}
+                        onClick={() => onSelectConsole('xbox360')}
+                      >
+                        <span>Entrar em Xbox 360</span>
                       </button>
                     </>
                   ) : (
@@ -829,7 +864,7 @@ export function HomePage({
               const meta = getPlatformVisualMeta(c.slug);
               const isSelected = focusedConsoleSlug === c.slug;
               const canBootSeamless =
-                c.slug === 'ps3' && ps3XmbReady && Boolean(onLaunchConsoleSystem);
+                effectiveSystemBootSlugs.has(c.slug) && Boolean(onLaunchConsoleSystem);
 
               const handlePrimaryCardAction = () => {
                 if (canBootSeamless && onLaunchConsoleSystem && !sessionBusy) {
@@ -875,7 +910,9 @@ export function HomePage({
                       }`}
                     >
                       {canBootSeamless
-                        ? 'Pronto para ligar'
+                        ? c.slug === 'xbox360'
+                          ? 'dash.xex pronto'
+                          : 'Pronto para ligar'
                         : configured
                           ? `${emu?.name ?? 'Emulador'} pronto`
                           : formatIntegrationStage(c.phaseStatus)}
@@ -917,6 +954,11 @@ export function HomePage({
                             data-gamepad-primary="true"
                             className={`${homeStyles.consoleEnterCue} ${homeStyles.consoleEnterCueReady}`}
                             disabled={sessionBusy}
+                            title={
+                              c.slug === 'xbox360'
+                                ? 'Iniciar Dashboard Parcial Xbox 360 (dash.xex) via Xenia Canary'
+                                : `Ligar ${c.name}`
+                            }
                             onClick={handlePrimaryCardAction}
                           >
                             <Power size={11} aria-hidden="true" />

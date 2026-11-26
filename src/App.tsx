@@ -402,13 +402,20 @@ export function App() {
       bootstrap.rpcs3Inspection.readiness?.commandBuildable
   );
   const readyConsoleSlugs = new Set<string>();
+  const systemBootReadySlugs = new Set<string>();
   if (rpcs3Ready) {
     readyConsoleSlugs.add('ps3');
+  }
+  if (ps3XmbReady) {
+    systemBootReadySlugs.add('ps3');
   }
   if (bootstrap.emulatorInspections) {
     for (const insp of Object.values(bootstrap.emulatorInspections)) {
       if (insp.configured && insp.installation?.isValid) {
         readyConsoleSlugs.add(insp.consoleSlug);
+        if (insp.readiness?.systemFilesPresent && insp.readiness?.commandBuildable) {
+          systemBootReadySlugs.add(insp.consoleSlug);
+        }
       }
     }
   }
@@ -686,6 +693,7 @@ export function App() {
         rpcs3Ready={rpcs3Ready}
         ps3XmbReady={ps3XmbReady}
         readyConsoleSlugs={readyConsoleSlugs}
+        systemBootReadySlugs={systemBootReadySlugs}
         onSelectSection={handleSelectSection}
         onOpenConsoleEnvironment={(slug) => void openConsoleEnvironment(slug)}
         onCloseConsoleEnvironment={() => {
@@ -748,6 +756,7 @@ interface AppThemedWorkspaceProps {
   rpcs3Ready: boolean;
   ps3XmbReady: boolean;
   readyConsoleSlugs: ReadonlySet<string>;
+  systemBootReadySlugs: ReadonlySet<string>;
   onSelectSection: (section: HubSectionId) => void;
   onOpenConsoleEnvironment: (slug: string) => void;
   onCloseConsoleEnvironment: () => void;
@@ -811,6 +820,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     rpcs3Ready,
     ps3XmbReady,
     readyConsoleSlugs,
+    systemBootReadySlugs,
     onSelectSection,
     onOpenConsoleEnvironment,
     onCloseConsoleEnvironment,
@@ -946,6 +956,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             rpcs3Ready={rpcs3Ready}
             ps3XmbReady={ps3XmbReady}
             readyConsoleSlugs={readyConsoleSlugs}
+            systemBootReadySlugs={systemBootReadySlugs}
             activeSession={activeSession}
             onNavigate={onSelectSection}
             onSelectConsole={onOpenConsoleEnvironment}

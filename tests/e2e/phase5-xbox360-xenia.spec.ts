@@ -382,6 +382,26 @@ test.beforeEach(async ({ page }) => {
               },
               recentSessions: [],
             };
+          case 'launch_console_system': {
+            const slug = String(args?.consoleSlug ?? 'xbox360');
+            activeSession = {
+              phase: 'running',
+              sessionId: null,
+              target: { kind: 'system_boot', consoleSlug: slug },
+              consoleSlug: slug,
+              gameId: null,
+              gameTitle:
+                slug === 'xbox360'
+                  ? 'Dashboard Parcial Xbox 360 (dash.xex)'
+                  : 'Sistema Original do Console (XMB)',
+              emulatorSlug: slug === 'xbox360' ? 'xenia-canary' : 'rpcs3',
+              pid: 8833,
+              startedAt: '2026-11-26T10:16:00Z',
+              lastHeartbeatAt: '2026-11-26T10:16:00Z',
+              elapsedSeconds: 1,
+            };
+            return structuredClone(activeSession);
+          }
           case 'launch_game': {
             const gameId = String(args?.gameId ?? '');
             const game = state.games.find((g) => g.id === gameId)!;
@@ -469,6 +489,18 @@ test('Phase 5.1 Xbox 360 (Xenia Canary): configures executable, validates option
   await expect(curtain.getByText(/XENIA CANARY · PID 8822/i)).toBeVisible();
 
   // Stop session and return cleanly
+  await curtain.getByRole('button', { name: /Encerrar Sessão/i }).click();
+  await expect(curtain).toBeHidden();
+
+  // 4. Return to Home and verify 1-tap seamless launch for Xbox 360 (dash.xex pronto -> Ligar)
+  await page.getByRole('button', { name: 'Início', exact: true }).click();
+  await expect(page.getByText('dash.xex pronto')).toBeVisible();
+  await page.getByRole('button', { name: /^Ligar$/i }).click();
+  await expect(curtain).toBeVisible();
+  await expect(curtain.getByRole('heading', { name: 'Xbox 360' })).toBeVisible();
+  await expect(
+    curtain.getByText(/Iniciando dashboard parcial \(dash\.xex\) em tela cheia/i)
+  ).toBeVisible();
   await curtain.getByRole('button', { name: /Encerrar Sessão/i }).click();
   await expect(curtain).toBeHidden();
 });

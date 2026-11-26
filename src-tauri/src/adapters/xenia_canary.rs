@@ -200,7 +200,11 @@ impl XeniaCanaryAdapter {
         None
     }
 
-    fn default_documents_xenia_dir() -> Option<PathBuf> {
+    pub fn default_documents_xenia_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        if let Some(known_docs) = resolve_windows_known_documents_dir() {
+            return Some(known_docs.join("Xenia"));
+        }
         std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .map(|home| home.join("Documents").join("Xenia"))
@@ -600,5 +604,69 @@ impl EmulatorAdapter for XeniaCanaryAdapter {
                         .to_string(),
             },
         }
+    }
+}
+
+/// Queries Windows `SHGetKnownFolderPath(FOLDERID_Documents)` so redirected Documents folders
+/// (such as OneDrive Known Folder Backup in localized Windows, e.g. `OneDrive\Documentos`)
+/// resolve identically to Xenia Canary itself.
+#[cfg(windows)]
+fn resolve_windows_known_documents_dir() -> Option<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    const FOLDERID_DOCUMENTS: Guid = Guid {
+        data1: 0xFDD3_9AD0,
+        data2: 0x238F,
+        data3: 0x46AF,
+        data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    };
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: Standard Win32 Known Folder query with stack GUID & out-pointer; memory freed via CoTaskMemFree.
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut raw_ptr) };
+    if hr != 0 || raw_ptr.is_null() {
+        return None;
+    }
+
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw_ptr, len);
+        let os = OsString::from_wide(slice);
+        CoTaskMemFree(raw_ptr as *mut c_void);
+        PathBuf::from(os)
+    };
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
     }
 }

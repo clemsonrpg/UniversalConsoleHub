@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::adapters::discovery::discovery_for_console;
+use crate::adapters::discovery::xex_stfs::{
+    parse_xex2_metadata, probe_file_header, MAX_HEADER_PROBE_BYTES,
+};
 use crate::adapters::profiles::profile_provider_for_console;
+use crate::adapters::xenia_canary::XeniaCanaryAdapter;
 use crate::domain::console_profile::{
     ConsoleSyncReport, EmulatorStatus, ProfileField, SyncTrigger, TrophySyncReadiness,
 };
@@ -93,7 +97,27 @@ impl ConsoleProfileSyncService {
             .map(PathBuf::from);
 
         let provider = profile_provider_for_console(console_slug);
-        let snapshot = provider.collect_native_snapshot(configured_exe.as_deref());
+        let mut snapshot = provider.collect_native_snapshot(configured_exe.as_deref());
+        if console_slug == "xbox360" && snapshot.detected_firmware_version.is_none() {
+            if let Ok(fw_list) = self.repos.list_firmware_records() {
+                if let Some(valid_dash) = fw_list.into_iter().find(|f| {
+                    f.console_slug == "xbox360"
+                        && f.emulator_slug == "xenia-canary"
+                        && f.validation_status == "xex2_header_and_hash_validated"
+                }) {
+                    let dash_path = PathBuf::from(&valid_dash.file_path);
+                    if dash_path.is_file() && XeniaCanaryAdapter::is_valid_xex2_file(&dash_path) {
+                        let version = probe_file_header(&dash_path, MAX_HEADER_PROBE_BYTES)
+                            .and_then(|bytes| parse_xex2_metadata(&bytes))
+                            .and_then(|meta| meta.version);
+                        snapshot.detected_firmware_version = Some(match version {
+                            Some(ver) => format!("dash.xex v{ver} (PARTIAL_DASHBOARD)"),
+                            None => "dash.xex (PARTIAL_DASHBOARD)".to_string(),
+                        });
+                    }
+                }
+            }
+        }
         let now = now_utc_rfc3339();
         let mut diagnostics = snapshot.diagnostics.clone();
 

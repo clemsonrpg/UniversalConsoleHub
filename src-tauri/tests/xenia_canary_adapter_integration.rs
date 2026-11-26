@@ -242,3 +242,60 @@ fn seed_defaults_idempotently_upgrades_xbox360_to_phase_5_live_preserving_v4_sch
         FeatureAvailability::Available
     );
 }
+
+#[test]
+fn resolves_os_documents_xenia_dir_and_syncs_validated_dash_xex_version() {
+    let docs_xenia = XeniaCanaryAdapter::default_documents_xenia_dir()
+        .expect("Windows/OS Documents Xenia dir must resolve");
+    assert_eq!(
+        docs_xenia.file_name().and_then(|s| s.to_str()),
+        Some("Xenia")
+    );
+    assert!(
+        docs_xenia.parent().is_some_and(|p| p.is_dir()),
+        "parent Documents dir should exist on host: {:?}",
+        docs_xenia
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("dash_ver.db")).expect("open db");
+    let services = universal_console_hub_lib::application::services::AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    let xenia_dir = tmp.path().join("XENIA");
+    let dash_dir = xenia_dir.join("dash");
+    fs::create_dir_all(&dash_dir).unwrap();
+    let exe_path = xenia_dir.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-xenia").unwrap();
+
+    // Synthetic XEX2 header carrying ExecutionId version 2.0.1888.0 + TitleID FFFE07D1
+    let mut dash_bytes = vec![0u8; 64];
+    dash_bytes[0..4].copy_from_slice(b"XEX2");
+    dash_bytes[20..24].copy_from_slice(&1u32.to_be_bytes());
+    dash_bytes[24..28].copy_from_slice(&0x0004_0006u32.to_be_bytes());
+    dash_bytes[28..32].copy_from_slice(&40u32.to_be_bytes());
+    dash_bytes[44..48].copy_from_slice(&0x2007_6000u32.to_be_bytes());
+    dash_bytes[52..56].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+    let dash_path = dash_dir.join("dash.xex");
+    fs::write(&dash_path, &dash_bytes).unwrap();
+
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia");
+    services
+        .register_firmware_file("xbox360", "xenia-canary", &dash_path.to_string_lossy())
+        .expect("register dash.xex");
+
+    let overview = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .expect("overview");
+    assert_eq!(
+        overview.firmware_version.value.as_deref(),
+        Some("dash.xex v2.0.1888.0 (PARTIAL_DASHBOARD)")
+    );
+}

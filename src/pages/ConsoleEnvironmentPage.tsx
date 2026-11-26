@@ -360,7 +360,8 @@ export function ConsoleEnvironmentPage({
             {isXbox360 && systemBootReady && onLaunchSystem ? (
               <button
                 type="button"
-                className={styles.btnSecondary}
+                className={styles.btnPrimary}
+                data-focus-default="true"
                 disabled={busy || sessionBusy}
                 title="Iniciar Dashboard Parcial (PARTIAL_DASHBOARD) via dash.xex validado localmente"
                 onClick={() => void handleLaunchSystem()}
@@ -373,7 +374,7 @@ export function ConsoleEnvironmentPage({
               <button
                 type="button"
                 className={styles.btnSecondary}
-                data-focus-default={!ps3XmbReady ? 'true' : undefined}
+                data-focus-default={!systemBootReady ? 'true' : undefined}
                 disabled={syncing || busy}
                 onClick={() => void handleSyncNow()}
               >
@@ -428,10 +429,15 @@ export function ConsoleEnvironmentPage({
                 <DataOriginBadge origin={consoleProfile.firmwareVersion.origin} />
               </div>
               <div className={envStyles.metricValue}>
-                {consoleProfile.firmwareVersion.value ?? 'Não detectado'}
+                {consoleProfile.firmwareVersion.value ??
+                  (isXbox360 && systemBootReady ? 'dash.xex (PARTIAL_DASHBOARD)' : 'Não detectado')}
               </div>
               <div className={envStyles.metricNote}>
-                {consoleProfile.firmwareVersion.notes ?? 'Lido de arquivos reais do sistema'}
+                {consoleProfile.firmwareVersion.value
+                  ? (consoleProfile.firmwareVersion.notes ?? 'Lido de arquivos reais do sistema')
+                  : isXbox360 && systemBootReady
+                    ? 'dash.xex (XEX2) validado localmente — Dashboard Parcial opcional pronto'
+                    : (consoleProfile.firmwareVersion.notes ?? 'Lido de arquivos reais do sistema')}
               </div>
             </div>
 

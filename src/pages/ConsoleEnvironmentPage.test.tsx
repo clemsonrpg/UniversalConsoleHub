@@ -486,8 +486,10 @@ describe('ConsoleEnvironmentPage (independent console experience)', () => {
     await waitFor(() => expect(onLaunchGame).toHaveBeenCalledWith('game-360-1', null));
     expect(screen.getByText(/via Xenia Canary/i)).toBeInTheDocument();
 
-    // Optional PARTIAL_DASHBOARD button launches dash.xex when validated
-    fireEvent.click(screen.getByRole('button', { name: /Dashboard Parcial \(dash\.xex\)/i }));
+    // Optional PARTIAL_DASHBOARD button launches dash.xex when validated and is focus-default primary
+    const dashBtn = screen.getByRole('button', { name: /Dashboard Parcial \(dash\.xex\)/i });
+    expect(dashBtn).toHaveAttribute('data-focus-default', 'true');
+    fireEvent.click(dashBtn);
     await waitFor(() => expect(onLaunchSystem).toHaveBeenCalledWith('xbox360'));
 
     // Emulator & Verifications tab shows Xbox 360 ReadinessTracker
