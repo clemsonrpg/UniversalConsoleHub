@@ -395,7 +395,7 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
         let configured_slot_0 = layout
             .config_path
             .as_deref()
-            .and_then(|cfg| XeniaCanaryAdapter::read_bounded_utf8(cfg, 65536))
+            .and_then(|cfg| XeniaCanaryAdapter::read_bounded_utf8(cfg, 262_144))
             .and_then(|raw| {
                 XeniaCanaryAdapter::parse_toml_string_key(&raw, "logged_profile_slot_0_xuid")
             });

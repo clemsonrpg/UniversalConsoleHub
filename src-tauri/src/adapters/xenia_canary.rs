@@ -21,8 +21,9 @@ use crate::infrastructure::system::security::SecurityManager;
 
 pub const XEX2_MAGIC: &[u8; 4] = b"XEX2";
 const MAX_LOG_PROBE_BYTES: usize = 4096;
+const MAX_LOG_HEAD_BYTES: usize = 65_536;
 const MAX_LOG_TAIL_BYTES: usize = 98_304;
-const MAX_CONFIG_PROBE_BYTES: usize = 131_072;
+const MAX_CONFIG_PROBE_BYTES: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -325,16 +326,20 @@ impl XeniaCanaryAdapter {
         let Some(log_path) = candidates.into_iter().find(|p| p.is_file()) else {
             return XeniaLogAnalysis::default();
         };
-        let Some(tail) = Self::read_bounded_tail_utf8(&log_path, MAX_LOG_TAIL_BYTES) else {
+        let head = Self::read_bounded_utf8(&log_path, MAX_LOG_HEAD_BYTES).unwrap_or_default();
+        let tail = Self::read_bounded_tail_utf8(&log_path, MAX_LOG_TAIL_BYTES).unwrap_or_default();
+        if head.is_empty() && tail.is_empty() {
             return XeniaLogAnalysis::default();
-        };
+        }
 
         let mut analysis = XeniaLogAnalysis::default();
         let mut crash_access: Option<String> = None;
         let mut crash_pc: Option<String> = None;
         let mut saw_crash_header = false;
 
-        for line in tail.lines() {
+        // ProfileManager logs `Loaded <gamertag> (GUID: ...)` near the start of `xenia.log`,
+        // which can scroll past the 96KB tail during long sessions — scan the head first.
+        for line in head.lines().chain(tail.lines()) {
             let trimmed = line.trim();
 
             // Extract real Gamertag emitted by Xenia ProfileManager:
