@@ -32,6 +32,19 @@ pub trait WindowLifecycleHook: Send + Sync {
     fn focus_emulator_window(&self, _pid: u32) -> bool {
         false
     }
+    /// Reports whether the emulator's primary render window already covers the target monitor
+    /// (e.g., native `--fullscreen=true` swapchain has finished expanding).
+    fn is_emulator_window_fullscreen(&self, _pid: u32) -> bool {
+        false
+    }
+    /// Ensures the Hub boot curtain is no longer pinned always-on-top (safety release on handoff
+    /// timeout or unexpected early abort).
+    fn release_boot_curtain_topmost(&self) {}
+    /// Raises the dark Hub Return Curtain cleanly above a running emulator right BEFORE sending
+    /// `WM_CLOSE`, hiding emulator window teardown and preventing desktop/chrome flashes.
+    fn prepare_seamless_return(&self) -> Result<(), DomainError> {
+        self.focus_hub_overlay()
+    }
     /// Surfaces the Hub fullscreen window cleanly above a running emulator without closing it
     /// (used when the player presses the physical Xbox Guide button to open the Session Overlay).
     fn focus_hub_overlay(&self) -> Result<(), DomainError> {
@@ -57,6 +70,7 @@ impl WindowLifecycleHook for NoopWindowHook {
 pub struct RecordingWindowHook {
     launched: Arc<AtomicUsize>,
     window_ready: Arc<AtomicUsize>,
+    seamless_return: Arc<AtomicUsize>,
     exited: Arc<AtomicUsize>,
 }
 
@@ -71,6 +85,10 @@ impl RecordingWindowHook {
 
     pub fn window_ready_count(&self) -> usize {
         self.window_ready.load(Ordering::SeqCst)
+    }
+
+    pub fn seamless_return_count(&self) -> usize {
+        self.seamless_return.load(Ordering::SeqCst)
     }
 
     pub fn exited_count(&self) -> usize {
@@ -94,14 +112,20 @@ impl WindowLifecycleHook for RecordingWindowHook {
         true
     }
 
+    fn prepare_seamless_return(&self) -> Result<(), DomainError> {
+        self.seamless_return.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn on_emulator_exited(&self) -> Result<(), DomainError> {
         self.exited.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
-/// Filters out transient emulator progress popups (such as RPCS3's "Compiling PPU modules..."
-/// Qt dialog) so the Hub's seamless boot curtain stays up until the actual render viewport is ready.
+/// Filters out transient emulator initialization/progress windows (such as RPCS3's
+/// "Compiling PPU modules..." Qt dialog or Xenia's "(Preloading shaders…)" startup state)
+/// so the Hub's seamless boot curtain stays up until the actual render viewport is ready.
 pub fn is_transient_progress_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
     lower.contains("compiling")
@@ -109,6 +133,8 @@ pub fn is_transient_progress_title(title: &str) -> bool {
         || lower.contains("loading modules")
         || lower.contains("ppu modules")
         || lower.contains("spu cache")
+        || lower.contains("preloading shaders")
+        || lower.contains("initializing")
 }
 
 /// Identifies standard Win32 modal MessageBox/dialog windows (`#32770`, such as Xenia Canary's
@@ -131,6 +157,7 @@ pub struct TauriWindowManager {
     window_label: String,
     was_fullscreen: Arc<AtomicBool>,
     in_session_fullscreen_override: Arc<AtomicBool>,
+    boot_curtain_topmost: Arc<AtomicBool>,
     session_generation: Arc<AtomicU64>,
 }
 
@@ -141,7 +168,15 @@ impl TauriWindowManager {
             window_label: "main".to_string(),
             was_fullscreen: Arc::new(AtomicBool::new(false)),
             in_session_fullscreen_override: Arc::new(AtomicBool::new(false)),
+            boot_curtain_topmost: Arc::new(AtomicBool::new(false)),
             session_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn set_curtain_topmost(&self, enabled: bool) {
+        self.boot_curtain_topmost.store(enabled, Ordering::SeqCst);
+        if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
+            let _ = window.set_always_on_top(enabled);
         }
     }
 }
@@ -156,8 +191,9 @@ impl WindowLifecycleHook for TauriWindowManager {
             if !self.in_session_fullscreen_override.load(Ordering::SeqCst) {
                 self.was_fullscreen.store(currently_fs, Ordering::SeqCst);
             }
-            // Keep Hub covering the entire monitor with our dark Console Boot Curtain instead of
-            // minimizing to the Windows Desktop — zero desktop or taskbar flash!
+            // Keep Hub covering the entire monitor with our dark Console Boot Curtain pinned
+            // topmost during initialization so transient emulator startup windows, Win32 menu
+            // bars, and shader-preload black frames never flash on top of the curtain.
             if !currently_fs {
                 self.in_session_fullscreen_override
                     .store(true, Ordering::SeqCst);
@@ -165,6 +201,11 @@ impl WindowLifecycleHook for TauriWindowManager {
             }
             let _ = window.unminimize();
             let _ = window.show();
+            self.set_curtain_topmost(true);
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                force_focus_hwnd(hwnd.0 as isize);
+            }
         }
         Ok(())
     }
@@ -178,7 +219,26 @@ impl WindowLifecycleHook for TauriWindowManager {
         let Some(hwnd) = find_primary_render_window(pid, allow_small_fallback, false) else {
             return false;
         };
-        promote_window_seamless(hwnd, pid, promote_fullscreen)
+        // 1. Prepare emulator window geometry/borderless style while STILL hidden behind the
+        //    opaque topmost Hub curtain so resize/menu-bar teardown is completely invisible.
+        prepare_window_geometry_seamless(hwnd, promote_fullscreen);
+        // 2. Immediately drop topmost on the Hub curtain and transfer foreground focus straight
+        //    onto the live console viewport for a single-frame zero-flicker cut.
+        self.set_curtain_topmost(false);
+        transfer_foreground_to_window(hwnd, pid)
+    }
+
+    fn is_emulator_window_fullscreen(&self, pid: u32) -> bool {
+        let Some(hwnd) = find_primary_render_window(pid, false, false) else {
+            return false;
+        };
+        is_window_covering_monitor(hwnd)
+    }
+
+    fn release_boot_curtain_topmost(&self) {
+        if self.boot_curtain_topmost.load(Ordering::SeqCst) {
+            self.set_curtain_topmost(false);
+        }
     }
 
     fn surface_blocking_dialog(
@@ -188,6 +248,8 @@ impl WindowLifecycleHook for TauriWindowManager {
     ) -> Option<isize> {
         let dialog_hwnd = find_visible_dialog_window(pid)?;
         if already_surfaced_hwnd != Some(dialog_hwnd) {
+            // Drop curtain topmost first so real OS modal dialogs are never obscured.
+            self.set_curtain_topmost(false);
             surface_dialog_window(dialog_hwnd, pid);
         }
         Some(dialog_hwnd)
@@ -197,10 +259,26 @@ impl WindowLifecycleHook for TauriWindowManager {
         let Some(hwnd) = find_primary_render_window(pid, true, true) else {
             return false;
         };
+        self.set_curtain_topmost(false);
         promote_window_seamless(hwnd, pid, false)
     }
 
+    fn prepare_seamless_return(&self) -> Result<(), DomainError> {
+        if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            self.set_curtain_topmost(true);
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                force_focus_hwnd(hwnd.0 as isize);
+            }
+            let _ = window.set_focus();
+        }
+        Ok(())
+    }
+
     fn focus_hub_overlay(&self) -> Result<(), DomainError> {
+        self.set_curtain_topmost(false);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
             let _ = window.unminimize();
             let _ = window.show();
@@ -216,6 +294,8 @@ impl WindowLifecycleHook for TauriWindowManager {
     fn on_emulator_exited(&self) -> Result<(), DomainError> {
         let restore_desktop = !self.was_fullscreen.load(Ordering::SeqCst);
         let expected_gen = self.session_generation.load(Ordering::SeqCst);
+        // Unconditionally release topmost so the Hub window can NEVER remain stuck above other apps.
+        self.set_curtain_topmost(false);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
             let _ = window.unminimize();
             let _ = window.show();
@@ -242,6 +322,7 @@ impl WindowLifecycleHook for TauriWindowManager {
                     }
                     fs_override.store(false, Ordering::SeqCst);
                     if let Some(win) = app_handle.get_webview_window(&label) {
+                        let _ = win.set_always_on_top(false);
                         let _ = win.set_fullscreen(false);
                         let _ = win.set_focus();
                     }
@@ -304,6 +385,8 @@ extern "system" {
     fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    fn GetMenu(hwnd: isize) -> isize;
+    fn SetMenu(hwnd: isize, hmenu: isize) -> i32;
 }
 
 #[cfg(windows)]
@@ -515,10 +598,47 @@ pub fn surface_dialog_window(_hwnd: isize, _target_pid: u32) -> bool {
     false
 }
 
-/// Strips emulator window chrome into borderless fullscreen (if requested and not already
-/// covering the display) and transfers foreground focus cleanly to `hwnd`.
+/// Checks whether `hwnd` already spans its monitor bounds (native/exclusive or borderless fullscreen).
 #[cfg(windows)]
-pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscreen: bool) -> bool {
+pub fn is_window_covering_monitor(hwnd: isize) -> bool {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: Standard Win32 monitor & window bounds queries on verified `hwnd`.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = WinMonitorInfo {
+            cb_size: std::mem::size_of::<WinMonitorInfo>() as u32,
+            rc_monitor: WinRect::default(),
+            rc_work: WinRect::default(),
+            dw_flags: 0,
+        };
+        let mut win_rect = WinRect::default();
+        if hmon == 0
+            || GetMonitorInfoW(hmon, &mut mi) == 0
+            || GetWindowRect(hwnd, &mut win_rect) == 0
+        {
+            return false;
+        }
+        let mon_w = mi.rc_monitor.right - mi.rc_monitor.left;
+        let mon_h = mi.rc_monitor.bottom - mi.rc_monitor.top;
+        let cur_w = win_rect.right - win_rect.left;
+        let cur_h = win_rect.bottom - win_rect.top;
+        mon_w > 0 && mon_h > 0 && cur_w >= mon_w - 4 && cur_h >= mon_h - 4
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_covering_monitor(_hwnd: isize) -> bool {
+    false
+}
+
+/// Strips emulator window chrome and any Win32 top menu bar into borderless fullscreen (if
+/// requested and not already covering the display) WITHOUT forcing foreground yet, so geometry
+/// changes settle invisibly behind the topmost Hub Boot Curtain.
+#[cfg(windows)]
+pub fn prepare_window_geometry_seamless(hwnd: isize, borderless_fullscreen: bool) {
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
     const WS_CAPTION: isize = 0x00C0_0000;
@@ -531,25 +651,26 @@ pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscre
     const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const HWND_TOP: isize = 0;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
     const SW_RESTORE: i32 = 9;
-    const SW_SHOW: i32 = 5;
+    const SW_SHOWNA: i32 = 8;
 
     if hwnd == 0 {
-        return false;
+        return;
     }
 
-    // SAFETY: Standard Win32 window styling and focus promotion calls on verified visible `hwnd`.
+    // SAFETY: Standard Win32 window styling calls on verified visible `hwnd`.
     unsafe {
         if IsIconic(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
 
-        if borderless_fullscreen {
+        if borderless_fullscreen && !is_window_covering_monitor(hwnd) {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = WinMonitorInfo {
                 cb_size: std::mem::size_of::<WinMonitorInfo>() as u32,
@@ -557,18 +678,13 @@ pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscre
                 rc_work: WinRect::default(),
                 dw_flags: 0,
             };
-            let mut win_rect = WinRect::default();
-            if hmon != 0
-                && GetMonitorInfoW(hmon, &mut mi) != 0
-                && GetWindowRect(hwnd, &mut win_rect) != 0
-            {
+            if hmon != 0 && GetMonitorInfoW(hmon, &mut mi) != 0 {
                 let mon_w = mi.rc_monitor.right - mi.rc_monitor.left;
                 let mon_h = mi.rc_monitor.bottom - mi.rc_monitor.top;
-                let cur_w = win_rect.right - win_rect.left;
-                let cur_h = win_rect.bottom - win_rect.top;
-                // Only strip borders if the emulator is NOT already running exclusive/native fullscreen
-                let already_fullscreen = cur_w >= mon_w - 4 && cur_h >= mon_h - 4;
-                if !already_fullscreen && mon_w > 0 && mon_h > 0 {
+                if mon_w > 0 && mon_h > 0 {
+                    if GetMenu(hwnd) != 0 {
+                        let _ = SetMenu(hwnd, 0);
+                    }
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     let borderless_style = style
                         & !(WS_CAPTION
@@ -590,16 +706,47 @@ pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscre
                         mi.rc_monitor.top,
                         mon_w,
                         mon_h,
-                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
         }
+    }
+}
 
+#[cfg(not(windows))]
+pub fn prepare_window_geometry_seamless(_hwnd: isize, _borderless_fullscreen: bool) {}
+
+/// Transfers foreground activation cleanly to `hwnd` belonging to `target_pid`.
+#[cfg(windows)]
+pub fn transfer_foreground_to_window(hwnd: isize, target_pid: u32) -> bool {
+    const SW_SHOW: i32 = 5;
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: Standard Win32 foreground transfer on verified `hwnd`.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = AllowSetForegroundWindow(target_pid);
         force_focus_hwnd(hwnd);
     }
     true
+}
+
+#[cfg(not(windows))]
+pub fn transfer_foreground_to_window(_hwnd: isize, _target_pid: u32) -> bool {
+    false
+}
+
+/// Strips emulator window chrome into borderless fullscreen (if requested and not already
+/// covering the display) and transfers foreground focus cleanly to `hwnd`.
+#[cfg(windows)]
+pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscreen: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    prepare_window_geometry_seamless(hwnd, borderless_fullscreen);
+    transfer_foreground_to_window(hwnd, target_pid)
 }
 
 #[cfg(not(windows))]
@@ -663,6 +810,12 @@ mod tests {
         assert!(!is_system_dialog_class("XeniaWindowClass"));
         assert!(!is_system_dialog_class("Qt662QWindowIcon"));
         assert!(is_transient_progress_title("Compiling PPU modules..."));
+        assert!(is_transient_progress_title(
+            "Xenia-canary (Preloading shaders…)"
+        ));
+        assert!(is_transient_progress_title(
+            "Xenia-canary | Initializing..."
+        ));
         assert!(!is_transient_progress_title(
             "Xenia-canary | Xbox Dashboard"
         ));

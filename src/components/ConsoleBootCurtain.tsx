@@ -108,7 +108,9 @@ export function ConsoleBootCurtain({
   const isBusyAction = stopping || resuming || switchingTarget !== null;
 
   const statusHeadline = isExiting
-    ? 'Retornando ao Universal Console Hub...'
+    ? isSystemBoot
+      ? 'Desligando console e retornando ao Universal Console Hub...'
+      : 'Retornando ao Universal Console Hub...'
     : guideOverlayOpen
       ? `Painel de Sessão do Hub · ${displayTitle}`
       : isPausedOverlay
@@ -122,13 +124,13 @@ export function ConsoleBootCurtain({
             : 'Transferindo vídeo e controle para o jogo...';
 
   const statusSubcopy = isExiting
-    ? 'Sincronizando perfil, tempo de jogo e troféus automaticamente.'
+    ? 'Salvando estado do console e sincronizando perfil, tempo de jogo e troféus automaticamente.'
     : isPausedOverlay
       ? slug === 'xbox360'
         ? 'Controle do Universal Console Hub ativo sem interromper o console. Pressione B ou Retomar Console para voltar ao Xbox 360.'
         : 'Controle do Universal Console Hub ativo sem interromper o emulador. Use o botão Xbox Guide ou B para retomar, troque de título pelo controle ou encerre a sessão.'
       : slug === 'xbox360'
-        ? 'Botão Xbox dedicado ao Guide nativo do Xbox 360. Segure View + Menu (2s) no controle para retornar ao Universal Console Hub.'
+        ? 'Preparando shaders e sistema em tela cheia. Botão Xbox dedicado ao Guide nativo do Xbox 360 — desligue pelo próprio console para voltar ao Hub (ou segure View + Menu por 2s).'
         : 'Pressione o botão Xbox Guide no controle para abrir o painel de sessão ou segure View + Menu (2s) para retornar ao Hub.';
 
   const handleStop = async () => {

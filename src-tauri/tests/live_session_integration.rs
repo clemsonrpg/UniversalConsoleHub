@@ -291,3 +291,149 @@ async fn enforces_single_active_session_persists_live_heartbeats_and_supports_gr
         .expect("idempotent second recovery");
     assert_eq!(recovery2.recovered_count, 0);
 }
+
+#[tokio::test]
+async fn xbox360_console_shutdown_signal_in_xenia_log_gracefully_stops_live_process_and_returns_to_hub(
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("xenia_shutdown.db")).expect("open db");
+    let services = AppServices::with_dirs(
+        db.clone(),
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("cache").join("covers"),
+    );
+
+    let xenia_root = tmp.path().join("XENIA_GUIDE_HUD");
+    let sys_17559 = xenia_root.join("systems").join("17559");
+    fs::create_dir_all(&sys_17559).unwrap();
+    fs::write(xenia_root.join("portable.txt"), b"").unwrap();
+    fs::write(
+        xenia_root.join("xenia-canary.config.toml"),
+        "[Guide]\n\
+         guide_system_updates_folder = true\n\
+         guide_cold_boot = true\n\
+         [Kernel]\n\
+         kernel_boot_via_xam = true\n\
+         [Logging]\n\
+         flush_log = true\n",
+    )
+    .unwrap();
+    fs::write(sys_17559.join("dash.xex"), b"XEX2\x00\x00\x00\x01dash").unwrap();
+
+    // Seed stale log content from a previous session containing an old HalPowerDown line —
+    // the live watcher MUST ignore pre-launch bytes and ONLY react to new runtime writes!
+    let log_path = xenia_root.join("xenia.log");
+    fs::write(
+        &log_path,
+        "i> 00000001 Build: canary_experimental@9090088\n\
+         !> F8000108 undefined extern call to 913FDE84 HalPowerDownToBackgroundMode\n",
+    )
+    .unwrap();
+
+    // Compile a real native zero-arg sleeping stand-in exe into xenia_canary.exe (headless, no GUI)
+    let helper_src = tmp.path().join("standin_xenia.rs");
+    fs::write(
+        &helper_src,
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(20)); }\n",
+    )
+    .unwrap();
+    let exe_path = xenia_root.join("xenia_canary.exe");
+    let compile_status = std::process::Command::new("rustc")
+        .arg(&helper_src)
+        .arg("-o")
+        .arg(&exe_path)
+        .status()
+        .expect("invoke rustc to build real stand-in executable");
+    assert!(
+        compile_status.success(),
+        "rustc must compile stand-in executable"
+    );
+
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia-canary");
+    // Use fullscreen = false so Xenia Guide LLE cold boot passes zero CLI args to our stand-in exe
+    services
+        .environment_service()
+        .update_console_setting("xbox360", "fullscreen", "false")
+        .expect("set fullscreen=false for test stand-in");
+
+    let window_hook = Arc::new(RecordingWindowHook::new());
+    let event_sink = Arc::new(RecordingEventSink::default());
+    let orchestrator = LiveSessionOrchestrator::with_hooks(
+        db.clone(),
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("cache").join("covers"),
+        Duration::from_secs(30),
+        window_hook.clone(),
+        event_sink.clone(),
+    );
+
+    let snap = orchestrator
+        .launch_console_system("xbox360")
+        .await
+        .expect("launch xbox360 system");
+    assert_eq!(snap.phase, ActiveSessionPhase::Running);
+    assert!(snap.pid.is_some());
+
+    // Confirm stale pre-launch shutdown line did NOT prematurely stop the process
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        orchestrator.get_active_session().phase,
+        ActiveSessionPhase::Running,
+        "stale pre-launch xenia.log lines must never trigger shutdown"
+    );
+
+    // Simulate Xenia truncating xenia.log on startup, writing static import tables + SwapTex #0
+    fs::write(
+        &log_path,
+        "i> 00001468 Build: canary_experimental@9090088\n\
+            F 815F05DC 81A728A4 2A8 ( 680) !! HalPowerDownToBackgroundMode\n\
+         i> 0100000C SwapTex: #0 resource=ok nulls=0 fmt=6\n",
+    )
+    .unwrap();
+
+    // Wait briefly and confirm static import table lines did NOT trigger shutdown
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        orchestrator.get_active_session().phase,
+        ActiveSessionPhase::Running,
+        "static XEX import-table dump must never trigger shutdown"
+    );
+
+    // Now simulate the user pressing "Turn Off Console" inside real Xbox Guide (hud.xex)!
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(
+            f,
+            "!> F8000108 undefined extern call to 913FDE84 HalPowerDownToBackgroundMode"
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+
+    // Orchestrator MUST raise seamless Return Curtain, stop the real process, and return to Idle!
+    orchestrator
+        .wait_until_idle(Duration::from_secs(6))
+        .await
+        .expect("console shutdown signal must terminate live process and return cleanly to Idle");
+
+    assert_eq!(window_hook.launched_count(), 1);
+    assert!(
+        window_hook.seamless_return_count() >= 1,
+        "Hub must raise seamless Return Curtain before closing Xenia"
+    );
+    assert_eq!(window_hook.exited_count(), 1);
+
+    let exited = event_sink.exited.lock().unwrap();
+    assert_eq!(exited.len(), 1);
+    assert!(
+        exited[0]
+            .diagnostic
+            .contains("hal_power_down_to_background_mode"),
+        "expected console shutdown diagnostic, got: {}",
+        exited[0].diagnostic
+    );
+}

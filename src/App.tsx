@@ -589,6 +589,21 @@ export function App() {
     return report;
   };
 
+  const waitForCurtainPaint = async () => {
+    if (
+      client.transportKind !== 'tauri' ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      });
+    });
+  };
+
   const handleLaunchConsoleSystem = async (consoleSlug: string) => {
     const consoleName =
       bootstrap.consoles.find((c) => c.slug === consoleSlug)?.name ?? consoleSlug.toUpperCase();
@@ -603,6 +618,7 @@ export function App() {
       gameTitle: consoleName,
       emulatorSlug: emuSlug,
     });
+    await waitForCurtainPaint();
     try {
       const snap = await client.launchConsoleSystem(consoleSlug);
       setActiveSession(snap);
@@ -632,6 +648,7 @@ export function App() {
       gameTitle: game?.title ?? 'Iniciando título...',
       emulatorSlug: emuSlug,
     });
+    await waitForCurtainPaint();
     try {
       const snap = await client.launchGame(gameId, versionId ?? null);
       setActiveSession(snap);

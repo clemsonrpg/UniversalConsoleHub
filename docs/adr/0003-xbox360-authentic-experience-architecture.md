@@ -84,3 +84,20 @@ Testes diretos no código C++ e em execução ao vivo (NVIDIA GeForce GTX 1660 S
 - Em `native_console`, o `WindowsGamepadMonitor` **não intercepta** o bit `XINPUT_GAMEPAD_GUIDE` (`0x0400`) enquanto a sessão do Xbox 360 está ativa — o botão Xbox vai **100% intacto para o console real (`hud.xex`)**.
 - O retorno sem mouse/teclado ao Universal Console Hub permanece sempre disponível via **segurar View + Menu (Back + Start) por 1,8s** (ou desligando o console virtual).
 - O adaptador `XeniaCanaryAdapter` e o provedor `XeniaCanaryProfileProvider` passam a detectar automaticamente a variante **`Xenia Guide LLE`** (`systems/<build>/dash.xex`, `guide_system_updates_folder = true`, `kernel_boot_via_xam = true`, `hdd/Partition1/Content`), inicializando com `xenia_canary.exe --fullscreen=true` para preservar o cold-boot completo (`bootanim.xex` -> `xam.xex` LLE -> `dash.xex` + `hud.xex`).
+
+---
+
+## 6. Adendo Empírico (2026-11-26) — Desligamento Nativo do Console e Inicialização Sem Costura
+
+### 6.1 Causa Raiz dos Botões de Desligamento do Xbox 360 Não Encerrarem o Console
+Auditoria direta do `xenia.log` real do usuário confirmou que, ao selecionar **"Desligar Console" / "Turn Off Console"** tanto em **Configurações da Dashboard (`dash.xex`)** quanto no **Xbox Guide (`hud.xex`)**, o guest invoca o kernel export `HalPowerDownToBackgroundMode` (não implementado no Xenia, gerando `!> ... undefined extern call to ... HalPowerDownToBackgroundMode` e retornando sem encerrar o processo).
+
+**Solução Arquitetural Integrada (sem fork binário proprietário)**:
+- `XeniaCanaryAdapter::detect_xenia_shutdown_signal()` identifica exclusivamente chamadas de desligamento em tempo de execução (`undefined extern call to ... HalPowerDownToBackgroundMode`, `HalShutDownSystem`, `Unimplemented SMC Command: 82`, `Game requested ... HalReturnToFirmware`), ignorando rigorosamente linhas estáticas da tabela de imports XEX (`F <va> <thunk> <ord> ...`) para zero falsos positivos no boot.
+- `LiveSessionOrchestrator` monitora em tempo real somente os bytes novos gravados no `xenia.log` após o spawn (tratando automaticamente truncamento `O_TRUNC` do Xenia). Ao detectar o desligamento nativo do console, o Hub imediatamente eleva a cortina escura de retorno (`prepare_seamless_return` + `session:exiting`) acima do emulador e envia `WM_CLOSE` gracioso para o Xenia salvar `xconfig.settings`/HDD e encerrar limpo com código `0`, sincronizando o perfil e retornando ao Universal Console Hub.
+
+### 6.2 Eliminação de Cortes Visuais na Inicialização e Retorno
+- **Cortina Topmost Durante o Boot (`TauriWindowManager`)**: enquanto o emulador inicializa, compila shaders (`(Preloading shaders…)`) e configura sua swapchain em tela cheia, a cortina escura `ConsoleBootCurtain` permanece em tela cheia e `always_on_top(true)`, escondendo janelas transitórias `1280x720`/`1904x1021`, barra de menu Win32 (`File Disc Profile...`) e frames pretos iniciais.
+- **Corte Atômico no Primeiro Frame Real**: no `Xenia Guide LLE`, o orquestrador aguarda o primeiro frame real apresentado pela GPU (`SwapTex: #0` / `GuideSwapFront:` / `SwapTick: #0`) + expansão da janela `--fullscreen=true` (com fallback seguro), prepara a geometria/remove eventual menu bar Win32 atrás da cortina, libera `always_on_top(false)` e transfere o foco em um único corte direto para o vídeo a 60 FPS.
+- **Garantia de Segurança Topmost**: `always_on_top(false)` é liberado imediatamente antes de expor diálogos modais `#32770`, no timeout do watcher e incondicionalmente em `on_emulator_exited()` / falha de spawn.
+- **Pintura Prévia da Cortina no Frontend (`App.tsx`)**: antes de acionar `launch_console_system` / `launch_game` via IPC Tauri, aguarda dois `requestAnimationFrame` para garantir que a cortina escura já esteja pintada antes de o Hub entrar em tela cheia.

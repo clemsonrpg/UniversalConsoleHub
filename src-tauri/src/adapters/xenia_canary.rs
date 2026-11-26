@@ -369,6 +369,84 @@ impl XeniaCanaryAdapter {
         }
     }
 
+    /// Resolves candidate active log paths written by Xenia (`xenia-edge.log` for Edge builds,
+    /// `xenia.log` for Canary / Guide LLE), deduplicated across `root_dir` and `storage_root`.
+    pub fn resolve_candidate_log_paths(executable_path: &Path, root_dir: &Path) -> Vec<PathBuf> {
+        let layout = Self::resolve_storage_layout(root_dir);
+        let is_edge = executable_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("edge"));
+        let primary_name = if is_edge {
+            "xenia-edge.log"
+        } else {
+            "xenia.log"
+        };
+        let mut paths = Vec::new();
+        for cand in [
+            root_dir.join(primary_name),
+            layout.storage_root.join(primary_name),
+            root_dir.join("xenia.log"),
+            layout.storage_root.join("xenia.log"),
+        ] {
+            if !paths.contains(&cand) {
+                paths.push(cand);
+            }
+        }
+        paths
+    }
+
+    /// Detects a genuine runtime Xbox 360 console shutdown request emitted into `xenia.log`
+    /// when the player selects "Turn Off Console" / "Desligar Console" inside either the real
+    /// Xbox 360 Guide (`hud.xex`) or Dashboard Settings (`dash.xex`).
+    ///
+    /// Strictly ignores static XEX import-table dump lines (`F <va> <thunk> <ord> !! Hal...`)
+    /// so booting `xam.xex` or `dash.xex` can NEVER trigger a false-positive shutdown.
+    pub fn detect_xenia_shutdown_signal(chunk: &str) -> Option<&'static str> {
+        for line in chunk.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("undefined extern call to")
+                && trimmed.contains("HalPowerDownToBackgroundMode")
+            {
+                return Some("hal_power_down_to_background_mode");
+            }
+            if trimmed.contains("undefined extern call to") && trimmed.contains("HalShutDownSystem")
+            {
+                return Some("hal_shutdown_system");
+            }
+            if let Some(idx) = trimmed.find("Unimplemented SMC Command:") {
+                let code = trimmed[idx + "Unimplemented SMC Command:".len()..].trim();
+                let first_token = code.split_whitespace().next().unwrap_or("");
+                if first_token.eq_ignore_ascii_case("82")
+                    || first_token.eq_ignore_ascii_case("0x82")
+                {
+                    return Some("smc_power_off_command");
+                }
+            }
+            if (trimmed.contains("Game requested") || trimmed.contains("undefined extern call to"))
+                && trimmed.contains("HalReturnToFirmware")
+            {
+                return Some("hal_return_to_firmware");
+            }
+        }
+        None
+    }
+
+    /// Detects when Xenia Guide LLE's GPU pipeline has actively begun presenting rendered console
+    /// frames (`bootanim.xex` / dashboard / title) after completing shader preloading.
+    pub fn detect_xenia_first_frame_ready(chunk: &str) -> bool {
+        for line in chunk.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("SwapTex: #")
+                || trimmed.contains("GuideSwapFront:")
+                || trimmed.contains("SwapTick: #")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn read_xenia_log_version(root_dir: &Path) -> Option<String> {
         let layout = Self::resolve_storage_layout(root_dir);
         let candidates = [

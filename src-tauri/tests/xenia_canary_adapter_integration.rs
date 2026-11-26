@@ -608,3 +608,67 @@ fn detects_xenia_guide_lle_systems_folder_auto_cold_boot_and_virtual_hdd_profile
         .live_session_orchestrator()
         .should_intercept_guide_button("xbox360"));
 }
+
+#[test]
+fn detects_xenia_runtime_shutdown_and_first_frame_signals_without_false_positives_on_import_tables()
+{
+    // Static XEX import-table dump rows printed during boot MUST NOT trigger shutdown
+    let boot_import_dump = "\
+        i> 00001468 Setup: Initializing Graphics...\n\
+           F 815F05DC 81A728A4 2A8 ( 680) !! HalPowerDownToBackgroundMode\n\
+           F 815F06B8 81A72BD4 028 (  40)    HalReturnToFirmware\n\
+           F 92000DA8 9293C14C 2A8 ( 680) !! HalPowerDownToBackgroundMode\n\
+        !> F8000124 undefined extern call to 81A72C04 HalRegisterXamPowerDownCallback\n\
+        w> F8000124 Unimplemented SMC Command: 1E\n\
+        w> F8000124 Unimplemented SMC Command: 820\n";
+    assert_eq!(
+        XeniaCanaryAdapter::detect_xenia_shutdown_signal(boot_import_dump),
+        None,
+        "import table dumps and unrelated HAL/SMC calls must never trigger shutdown"
+    );
+    assert!(
+        !XeniaCanaryAdapter::detect_xenia_first_frame_ready(boot_import_dump),
+        "setup lines before GPU swap must not report first frame ready"
+    );
+
+    // Real Dashboard Settings -> Turn Off Console
+    assert_eq!(
+        XeniaCanaryAdapter::detect_xenia_shutdown_signal(
+            "!> F8000314 undefined extern call to 9293C14C HalPowerDownToBackgroundMode\n"
+        ),
+        Some("hal_power_down_to_background_mode")
+    );
+
+    // Real Xbox Guide (hud.xex) -> Turn Off Console
+    assert_eq!(
+        XeniaCanaryAdapter::detect_xenia_shutdown_signal(
+            "!> F8000108 undefined extern call to 913FDE84 HalPowerDownToBackgroundMode\n"
+        ),
+        Some("hal_power_down_to_background_mode")
+    );
+
+    // Real SMC power-off command 0x82 and HalReturnToFirmware runtime call
+    assert_eq!(
+        XeniaCanaryAdapter::detect_xenia_shutdown_signal(
+            "w> F8000124 Unimplemented SMC Command: 82\n"
+        ),
+        Some("smc_power_off_command")
+    );
+    assert_eq!(
+        XeniaCanaryAdapter::detect_xenia_shutdown_signal(
+            "i> F8000108 Game requested a hard power off via HalReturnToFirmware\n"
+        ),
+        Some("hal_return_to_firmware")
+    );
+
+    // Real Xenia Guide LLE first GPU presentation markers
+    assert!(XeniaCanaryAdapter::detect_xenia_first_frame_ready(
+        "i> 0100000C SwapTex: #0 resource=ok nulls=0 fmt=6\n"
+    ));
+    assert!(XeniaCanaryAdapter::detect_xenia_first_frame_ready(
+        "i> 0100000C GuideSwapFront: frontbuffer=1F6F8000 1280x720\n"
+    ));
+    assert!(XeniaCanaryAdapter::detect_xenia_first_frame_ready(
+        "i> 0100000C SwapTick: #0 at 0ms fb=1F6F8000 nonzero=0/4096 sum=0\n"
+    ));
+}

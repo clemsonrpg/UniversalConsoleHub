@@ -1,6 +1,9 @@
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -118,6 +121,98 @@ impl SessionEventSink for TauriSessionEventSink {
         if !unlocked.is_empty() {
             let _ = self.app_handle.emit("trophies:unlocked", unlocked);
         }
+    }
+}
+
+struct WatchedXeniaLog {
+    path: PathBuf,
+    pre_len: u64,
+    pre_modified: Option<SystemTime>,
+    offset: u64,
+    attached_to_current_run: bool,
+}
+
+impl WatchedXeniaLog {
+    fn snapshot_pre_launch(paths: Vec<PathBuf>) -> Vec<Self> {
+        paths
+            .into_iter()
+            .map(|path| match fs::metadata(&path) {
+                Ok(meta) => {
+                    let len = meta.len();
+                    let modified = meta.modified().ok();
+                    Self {
+                        path,
+                        pre_len: len,
+                        pre_modified: modified,
+                        offset: len,
+                        attached_to_current_run: len == 0,
+                    }
+                }
+                Err(_) => Self {
+                    path,
+                    pre_len: 0,
+                    pre_modified: None,
+                    offset: 0,
+                    attached_to_current_run: true,
+                },
+            })
+            .collect()
+    }
+
+    /// Reads strictly newly appended complete lines written after process launch.
+    /// Automatically detects Xenia's startup truncation (`O_TRUNC`) and resets offset to 0.
+    fn read_new_chunk(&mut self) -> Option<String> {
+        const MAX_LIVE_CHUNK_BYTES: usize = 524_288;
+        let meta = fs::metadata(&self.path).ok()?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
+
+        if len < self.offset {
+            // Xenia truncated & reopened `xenia.log` for the new session.
+            self.offset = 0;
+            self.attached_to_current_run = true;
+        } else if !self.attached_to_current_run {
+            let mtime_advanced = match (modified, self.pre_modified) {
+                (Some(cur), Some(prev)) => cur > prev,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if len > self.pre_len || mtime_advanced {
+                self.attached_to_current_run = true;
+                if len < self.pre_len {
+                    self.offset = 0;
+                }
+            } else {
+                return None;
+            }
+        }
+
+        if len <= self.offset {
+            return None;
+        }
+
+        let mut file = File::open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let to_read = ((len - self.offset) as usize).min(MAX_LIVE_CHUNK_BYTES);
+        let mut buf = vec![0u8; to_read];
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.truncate(n);
+
+        // Keep trailing incomplete line for the next poll tick so shutdown/frame tokens are
+        // never split across buffer boundaries.
+        let consume_len = if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+            last_nl + 1
+        } else if n >= 4096 {
+            n
+        } else {
+            return None;
+        };
+
+        self.offset += consume_len as u64;
+        Some(String::from_utf8_lossy(&buf[..consume_len]).into_owned())
     }
 }
 
@@ -240,13 +335,30 @@ impl LiveSessionOrchestrator {
     }
 
     pub fn stop_active_session(&self) -> Result<bool, DomainError> {
-        let handle = self
-            .runtime
-            .lock()
-            .map_err(|_| DomainError::Process("session runtime mutex poisoned".to_string()))?
-            .stop_handle
-            .clone();
-        Ok(handle.is_some_and(|h| h.request_stop(Duration::from_secs(3))))
+        let (handle, exiting_snap) = {
+            let mut guard = self
+                .runtime
+                .lock()
+                .map_err(|_| DomainError::Process("session runtime mutex poisoned".to_string()))?;
+            let h = guard.stop_handle.clone();
+            let snap = if h.is_some() && guard.snapshot.phase == ActiveSessionPhase::Running {
+                guard.snapshot.phase = ActiveSessionPhase::Exiting;
+                Some(guard.snapshot.clone())
+            } else {
+                None
+            };
+            (h, snap)
+        };
+        let hooks = self.current_hooks();
+        if let Some(snap) = exiting_snap.as_ref() {
+            hooks.event_sink.on_session_exiting(snap);
+            let _ = hooks.window_hook.prepare_seamless_return();
+        }
+        let requested = handle.is_some_and(|h| h.request_stop(Duration::from_secs(3)));
+        if !requested && exiting_snap.is_some() {
+            hooks.window_hook.release_boot_curtain_topmost();
+        }
+        Ok(requested)
     }
 
     /// Re-focuses the running emulator's window (e.g., when user clicks "Retomar Console" after Alt+Tab
@@ -355,7 +467,92 @@ impl LiveSessionOrchestrator {
         !matches!(console_slug, "xbox360")
     }
 
-    fn spawn_window_handoff_watcher(&self, pid: Option<u32>, promote_fullscreen: bool) {
+    fn spawn_xenia_live_log_watcher(
+        &self,
+        pid: Option<u32>,
+        mut watched_logs: Vec<WatchedXeniaLog>,
+        first_frame_ready: Option<Arc<AtomicBool>>,
+        console_shutdown_reason: Arc<Mutex<Option<&'static str>>>,
+    ) {
+        let Some(target_pid) = pid else {
+            return;
+        };
+        if watched_logs.is_empty() {
+            return;
+        }
+        let orchestrator = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let still_running = orchestrator
+                    .runtime
+                    .lock()
+                    .map(|r| {
+                        r.snapshot.phase == ActiveSessionPhase::Running
+                            && r.snapshot.pid == Some(target_pid)
+                    })
+                    .unwrap_or(false);
+                if !still_running {
+                    break;
+                }
+
+                let mut shutdown_detected: Option<&'static str> = None;
+                for watched in &mut watched_logs {
+                    if let Some(chunk) = watched.read_new_chunk() {
+                        if let Some(flag) = first_frame_ready.as_ref() {
+                            if !flag.load(Ordering::Acquire)
+                                && XeniaCanaryAdapter::detect_xenia_first_frame_ready(&chunk)
+                            {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                        if shutdown_detected.is_none() {
+                            shutdown_detected =
+                                XeniaCanaryAdapter::detect_xenia_shutdown_signal(&chunk);
+                        }
+                    }
+                }
+
+                if let Some(reason) = shutdown_detected {
+                    if let Ok(mut guard) = console_shutdown_reason.lock() {
+                        *guard = Some(reason);
+                    }
+                    // Transition to Exiting and snap the dark Hub Return Curtain cleanly ABOVE
+                    // Xenia BEFORE dispatching WM_CLOSE so teardown is 100% seamless.
+                    let exiting_snap = if let Ok(mut guard) = orchestrator.runtime.lock() {
+                        if guard.snapshot.phase == ActiveSessionPhase::Running
+                            && guard.snapshot.pid == Some(target_pid)
+                        {
+                            guard.snapshot.phase = ActiveSessionPhase::Exiting;
+                            Some(guard.snapshot.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(snap) = exiting_snap.as_ref() {
+                        let hooks = orchestrator.current_hooks();
+                        hooks.event_sink.on_session_exiting(snap);
+                        let _ = hooks.window_hook.prepare_seamless_return();
+                        // Allow the Hub WebView to paint the dark Return Curtain over Xenia
+                        // before sending graceful WM_CLOSE.
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    let _ = orchestrator.stop_active_session();
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        });
+    }
+
+    fn spawn_window_handoff_watcher(
+        &self,
+        pid: Option<u32>,
+        promote_fullscreen: bool,
+        wait_for_first_frame: Option<Arc<AtomicBool>>,
+    ) {
         let Some(target_pid) = pid else {
             return;
         };
@@ -366,8 +563,12 @@ impl LiveSessionOrchestrator {
             // emulator disclaimer prompt without prematurely promoting a transient dialog.
             let mut max_wait = Duration::from_secs(90);
             let fallback_after = Duration::from_secs(30);
+            let first_frame_fallback_after = Duration::from_secs(20);
             let mut surfaced_dialog: Option<isize> = None;
             let mut extended_for_dialog = false;
+            let mut first_frame_seen_at: Option<tokio::time::Instant> = None;
+            let mut handed_off = false;
+
             loop {
                 let still_running = orchestrator
                     .runtime
@@ -380,16 +581,8 @@ impl LiveSessionOrchestrator {
                 if !still_running || started.elapsed() >= max_wait {
                     break;
                 }
-                let allow_fallback = started.elapsed() >= fallback_after;
+
                 let hooks = orchestrator.current_hooks();
-                if hooks.window_hook.on_emulator_window_ready(
-                    target_pid,
-                    promote_fullscreen,
-                    allow_fallback,
-                ) {
-                    hooks.event_sink.on_session_window_ready(target_pid);
-                    break;
-                }
                 let dialog_hwnd = hooks
                     .window_hook
                     .surface_blocking_dialog(target_pid, surfaced_dialog);
@@ -398,7 +591,68 @@ impl LiveSessionOrchestrator {
                     extended_for_dialog = true;
                 }
                 surfaced_dialog = dialog_hwnd;
+                if dialog_hwnd.is_some() {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    continue;
+                }
+
+                // When tracking real first GPU frame presentation (e.g. Xenia Guide LLE), keep
+                // Hub's opaque topmost Boot Curtain covering Xenia's shader-preload window until
+                // frame #0 has begun presenting AND Xenia's native `--fullscreen=true` transition
+                // has settled (bounded safely by short timeouts).
+                if let Some(frame_flag) = wait_for_first_frame.as_ref() {
+                    let frame_ready = frame_flag.load(Ordering::Acquire)
+                        || started.elapsed() >= first_frame_fallback_after;
+                    if !frame_ready {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        continue;
+                    }
+                    let seen_at =
+                        *first_frame_seen_at.get_or_insert_with(tokio::time::Instant::now);
+                    if promote_fullscreen
+                        && !hooks.window_hook.is_emulator_window_fullscreen(target_pid)
+                        && seen_at.elapsed() < Duration::from_millis(1500)
+                    {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        continue;
+                    }
+                    // Give the D3D12 flip swapchain a brief settle moment behind the curtain so
+                    // lifting the curtain cuts straight to live 60 FPS console video.
+                    if seen_at.elapsed() < Duration::from_millis(120) {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        continue;
+                    }
+                }
+
+                let allow_fallback = started.elapsed() >= fallback_after;
+                if hooks.window_hook.on_emulator_window_ready(
+                    target_pid,
+                    promote_fullscreen,
+                    allow_fallback,
+                ) {
+                    hooks.event_sink.on_session_window_ready(target_pid);
+                    handed_off = true;
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+
+            // Safety guarantee: never leave the Hub window pinned always-on-top if handoff timed out.
+            if !handed_off {
+                let still_running = orchestrator
+                    .runtime
+                    .lock()
+                    .map(|r| {
+                        r.snapshot.phase == ActiveSessionPhase::Running
+                            && r.snapshot.pid == Some(target_pid)
+                    })
+                    .unwrap_or(false);
+                if still_running {
+                    orchestrator
+                        .current_hooks()
+                        .window_hook
+                        .release_boot_curtain_topmost();
+                }
             }
         });
     }
@@ -575,6 +829,39 @@ impl LiveSessionOrchestrator {
         )?;
         let boot_title = adapter.system_boot_display_title().to_string();
 
+        // Snapshot Xenia log offsets BEFORE spawning so the live shutdown & first-frame watcher
+        // strictly observes bytes emitted by this run (never stale lines from earlier sessions).
+        let (xenia_watched_logs, wait_for_first_frame) = if emu.slug == "xenia-canary" {
+            let layout = XeniaCanaryAdapter::resolve_storage_layout(&install.root_dir);
+            let raw_toml = layout
+                .config_path
+                .as_deref()
+                .and_then(|p| XeniaCanaryAdapter::read_bounded_utf8(p, 262_144));
+            let is_guide_lle = XeniaCanaryAdapter::is_guide_lle_installation(
+                &install.root_dir,
+                raw_toml.as_deref(),
+            );
+            let flush_log_enabled = raw_toml
+                .as_deref()
+                .and_then(|r| XeniaCanaryAdapter::parse_toml_bool_key(r, "flush_log"))
+                .unwrap_or(true);
+            let watched = WatchedXeniaLog::snapshot_pre_launch(
+                XeniaCanaryAdapter::resolve_candidate_log_paths(
+                    &install.executable_path,
+                    &install.root_dir,
+                ),
+            );
+            let frame_flag = if is_guide_lle && flush_log_enabled {
+                Some(Arc::new(AtomicBool::new(false)))
+            } else {
+                None
+            };
+            (watched, frame_flag)
+        } else {
+            (Vec::new(), None)
+        };
+        let console_shutdown_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+
         let intercept_guide = self.should_intercept_guide_button(console_slug);
         let RuntimeHooks {
             window_hook,
@@ -640,7 +927,15 @@ impl LiveSessionOrchestrator {
         }
 
         event_sink.on_session_started(&snapshot);
-        self.spawn_window_handoff_watcher(pid, wants_fs);
+        if !xenia_watched_logs.is_empty() {
+            self.spawn_xenia_live_log_watcher(
+                pid,
+                xenia_watched_logs,
+                wait_for_first_frame.clone(),
+                console_shutdown_reason.clone(),
+            );
+        }
+        self.spawn_window_handoff_watcher(pid, wants_fs, wait_for_first_frame);
 
         // Spawn background Tokio watcher
         let orchestrator = self.clone();
@@ -658,6 +953,7 @@ impl LiveSessionOrchestrator {
                     emu_version,
                     started_at,
                     false,
+                    console_shutdown_reason,
                 )
                 .await;
         });
@@ -761,6 +1057,37 @@ impl LiveSessionOrchestrator {
         let wants_fs = self.wants_fullscreen_promotion(console_slug);
         let cmd = adapter.build_game_boot_command_with_options(&install, target_file, wants_fs)?;
 
+        let (xenia_watched_logs, wait_for_first_frame) = if emu.slug == "xenia-canary" {
+            let layout = XeniaCanaryAdapter::resolve_storage_layout(&install.root_dir);
+            let raw_toml = layout
+                .config_path
+                .as_deref()
+                .and_then(|p| XeniaCanaryAdapter::read_bounded_utf8(p, 262_144));
+            let is_guide_lle = XeniaCanaryAdapter::is_guide_lle_installation(
+                &install.root_dir,
+                raw_toml.as_deref(),
+            );
+            let flush_log_enabled = raw_toml
+                .as_deref()
+                .and_then(|r| XeniaCanaryAdapter::parse_toml_bool_key(r, "flush_log"))
+                .unwrap_or(true);
+            let watched = WatchedXeniaLog::snapshot_pre_launch(
+                XeniaCanaryAdapter::resolve_candidate_log_paths(
+                    &install.executable_path,
+                    &install.root_dir,
+                ),
+            );
+            let frame_flag = if is_guide_lle && flush_log_enabled {
+                Some(Arc::new(AtomicBool::new(false)))
+            } else {
+                None
+            };
+            (watched, frame_flag)
+        } else {
+            (Vec::new(), None)
+        };
+        let console_shutdown_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+
         let local_user_id = self.resolve_active_local_user_id(console_slug);
         let started_at = now_utc_rfc3339();
         let session = self.session_service.start_recorded_session_for_local_user(
@@ -850,7 +1177,15 @@ impl LiveSessionOrchestrator {
         }
 
         event_sink.on_session_started(&snapshot);
-        self.spawn_window_handoff_watcher(pid, self.wants_fullscreen_promotion(console_slug));
+        if !xenia_watched_logs.is_empty() {
+            self.spawn_xenia_live_log_watcher(
+                pid,
+                xenia_watched_logs,
+                wait_for_first_frame.clone(),
+                console_shutdown_reason.clone(),
+            );
+        }
+        self.spawn_window_handoff_watcher(pid, wants_fs, wait_for_first_frame);
 
         let orchestrator = self.clone();
         let console_slug_owned = console_slug.to_string();
@@ -869,6 +1204,7 @@ impl LiveSessionOrchestrator {
                     emu_version,
                     started_at,
                     true,
+                    console_shutdown_reason,
                 )
                 .await;
         });
@@ -888,6 +1224,7 @@ impl LiveSessionOrchestrator {
         emulator_version: String,
         started_at: String,
         is_game_session: bool,
+        console_shutdown_reason: Arc<Mutex<Option<&'static str>>>,
     ) {
         let mut wait_fut = Box::pin(handle.wait());
         let mut heartbeat_tick = tokio::time::interval(self.heartbeat_interval);
@@ -920,10 +1257,16 @@ impl LiveSessionOrchestrator {
         };
 
         // Transition Running -> Exiting and immediately notify Hub to show the dark Return Curtain
+        // (skip duplicate emission if graceful shutdown already raised the curtain before WM_CLOSE).
         let exiting_snap = if let Ok(mut guard) = self.runtime.lock() {
+            let already_exiting = guard.snapshot.phase == ActiveSessionPhase::Exiting;
             guard.snapshot.phase = ActiveSessionPhase::Exiting;
             guard.stop_handle = None;
-            Some(guard.snapshot.clone())
+            if already_exiting {
+                None
+            } else {
+                Some(guard.snapshot.clone())
+            }
         } else {
             None
         };
@@ -932,6 +1275,7 @@ impl LiveSessionOrchestrator {
         }
 
         let ended_at = now_utc_rfc3339();
+        let detected_console_shutdown = console_shutdown_reason.lock().ok().and_then(|g| *g);
         let xenia_log_analysis = if emulator_slug == "xenia-canary" {
             self.repos
                 .list_emulators()
@@ -946,33 +1290,45 @@ impl LiveSessionOrchestrator {
 
         let (exit_code, exit_status, diagnostic, stopped_by_user_flag) = match exit_result {
             Ok(exit) => {
-                let status = if exit.stopped_by_user {
-                    EXIT_STATUS_USER_STOPPED.to_string()
-                } else if exit.exit_code == Some(0) {
-                    EXIT_STATUS_CLEAN.to_string()
+                if let Some(reason) = detected_console_shutdown {
+                    let status = if exit.exit_code == Some(0) {
+                        EXIT_STATUS_CLEAN.to_string()
+                    } else {
+                        EXIT_STATUS_USER_STOPPED.to_string()
+                    };
+                    let diag = format!(
+                        "Console Xbox 360 desligado pelo menu nativo do console ({reason}) e encerrado com segurança — retorno ao Universal Console Hub concluído."
+                    );
+                    (exit.exit_code, status, diag, true)
                 } else {
-                    EXIT_STATUS_NON_ZERO.to_string()
-                };
-                let stderr_summary = exit.stderr_tail.join(" | ");
-                let mut diag = if let Some(adapter) = self.adapters.get(&emulator_slug) {
-                    adapter
-                        .parse_exit_status(exit.exit_code, &stderr_summary)
-                        .diagnostic
-                } else {
-                    format!(
-                        "Processo encerrado ({status}, código {:?}).",
-                        exit.exit_code
-                    )
-                };
-                if !exit.stopped_by_user {
-                    if let Some(crash) = xenia_log_analysis
-                        .as_ref()
-                        .and_then(|a| a.last_crash_summary.as_deref())
-                    {
-                        diag = format!("{diag} — xenia.log: {crash}");
+                    let status = if exit.stopped_by_user {
+                        EXIT_STATUS_USER_STOPPED.to_string()
+                    } else if exit.exit_code == Some(0) {
+                        EXIT_STATUS_CLEAN.to_string()
+                    } else {
+                        EXIT_STATUS_NON_ZERO.to_string()
+                    };
+                    let stderr_summary = exit.stderr_tail.join(" | ");
+                    let mut diag = if let Some(adapter) = self.adapters.get(&emulator_slug) {
+                        adapter
+                            .parse_exit_status(exit.exit_code, &stderr_summary)
+                            .diagnostic
+                    } else {
+                        format!(
+                            "Processo encerrado ({status}, código {:?}).",
+                            exit.exit_code
+                        )
+                    };
+                    if !exit.stopped_by_user {
+                        if let Some(crash) = xenia_log_analysis
+                            .as_ref()
+                            .and_then(|a| a.last_crash_summary.as_deref())
+                        {
+                            diag = format!("{diag} — xenia.log: {crash}");
+                        }
                     }
+                    (exit.exit_code, status, diag, exit.stopped_by_user)
                 }
-                (exit.exit_code, status, diag, exit.stopped_by_user)
             }
             Err(err) => (
                 None,
