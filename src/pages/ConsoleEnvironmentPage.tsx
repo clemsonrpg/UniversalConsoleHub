@@ -136,10 +136,9 @@ export function ConsoleEnvironmentPage({
     emulator?.integrationPhase === 'phase_5_live';
   const activeInspection = environment.emulatorInspection ?? rpcs3Inspection;
   const emulatorDisplayName = emulator?.name ?? (isPs3Playable ? 'RPCS3' : consoleRecord.name);
-  const emulatorConfigured = Boolean(
-    (activeInspection?.configured && activeInspection.installation?.isValid) ||
-      (emulator?.executablePath && consoleProfile?.emulatorStatus.value === 'available')
-  );
+  const emulatorConfigured = activeInspection
+    ? Boolean(activeInspection.configured && activeInspection.installation?.isValid)
+    : Boolean(emulator?.executablePath && consoleProfile?.emulatorStatus.value === 'available');
   const systemBootReady = Boolean(
     isConsoleLive &&
       activeInspection?.readiness?.systemFilesPresent &&
@@ -229,8 +228,12 @@ export function ConsoleEnvironmentPage({
         kind: 'ok',
         text:
           status === 'runtime_confirmed'
-            ? `Verificação runtime de ${dashLabel} registrada com sucesso.`
-            : `Falha de verificação runtime de ${dashLabel} registrada.`,
+            ? isXbox360
+              ? 'Verificação runtime do Dashboard Parcial (dash.xex) registrada com sucesso.'
+              : 'Verificação runtime do PS3 XMB registrada com sucesso.'
+            : isXbox360
+              ? 'Falha de verificação runtime do Dashboard Parcial (dash.xex) registrada.'
+              : 'Falha de verificação runtime do PS3 XMB registrada.',
       });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });

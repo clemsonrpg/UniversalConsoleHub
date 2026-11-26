@@ -90,13 +90,13 @@ impl XeniaCanaryAdapter {
     }
 
     pub(crate) fn read_bounded_utf8(path: &Path, limit: usize) -> Option<String> {
-        let mut file = File::open(path).ok()?;
-        let mut buf = vec![0u8; limit];
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
+        let file = File::open(path).ok()?;
+        let mut buf = Vec::with_capacity(limit.min(4096));
+        file.take(limit as u64).read_to_end(&mut buf).ok()?;
+        if buf.is_empty() {
             return None;
         }
-        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     /// Reads a string key like `content_root = "..."` from `xenia-canary.config.toml` safely without mutating the file.

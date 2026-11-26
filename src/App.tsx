@@ -601,9 +601,10 @@ export function App() {
     emulatorSlug: string,
     filePath: string
   ) => {
-    await client.registerFirmwareFile(consoleSlug, emulatorSlug, filePath);
+    const rec = await client.registerFirmwareFile(consoleSlug, emulatorSlug, filePath);
     await refreshBootstrap();
     await refreshActiveConsoleEnv();
+    return rec;
   };
 
   const handleUpdateSetting = async (key: string, value: string) => {
@@ -772,7 +773,11 @@ interface AppThemedWorkspaceProps {
   onConfigureEmulator: (slug: string, exePath: string) => Promise<void>;
   onInspectRpcs3: () => Promise<void>;
   onInspectEmulator: (slug: string) => Promise<void>;
-  onRegisterFirmware: (consoleSlug: string, emuSlug: string, filePath: string) => Promise<void>;
+  onRegisterFirmware: (
+    consoleSlug: string,
+    emuSlug: string,
+    filePath: string
+  ) => Promise<import('./types/domain').FirmwareRecordDto | void>;
   onUpdateSetting: (key: string, value: string) => Promise<void>;
   onCreateBackup: () => Promise<import('./types/domain').BackupReport>;
   onInspectBackup: (path: string) => Promise<import('./types/domain').BackupInspectionReport>;

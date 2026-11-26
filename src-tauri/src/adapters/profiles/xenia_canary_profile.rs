@@ -73,10 +73,11 @@ impl XeniaCanaryProfileProvider {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if is_dir && name.to_ascii_lowercase().ends_with(".dir") {
+            let matched_xuid = Self::extract_profile_xuid(name);
+            if is_dir && (name.to_ascii_lowercase().ends_with(".dir") || matched_xuid.is_some()) {
                 *gpd_count += Self::count_gpd_files(&path);
             }
-            let Some(xuid) = Self::extract_profile_xuid(name) else {
+            let Some(xuid) = matched_xuid else {
                 continue;
             };
 
@@ -352,8 +353,12 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
                 XeniaCanaryAdapter::parse_toml_string_key(&raw, "logged_profile_slot_0_xuid")
             });
 
-        let dash_present = root_dir.join("dash.xex").is_file()
-            && XeniaCanaryAdapter::is_valid_xex2_file(&root_dir.join("dash.xex"));
+        let dash_present = [
+            root_dir.join("dash.xex"),
+            layout.storage_root.join("dash.xex"),
+        ]
+        .iter()
+        .any(|p| p.is_file() && XeniaCanaryAdapter::is_valid_xex2_file(p));
 
         let metadata = json!({
             "portableMode": layout.portable_mode,

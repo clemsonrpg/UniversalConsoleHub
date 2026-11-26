@@ -26,7 +26,7 @@ export interface EmulatorsPageProps {
     consoleSlug: string,
     emulatorSlug: string,
     filePath: string
-  ) => Promise<void>;
+  ) => Promise<FirmwareRecordDto | void>;
 }
 
 type ConfigurableEmulatorTab = 'rpcs3' | 'xenia-canary';
@@ -92,11 +92,20 @@ export function EmulatorsPage({
     setFeedback(null);
     setBusy(true);
     try {
-      await onRegisterFirmware('ps3', 'rpcs3', firmwarePath);
-      setFeedback({
-        kind: 'ok',
-        text: 'Firmware validado localmente via SHA-256 e salvo no banco. Para habilitar o boot do PS3 XMB, instale este .PUP dentro do RPCS3 (File → Install Firmware) e clique em Reinspecionar Disco.',
-      });
+      const rec = await onRegisterFirmware('ps3', 'rpcs3', firmwarePath);
+      if (rec && rec.validationStatus !== 'package_header_and_hash_validated') {
+        setFeedback({
+          kind: 'err',
+          text:
+            rec.notes ||
+            'Cabeçalho SCEUF não reconhecido. Forneça um arquivo PS3UPDAT.PUP legítimo.',
+        });
+      } else {
+        setFeedback({
+          kind: 'ok',
+          text: 'Firmware validado localmente via SHA-256 e salvo no banco. Para habilitar o boot do PS3 XMB, instale este .PUP dentro do RPCS3 (File → Install Firmware) e clique em Reinspecionar Disco.',
+        });
+      }
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
     } finally {
@@ -139,11 +148,22 @@ export function EmulatorsPage({
     setFeedback(null);
     setBusy(true);
     try {
-      await onRegisterFirmware('xbox360', 'xenia-canary', dashXexPath);
-      setFeedback({
-        kind: 'ok',
-        text: 'Arquivo opcional dash.xex validado localmente (cabeçalho XEX2 + SHA-256). O botão Dashboard Parcial (dash.xex) agora fica disponível no ambiente Xbox 360.',
-      });
+      const rec = await onRegisterFirmware('xbox360', 'xenia-canary', dashXexPath);
+      if (rec && rec.validationStatus !== 'xex2_header_and_hash_validated') {
+        setFeedback({
+          kind: 'err',
+          text:
+            rec.notes ||
+            'Cabeçalho XEX2 não encontrado. Forneça um arquivo dash.xex legítimo do seu console.',
+        });
+      } else {
+        setFeedback({
+          kind: 'ok',
+          text: xeniaInspection.configured
+            ? 'Arquivo opcional dash.xex validado localmente (cabeçalho XEX2 + SHA-256). O botão Dashboard Parcial (dash.xex) agora fica disponível no ambiente Xbox 360.'
+            : 'Arquivo opcional dash.xex validado localmente (cabeçalho XEX2 + SHA-256). Configure o xenia_canary.exe acima para habilitar o botão Dashboard Parcial (dash.xex).',
+        });
+      }
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
     } finally {

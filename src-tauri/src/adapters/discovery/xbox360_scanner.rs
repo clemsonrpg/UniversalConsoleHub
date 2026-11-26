@@ -9,8 +9,8 @@ use crate::domain::scanner::{
 use crate::infrastructure::system::security::SecurityManager;
 
 use super::xex_stfs::{
-    is_launchable_stfs_content_type, parse_stfs_metadata, parse_xex2_metadata, probe_file_header,
-    MAX_HEADER_PROBE_BYTES,
+    has_stfs_magic, is_launchable_stfs_content_type, parse_stfs_metadata, parse_xex2_metadata,
+    probe_file_header, MAX_HEADER_PROBE_BYTES,
 };
 
 const MAX_SCAN_DEPTH: usize = 16;
@@ -211,7 +211,10 @@ impl Xbox360GameDiscovery {
                     });
                 }
                 None => {
-                    // Probe extensionless Xbox 360 STFS / GOD / XBLA packages safely
+                    // Check 4-byte STFS magic first before reading the full 64 KB header
+                    if !has_stfs_magic(&path) {
+                        continue;
+                    }
                     let Some(header) = probe_file_header(&path, MAX_HEADER_PROBE_BYTES) else {
                         continue;
                     };

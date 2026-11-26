@@ -562,6 +562,24 @@ export function createStatefulTestTransport(): HubTransport {
         }
         case 'inspect_rpcs3':
           return structuredClone(state.rpcs3Inspection) as T;
+        case 'inspect_emulator': {
+          const slug = String(args?.slug ?? 'rpcs3');
+          if (slug === 'rpcs3') {
+            return structuredClone({
+              emulatorSlug: 'rpcs3',
+              consoleSlug: 'ps3',
+              ...state.rpcs3Inspection,
+            }) as T;
+          }
+          return structuredClone({
+            emulatorSlug: slug,
+            consoleSlug: slug === 'xenia-canary' ? 'xbox360' : 'unknown',
+            configured: false,
+            installation: null,
+            readiness: null,
+            diagnostic: `${slug} ainda não configurado.`,
+          }) as T;
+        }
         case 'register_firmware_file': {
           const consoleSlug = String(args?.consoleSlug ?? 'ps3');
           const emulatorSlug = String(args?.emulatorSlug ?? 'rpcs3');

@@ -108,4 +108,44 @@ describe('EmulatorsPage (Multi-Emulator PS3 + Xbox 360 Xenia Canary)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reinspecionar Disco/i }));
     await waitFor(() => expect(onInspectEmulator).toHaveBeenCalledWith('xenia-canary'));
   });
+
+  it('shows honest error feedback when an invalid non-XEX2 file is submitted as dash.xex', async () => {
+    const onRegisterFirmware = vi.fn().mockResolvedValue({
+      id: 'fw-bad',
+      consoleSlug: 'xbox360',
+      emulatorSlug: 'xenia-canary',
+      fileRole: 'system_firmware_package',
+      filePath: 'D:\\bad.xex',
+      fileSizeBytes: 128,
+      sha256: '0'.repeat(64),
+      validationStatus: 'unrecognized_xex2_header',
+      notes: 'Cabeçalho XEX2 não encontrado nos primeiros 4 bytes.',
+      validatedAt: '2026-11-26T12:00:00Z',
+    });
+
+    render(
+      <EmulatorsPage
+        emulators={emulators}
+        firmwareRecords={[]}
+        rpcs3Inspection={rpcs3Inspection}
+        emulatorInspections={{ 'xenia-canary': xeniaInspection }}
+        onConfigureEmulator={async () => {}}
+        onInspectRpcs3={async () => {}}
+        onRegisterFirmware={onRegisterFirmware}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Xbox 360 · Xenia Canary/i }));
+    fireEvent.change(screen.getByLabelText(/Validar dash\.xex \(Opcional/i), {
+      target: { value: 'D:\\bad.xex' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Validar dash\.xex/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Cabeçalho XEX2 não encontrado/i)).toBeInTheDocument()
+    );
+    expect(
+      screen.queryByText(/O botão Dashboard Parcial \(dash\.xex\) agora fica disponível/i)
+    ).not.toBeInTheDocument();
+  });
 });

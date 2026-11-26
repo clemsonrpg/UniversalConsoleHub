@@ -146,15 +146,23 @@ pub fn parse_stfs_metadata(bytes: &[u8]) -> Option<StfsMetadata> {
 }
 
 pub fn probe_file_header(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = vec![0u8; limit];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(limit.min(4096));
+    file.take(limit as u64).read_to_end(&mut buf).ok()?;
     if buf.is_empty() {
         None
     } else {
         Some(buf)
     }
+}
+
+pub fn has_stfs_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok()
+        && (&magic == b"CON " || &magic == b"LIVE" || &magic == b"PIRS")
 }
 
 #[cfg(test)]

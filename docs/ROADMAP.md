@@ -34,10 +34,10 @@ Entregou a camada completa de ambientes independentes por console (`ConsoleEnvir
 
 ### Phase 5 — Additional Playable Consoles (Um por Vez, com Validação Real)
 Cada console só é marcado funcional após verificação independente das etapas aplicáveis (nunca generalizando compatibilidade universal de títulos):
-1. **PlayStation 2 — PCSX2 (Qt)** (PS2 Browser autêntico + Direct Game Boot)
-2. **Nintendo Wii / GameCube — Dolphin** (Wii System Menu / GC IPL autênticos + Direct Game Boot)
-3. **Xbox Original — xemu** (Xbox Dashboard via HDD + Direct Game Boot)
-4. **Xbox 360 — Xenia Canary** (Ambiente Integrado Alternativo explícito + Direct Game Boot; `PARTIAL_DASHBOARD` documentado)
+1. **Xbox 360 — Xenia Canary** *(Fase 5.1 — IMPLEMENTADA & VERIFICADA NAS 3 CAMADAS; confirmação runtime final no hardware do usuário)*: Fundação multi-emulador (`inspect_emulator` — 47 comandos IPC, `EmulatorsPage` multi-emulador, lançamento *seamless* multi-console), `XeniaCanaryAdapter`, `Xbox360GameDiscovery` (`XEX2` + `STFS/GOD/XBLA` + `.iso`/`.zar`), `XeniaCanaryProfileProvider` somente leitura, Ambiente Integrado Alternativo explícito + Direct Game Boot primário + `PARTIAL_DASHBOARD` opcional (`dash.xex`).
+2. **PlayStation 2 — PCSX2 (Qt)** *(Próxima)* (PS2 Browser autêntico + Direct Game Boot)
+3. **Nintendo Wii / GameCube — Dolphin** (Wii System Menu / GC IPL autênticos + Direct Game Boot)
+4. **Xbox Original — xemu** (Xbox Dashboard via HDD + Direct Game Boot)
 5. **PlayStation 4 — shadPS4** *(Experimental)* (Ambiente Integrado Alternativo explícito + selo `EXPERIMENTAL` + Direct Game Boot; Orbis OS `UNSUPPORTED`)
 
 ### Phase 6 — Advanced Hardware Experience & Authorized Integrations
