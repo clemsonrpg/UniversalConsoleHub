@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::adapters::xenia_canary::{Xbox360DashboardDiagnostics, XeniaConfigApplyReport};
 use crate::application::backup_service::BackupFileEntry;
 use crate::application::console_profile_sync_service::ConsoleProfileOverviewDto;
 use crate::application::environment_service::ConsoleEnvironmentDto;
@@ -508,4 +509,49 @@ pub fn focus_active_session_window(services: State<'_, AppServices>) -> bool {
     services
         .live_session_orchestrator()
         .focus_active_session_window()
+}
+
+#[tauri::command]
+pub fn get_xbox360_dashboard_diagnostics(
+    services: State<'_, AppServices>,
+) -> Result<Xbox360DashboardDiagnostics, DomainError> {
+    services.get_xbox360_dashboard_diagnostics()
+}
+
+#[tauri::command]
+pub fn apply_xenia_dashboard_config(
+    disable_protect_zero: bool,
+    enable_avatars: bool,
+    services: State<'_, AppServices>,
+) -> Result<XeniaConfigApplyReport, DomainError> {
+    services.apply_xenia_dashboard_config(disable_protect_zero, enable_avatars)
+}
+
+#[tauri::command]
+pub fn toggle_session_guide_overlay(services: State<'_, AppServices>) -> bool {
+    services
+        .live_session_orchestrator()
+        .toggle_session_guide_overlay()
+}
+
+#[tauri::command]
+pub async fn switch_session_to_game(
+    game_id: String,
+    services: State<'_, AppServices>,
+) -> Result<ActiveSessionSnapshot, DomainError> {
+    services
+        .live_session_orchestrator()
+        .switch_session_to_game(&game_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn switch_session_to_system(
+    console_slug: String,
+    services: State<'_, AppServices>,
+) -> Result<ActiveSessionSnapshot, DomainError> {
+    services
+        .live_session_orchestrator()
+        .switch_session_to_system(&console_slug)
+        .await
 }

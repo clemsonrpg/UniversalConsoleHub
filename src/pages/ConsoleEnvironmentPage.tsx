@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Play, RefreshCw, Tv } from 'lucide-react';
+import { AlertTriangle, Play, RefreshCw, ShieldCheck, Tv, Wrench } from 'lucide-react';
 import { resolveCoverAssetUrl } from '../api/tauriClient';
 import { DataOriginBadge } from '../components/ActiveSessionBanner';
 import { CapabilityBadge } from '../components/CapabilityBadge';
@@ -17,6 +17,8 @@ import type {
   ScanSummaryDto,
   TrophyCenterOverviewDto,
   TrophySyncReport,
+  Xbox360DashboardDiagnostics,
+  XeniaConfigApplyReport,
 } from '../types/domain';
 import {
   formatAvailabilityStatus,
@@ -48,10 +50,29 @@ const SEVEN_VERIFICATION_FEATURES: RuntimeVerificationFeature[] = [
   'hub_return',
 ];
 
+function parseLocalUserAvatars(nativeMetadataJson?: string | null): Record<string, string> {
+  if (!nativeMetadataJson) return {};
+  try {
+    const parsed = JSON.parse(nativeMetadataJson) as { localUserAvatars?: Record<string, unknown> };
+    const map = parsed?.localUserAvatars;
+    if (!map || typeof map !== 'object') return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === 'string' && v.trim().length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export interface ConsoleEnvironmentPageProps {
   environment: ConsoleEnvironmentDto;
   consoleProfile?: ConsoleProfileOverviewDto | null;
   consoleTrophyOverview?: TrophyCenterOverviewDto | null;
+  xbox360Diagnostics?: Xbox360DashboardDiagnostics | null;
   activeSession?: ActiveSessionSnapshot | null;
   onBack: () => void;
   onOpenEmulators: () => void;
@@ -70,12 +91,18 @@ export interface ConsoleEnvironmentPageProps {
   onLaunchSystem?: (consoleSlug: string) => Promise<void>;
   onLaunchGame?: (gameId: string, versionId?: string | null) => Promise<void>;
   onRecordVerification?: (request: RecordRuntimeVerificationRequest) => Promise<void>;
+  onRefreshXbox360Diagnostics?: () => Promise<void>;
+  onApplyXeniaDashboardConfig?: (
+    disableProtectZero: boolean,
+    enableAvatars: boolean
+  ) => Promise<XeniaConfigApplyReport>;
 }
 
 export function ConsoleEnvironmentPage({
   environment,
   consoleProfile,
   consoleTrophyOverview,
+  xbox360Diagnostics = null,
   activeSession,
   onBack,
   onOpenEmulators,
@@ -91,6 +118,8 @@ export function ConsoleEnvironmentPage({
   onLaunchSystem,
   onLaunchGame,
   onRecordVerification,
+  onRefreshXbox360Diagnostics,
+  onApplyXeniaDashboardConfig,
 }: ConsoleEnvironmentPageProps) {
   const {
     console: consoleRecord,
@@ -124,7 +153,15 @@ export function ConsoleEnvironmentPage({
   const [consoleFullscreen, setConsoleFullscreen] = useState(
     settingMap.get('fullscreen') ?? 'true'
   );
+  const [returnToDashOnGameExit, setReturnToDashOnGameExit] = useState(
+    settingMap.get('return_to_dashboard_on_game_exit') ?? 'true'
+  );
   const [consoleNotes, setConsoleNotes] = useState(settingMap.get('custom_notes') ?? '');
+  const [confirmXeniaConfigOpen, setConfirmXeniaConfigOpen] = useState(false);
+  const [applyDisableProtectZero, setApplyDisableProtectZero] = useState(false);
+  const [applyEnableAvatars, setApplyEnableAvatars] = useState(true);
+
+  const localUserAvatars = parseLocalUserAvatars(consoleProfile?.profile?.nativeMetadataJson);
 
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
   const isPs3Playable = consoleRecord.slug === 'ps3';
@@ -313,8 +350,48 @@ export function ConsoleEnvironmentPage({
     try {
       await onUpdateConsoleSetting(consoleRecord.slug, 'preferred_boot_mode', preferredBootMode);
       await onUpdateConsoleSetting(consoleRecord.slug, 'fullscreen', consoleFullscreen);
+      if (isXbox360) {
+        await onUpdateConsoleSetting(
+          consoleRecord.slug,
+          'return_to_dashboard_on_game_exit',
+          returnToDashOnGameExit
+        );
+      }
       await onUpdateConsoleSetting(consoleRecord.slug, 'custom_notes', consoleNotes);
       setFeedback({ kind: 'ok', text: 'Configurações independentes do console salvas no SQLite.' });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenXeniaConfigConfirm = () => {
+    setApplyDisableProtectZero(
+      Boolean(
+        xbox360Diagnostics?.configProtectZero === true &&
+          (xbox360Diagnostics.lastCrashSummary !== null ||
+            xbox360Diagnostics.dashGeneration === 'Blades')
+      )
+    );
+    setApplyEnableAvatars(xbox360Diagnostics?.configAllowAvatarInitialization !== true);
+    setConfirmXeniaConfigOpen(true);
+  };
+
+  const handleConfirmApplyXeniaConfig = async () => {
+    if (!onApplyXeniaDashboardConfig) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const report = await onApplyXeniaDashboardConfig(
+        applyDisableProtectZero,
+        applyEnableAvatars
+      );
+      setConfirmXeniaConfigOpen(false);
+      setFeedback({
+        kind: 'ok',
+        text: `Configuração Xenia atualizada com segurança (${report.updatedKeys.join(', ')}). Backup criado em: ${report.backupPath}`,
+      });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
     } finally {
@@ -587,23 +664,35 @@ export function ConsoleEnvironmentPage({
               </p>
             ) : (
               <ul className={styles.list}>
-                {consoleProfile.localUsers.map((user) => (
-                  <li key={user.id} className={styles.listItem}>
-                    <div>
-                      <strong>{user.displayName}</strong>{' '}
-                      <span className={styles.mono}>({user.nativeUserKey})</span>
-                      <div className={styles.muted}>
-                        Caminho real: <span className={styles.mono}>{user.sourcePath}</span> ·
-                        Visto em: {user.lastSeenAt}
+                {consoleProfile.localUsers.map((user) => {
+                  const avatarUrl = resolveCoverAssetUrl(localUserAvatars[user.nativeUserKey] ?? null);
+                  return (
+                    <li key={user.id} className={styles.listItem}>
+                      <div className={envStyles.localUserRow}>
+                        {avatarUrl ? (
+                          <img
+                            src={avatarUrl}
+                            alt={`Gamerpic de ${user.displayName}`}
+                            className={envStyles.localUserAvatar}
+                          />
+                        ) : null}
+                        <div>
+                          <strong>{user.displayName}</strong>{' '}
+                          <span className={styles.mono}>({user.nativeUserKey})</span>
+                          <div className={styles.muted}>
+                            Caminho real: <span className={styles.mono}>{user.sourcePath}</span> ·
+                            Visto em: {user.lastSeenAt}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                    {user.availabilityStatus === 'missing_on_disk' ? (
-                      <span className={envStyles.missingBadge}>Ausente no disco</span>
-                    ) : (
-                      <DataOriginBadge origin="native_platform" />
-                    )}
-                  </li>
-                ))}
+                      {user.availabilityStatus === 'missing_on_disk' ? (
+                        <span className={envStyles.missingBadge}>Ausente no disco</span>
+                      ) : (
+                        <DataOriginBadge origin="native_platform" />
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -1059,6 +1148,169 @@ export function ConsoleEnvironmentPage({
             </section>
           ) : null}
 
+          {isXbox360 && xbox360Diagnostics ? (
+            <section className={styles.section} aria-label="Auditoria da Dashboard Xbox 360">
+              <div className={styles.header}>
+                <h2 className={styles.sectionTitle}>
+                  Auditoria Pré-Boot da Dashboard Xbox 360 ({xbox360Diagnostics.emulatorBuildVariant})
+                </h2>
+                <div className={styles.actionsRow}>
+                  {onRefreshXbox360Diagnostics ? (
+                    <button
+                      type="button"
+                      className={styles.btnSecondary}
+                      disabled={busy}
+                      onClick={() => void onRefreshXbox360Diagnostics()}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" style={{ marginRight: 6 }} />
+                      Reauditar
+                    </button>
+                  ) : null}
+                  {onApplyXeniaDashboardConfig && xbox360Diagnostics.configPath ? (
+                    <button
+                      type="button"
+                      className={styles.btnPrimary}
+                      disabled={busy}
+                      onClick={handleOpenXeniaConfigConfirm}
+                    >
+                      <Wrench size={13} aria-hidden="true" style={{ marginRight: 6 }} />
+                      Aplicar Ajustes Recomendados no .toml
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {xbox360Diagnostics.lastCrashSummary ? (
+                <div className={`${styles.banner} ${styles.bannerError}`} role="alert">
+                  <AlertTriangle
+                    size={15}
+                    aria-hidden="true"
+                    style={{ marginRight: 6, verticalAlign: 'text-bottom' }}
+                  />
+                  <strong>Último crash detectado em xenia.log:</strong>{' '}
+                  {xbox360Diagnostics.lastCrashSummary}
+                </div>
+              ) : null}
+
+              <div className={envStyles.profileMetricsGrid}>
+                <div className={envStyles.metricTile}>
+                  <div className={envStyles.metricHeader}>
+                    <span>Dashboard Detectada</span>
+                    <DataOriginBadge
+                      origin={xbox360Diagnostics.dashPath ? 'native_platform' : 'unavailable'}
+                    />
+                  </div>
+                  <div className={envStyles.metricValue}>
+                    {xbox360Diagnostics.dashVersion
+                      ? `${xbox360Diagnostics.dashGeneration ?? 'Desconhecida'} · v${xbox360Diagnostics.dashVersion}`
+                      : 'dash.xex não registrado'}
+                  </div>
+                  <div className={envStyles.metricNote}>
+                    {xbox360Diagnostics.dashBuildNumber
+                      ? `Build ${xbox360Diagnostics.dashBuildNumber} · Recomendado: Metro 2.0.17559.0`
+                      : 'Valide um dash.xex legal do seu console em Emuladores & Firmware'}
+                  </div>
+                </div>
+
+                <div className={envStyles.metricTile}>
+                  <div className={envStyles.metricHeader}>
+                    <span>Arquivos de Sistema (Flash)</span>
+                    <DataOriginBadge
+                      origin={
+                        xbox360Diagnostics.hasXamModule ||
+                        xbox360Diagnostics.foundXzpFiles.length > 0
+                          ? 'native_platform'
+                          : 'unavailable'
+                      }
+                    />
+                  </div>
+                  <div className={envStyles.metricValue}>
+                    xam.xex: {xbox360Diagnostics.hasXamModule ? 'Presente' : 'Ausente'} · hud.xex:{' '}
+                    {xbox360Diagnostics.hasHudModule ? 'Presente' : 'Ausente'}
+                  </div>
+                  <div className={envStyles.metricNote}>
+                    Pacotes .xzp: {xbox360Diagnostics.foundXzpFiles.length} · Fontes .xtt:{' '}
+                    {xbox360Diagnostics.foundFontFiles.length}
+                  </div>
+                </div>
+
+                <div className={envStyles.metricTile}>
+                  <div className={envStyles.metricHeader}>
+                    <span>Configuração Ativa (.toml)</span>
+                    <DataOriginBadge
+                      origin={xbox360Diagnostics.configPath ? 'native_platform' : 'unavailable'}
+                    />
+                  </div>
+                  <div className={envStyles.metricValue}>
+                    kernel: {xbox360Diagnostics.configKernelBuildVersion ?? 'padrão'} ·
+                    protect_zero:{' '}
+                    {xbox360Diagnostics.configProtectZero === null
+                      ? 'padrão'
+                      : String(xbox360Diagnostics.configProtectZero)}
+                  </div>
+                  <div className={envStyles.metricNote}>
+                    guide_button: {String(xbox360Diagnostics.configGuideButton ?? 'padrão')} ·
+                    mount_cache: {String(xbox360Diagnostics.configMountCache ?? 'padrão')} ·
+                    avatares:{' '}
+                    {String(xbox360Diagnostics.configAllowAvatarInitialization ?? 'padrão')}
+                  </div>
+                </div>
+
+                <div className={envStyles.metricTile}>
+                  <div className={envStyles.metricHeader}>
+                    <span>Botão Xbox Guide (Windows)</span>
+                    <DataOriginBadge origin="native_platform" />
+                  </div>
+                  <div className={envStyles.metricValue}>
+                    {xbox360Diagnostics.windowsGamebarInterceptingGuide === true
+                      ? 'Interceptado pela Game Bar'
+                      : xbox360Diagnostics.windowsGamebarInterceptingGuide === false
+                        ? 'Liberado para o Hub / Xenia'
+                        : 'Não verificado'}
+                  </div>
+                  <div className={envStyles.metricNote}>
+                    {xbox360Diagnostics.windowsGamebarInterceptingGuide === true
+                      ? 'Desative "Abrir a Barra de Jogos usando este botão" em Configurações do Windows > Jogos'
+                      : 'Botão físico Xbox Guide (XInput 0x0400) pronto para o Painel de Sessão'}
+                  </div>
+                </div>
+              </div>
+
+              {xbox360Diagnostics.warnings.length > 0 ? (
+                <div className={envStyles.diagListBox}>
+                  <strong>Diagnóstico técnico detalhado:</strong>
+                  <ul className={envStyles.diagList}>
+                    {xbox360Diagnostics.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status">
+                  <ShieldCheck
+                    size={15}
+                    aria-hidden="true"
+                    style={{ marginRight: 6, verticalAlign: 'text-bottom' }}
+                  />
+                  Nenhum conflito crítico detectado nos arquivos e no .toml atual do Xenia.
+                </div>
+              )}
+
+              {xbox360Diagnostics.recommendedConfigChanges.length > 0 ? (
+                <div className={envStyles.diagListBox}>
+                  <strong>Ajustes recomendados no .toml (aplicados apenas mediante confirmação):</strong>
+                  <ul className={envStyles.diagList}>
+                    {xbox360Diagnostics.recommendedConfigChanges.map((rec, idx) => (
+                      <li key={idx} className={styles.mono}>
+                        {rec}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+
           <section className={styles.section}>
             <h2 className={styles.sectionTitle}>Arquivos de Sistema Validados Localmente</h2>
             {firmwareRecords.length === 0 ? (
@@ -1123,6 +1375,23 @@ export function ConsoleEnvironmentPage({
               </select>
             </div>
 
+            {isXbox360 ? (
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="xbox360-return-to-dash">
+                  Retornar para dash.xex ao sair do jogo para a dashboard
+                </label>
+                <select
+                  id="xbox360-return-to-dash"
+                  className={styles.select}
+                  value={returnToDashOnGameExit}
+                  onChange={(e) => setReturnToDashOnGameExit(e.target.value)}
+                >
+                  <option value="true">Ativado (reabrir dash.xex automaticamente)</option>
+                  <option value="false">Desativado (retornar ao Hub)</option>
+                </select>
+              </div>
+            ) : null}
+
             <div className={styles.field} style={{ gridColumn: '1 / -1' }}>
               <label className={styles.label} htmlFor="console-custom-notes">
                 Anotações pessoais para este console
@@ -1159,6 +1428,46 @@ export function ConsoleEnvironmentPage({
           Esta ação remove apenas o diretório da lista de varredura deste console. Nenhum arquivo de
           jogo no disco será apagado.
         </p>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={confirmXeniaConfigOpen}
+        title="Aplicar ajustes recomendados no .toml do Xenia?"
+        confirmLabel="Criar Backup .bak e Aplicar"
+        busy={busy}
+        onConfirm={() => void handleConfirmApplyXeniaConfig()}
+        onCancel={() => setConfirmXeniaConfigOpen(false)}
+      >
+        <p>
+          Um backup completo (<code>.bak</code>) será criado ao lado de{' '}
+          <code>{xbox360Diagnostics?.configPath ?? 'xenia-canary.config.toml'}</code> antes de
+          qualquer alteração. Serão sincronizados <code>kernel_build_version</code>,{' '}
+          <code>guide_button = true</code> e <code>mount_cache = true</code>.
+        </p>
+        <div className={envStyles.confirmOptions}>
+          <label className={envStyles.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={applyEnableAvatars}
+              onChange={(e) => setApplyEnableAvatars(e.target.checked)}
+            />
+            <span>
+              Ativar <code>allow_avatar_initialization = true</code> (avatares do perfil quando
+              suportado pelo build)
+            </span>
+          </label>
+          <label className={envStyles.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={applyDisableProtectZero}
+              onChange={(e) => setApplyDisableProtectZero(e.target.checked)}
+            />
+            <span>
+              Definir <code>protect_zero = false</code> (apenas se sua dashboard atual crashar com
+              Access Violation em 0x00000008; reduz proteção de página zero em jogos)
+            </span>
+          </label>
+        </div>
       </ConfirmDialog>
     </div>
   );

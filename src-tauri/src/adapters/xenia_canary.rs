@@ -1,7 +1,13 @@
-use std::fs::File;
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
+use crate::adapters::discovery::xex_stfs::{
+    parse_xex2_metadata, probe_file_header, MAX_HEADER_PROBE_BYTES,
+};
 use crate::domain::console::{
     CapabilityState, ConsoleCapabilities, FeatureAvailability, FeatureCapability, FeatureKey,
     VerificationLevel,
@@ -15,7 +21,60 @@ use crate::infrastructure::system::security::SecurityManager;
 
 pub const XEX2_MAGIC: &[u8; 4] = b"XEX2";
 const MAX_LOG_PROBE_BYTES: usize = 4096;
-const MAX_CONFIG_PROBE_BYTES: usize = 65536;
+const MAX_LOG_TAIL_BYTES: usize = 98_304;
+const MAX_CONFIG_PROBE_BYTES: usize = 131_072;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Xbox360DashboardDiagnostics {
+    pub emulator_build_variant: String,
+    pub emulator_version: Option<String>,
+    pub config_path: Option<String>,
+    pub dash_path: Option<String>,
+    pub dash_version: Option<String>,
+    pub dash_build_number: Option<u16>,
+    pub dash_generation: Option<String>,
+    pub has_xam_module: bool,
+    pub has_hud_module: bool,
+    pub found_xzp_files: Vec<String>,
+    pub found_font_files: Vec<String>,
+    pub missing_recommended_files: Vec<String>,
+    pub config_kernel_build_version: Option<u32>,
+    pub config_protect_zero: Option<bool>,
+    pub config_guide_button: Option<bool>,
+    pub config_mount_cache: Option<bool>,
+    pub config_allow_avatar_initialization: Option<bool>,
+    pub windows_gamebar_intercepting_guide: Option<bool>,
+    pub last_crash_summary: Option<String>,
+    pub last_exit_intent: Option<String>,
+    pub warnings: Vec<String>,
+    pub recommended_config_changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XeniaConfigApplyReport {
+    pub config_path: String,
+    pub backup_path: String,
+    pub updated_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XeniaLogAnalysis {
+    pub last_crash_summary: Option<String>,
+    pub missing_files: Vec<String>,
+    pub last_exit_intent: Option<String>,
+    pub detected_gamertags: BTreeMap<String, String>,
+}
+
+pub fn classify_xbox360_dashboard_generation(build: u16) -> &'static str {
+    match build {
+        0..=6717 => "Blades",
+        6718..=12416 => "NXE",
+        12417..=14698 => "Kinect",
+        _ => "Metro",
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XeniaStorageLayout {
@@ -38,9 +97,9 @@ impl XeniaCanaryAdapter {
     /// and standard Windows Documents Mode (`%USERPROFILE%\Documents\Xenia`).
     pub fn resolve_storage_layout(root_dir: &Path) -> XeniaStorageLayout {
         let local_portable = root_dir.join("portable.txt").is_file();
-        let local_config = root_dir.join("xenia-canary.config.toml");
+        let local_config = Self::find_config_in_dir(root_dir);
         let local_content = root_dir.join("content");
-        let portable_mode = local_portable || (local_config.is_file() && local_content.is_dir());
+        let portable_mode = local_portable || (local_config.is_some() && local_content.is_dir());
 
         let storage_root = if portable_mode {
             root_dir.to_path_buf()
@@ -48,14 +107,7 @@ impl XeniaCanaryAdapter {
             Self::default_documents_xenia_dir().unwrap_or_else(|| root_dir.to_path_buf())
         };
 
-        let config_candidate = storage_root.join("xenia-canary.config.toml");
-        let config_path = if config_candidate.is_file() {
-            Some(config_candidate)
-        } else if local_config.is_file() {
-            Some(local_config)
-        } else {
-            None
-        };
+        let config_path = Self::find_config_in_dir(&storage_root).or(local_config);
 
         let mut content_dir = Self::find_case_tolerant_dir(&storage_root, &["content", "Content"])
             .unwrap_or_else(|| storage_root.join("content"));
@@ -156,11 +208,89 @@ impl XeniaCanaryAdapter {
         file.read_exact(&mut header).is_ok() && &header == XEX2_MAGIC
     }
 
+    fn find_config_in_dir(dir: &Path) -> Option<PathBuf> {
+        for name in [
+            "xenia-canary.config.toml",
+            "xenia-edge.config.toml",
+            "xenia.config.toml",
+        ] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub fn parse_toml_bool_key(raw: &str, key: &str) -> Option<bool> {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            let Some((lhs, rhs)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if lhs.trim() != key {
+                continue;
+            }
+            let val = rhs.split('#').next().unwrap_or("").trim();
+            if val.eq_ignore_ascii_case("true") {
+                return Some(true);
+            }
+            if val.eq_ignore_ascii_case("false") {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    pub fn parse_toml_u32_key(raw: &str, key: &str) -> Option<u32> {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            let Some((lhs, rhs)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if lhs.trim() != key {
+                continue;
+            }
+            let val = rhs.split('#').next().unwrap_or("").trim();
+            if let Ok(parsed) = val.parse::<u32>() {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+
+    pub fn read_bounded_tail_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len == 0 {
+            return None;
+        }
+        let max_u64 = max_bytes as u64;
+        if len > max_u64 {
+            let _ = file.seek(SeekFrom::End(-(max_u64 as i64)));
+        }
+        let mut buf = Vec::with_capacity((len.min(max_u64)) as usize);
+        file.take(max_u64).read_to_end(&mut buf).ok()?;
+        if buf.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+    }
+
     pub fn read_xenia_log_version(root_dir: &Path) -> Option<String> {
         let layout = Self::resolve_storage_layout(root_dir);
         let candidates = [
             root_dir.join("xenia.log"),
+            root_dir.join("xenia-edge.log"),
             layout.storage_root.join("xenia.log"),
+            layout.storage_root.join("xenia-edge.log"),
         ];
         for log_path in candidates {
             if !log_path.is_file() {
@@ -179,6 +309,452 @@ impl XeniaCanaryAdapter {
             }
         }
         None
+    }
+
+    /// Parses real diagnostic signals from `xenia.log` (read-only): crash dumps, missing flash
+    /// modules, exit-to-dashboard/launch-data intents, and real XUID->Gamertag mappings emitted
+    /// by Xenia's own `ProfileManager` (zero proprietary decryption keys!).
+    pub fn inspect_xenia_log_analysis(root_dir: &Path) -> XeniaLogAnalysis {
+        let layout = Self::resolve_storage_layout(root_dir);
+        let candidates = [
+            root_dir.join("xenia.log"),
+            root_dir.join("xenia-edge.log"),
+            layout.storage_root.join("xenia.log"),
+            layout.storage_root.join("xenia-edge.log"),
+        ];
+        let Some(log_path) = candidates.into_iter().find(|p| p.is_file()) else {
+            return XeniaLogAnalysis::default();
+        };
+        let Some(tail) = Self::read_bounded_tail_utf8(&log_path, MAX_LOG_TAIL_BYTES) else {
+            return XeniaLogAnalysis::default();
+        };
+
+        let mut analysis = XeniaLogAnalysis::default();
+        let mut crash_access: Option<String> = None;
+        let mut crash_pc: Option<String> = None;
+        let mut saw_crash_header = false;
+
+        for line in tail.lines() {
+            let trimmed = line.trim();
+
+            // Extract real Gamertag emitted by Xenia ProfileManager:
+            // "w> ... User clemson rpg (XUID: E03000007A951A6C) doesn't have profile GPD!"
+            if let (Some(u_idx), Some(x_idx)) = (trimmed.find("User "), trimmed.find(" (XUID: ")) {
+                let gamertag = trimmed[u_idx + "User ".len()..x_idx].trim();
+                let after = &trimmed[x_idx + " (XUID: ".len()..];
+                if let Some(end_paren) = after.find(')') {
+                    let xuid = after[..end_paren].trim().to_ascii_uppercase();
+                    if !gamertag.is_empty()
+                        && xuid.len() == 16
+                        && xuid.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        analysis
+                            .detected_gamertags
+                            .insert(xuid, gamertag.to_string());
+                    }
+                }
+            }
+            // "i> ... Loaded clemson rpg (GUID: E03000007A951A6C) to slot 0"
+            if let (Some(l_idx), Some(g_idx)) = (trimmed.find("Loaded "), trimmed.find(" (GUID: "))
+            {
+                let gamertag = trimmed[l_idx + "Loaded ".len()..g_idx].trim();
+                let after = &trimmed[g_idx + " (GUID: ".len()..];
+                if let Some(end_paren) = after.find(')') {
+                    let xuid = after[..end_paren].trim().to_ascii_uppercase();
+                    if !gamertag.is_empty()
+                        && xuid.len() == 16
+                        && xuid.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        analysis
+                            .detected_gamertags
+                            .insert(xuid, gamertag.to_string());
+                    }
+                }
+            }
+
+            if let Some(idx) = trimmed.find("File not found:") {
+                let missing = trimmed[idx + "File not found:".len()..].trim().to_string();
+                if !missing.is_empty() && !analysis.missing_files.contains(&missing) {
+                    analysis.missing_files.push(missing);
+                }
+            } else if trimmed.contains("ResolvePath(xam) failed") {
+                let msg = "ResolvePath(xam) failed - device not found".to_string();
+                if !analysis.missing_files.contains(&msg) {
+                    analysis.missing_files.push(msg);
+                }
+            }
+
+            if trimmed.contains("==== CRASH DUMP ====") {
+                saw_crash_header = true;
+                analysis.last_exit_intent = Some("crash_dump".to_string());
+            } else if saw_crash_header && trimmed.contains("PC:") {
+                if let Some(idx) = trimmed.find("PC:") {
+                    crash_pc = Some(trimmed[idx..].trim().to_string());
+                }
+            } else if saw_crash_header && trimmed.contains("Access violation") {
+                if let Some(idx) = trimmed.find("Access violation") {
+                    crash_access = Some(trimmed[idx..].trim().to_string());
+                }
+            } else if trimmed.contains("Game requested exit to dashboard.") {
+                analysis.last_exit_intent = Some("exit_to_dashboard".to_string());
+            } else if trimmed.contains("Title closed with new launch data") {
+                analysis.last_exit_intent = Some("launch_title_pending".to_string());
+            }
+        }
+
+        if saw_crash_header {
+            let detail = match (crash_access, crash_pc) {
+                (Some(acc), Some(pc)) => format!("{acc} ({pc})"),
+                (Some(acc), None) => acc,
+                (None, Some(pc)) => format!("Crash no guest ({pc})"),
+                (None, None) => "CRASH DUMP registrado no xenia.log".to_string(),
+            };
+            let suffix = if analysis.missing_files.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · Arquivos ausentes no log: {}",
+                    analysis.missing_files.join(", ")
+                )
+            };
+            analysis.last_crash_summary = Some(format!("{detail}{suffix}"));
+        }
+
+        analysis
+    }
+
+    pub fn inspect_dashboard_diagnostics(
+        installation: &EmulatorInstallation,
+        registered_dash: Option<&Path>,
+    ) -> Xbox360DashboardDiagnostics {
+        let layout = Self::resolve_storage_layout(&installation.root_dir);
+        let exe_name = installation
+            .executable_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let emulator_build_variant = if exe_name.contains("edge")
+            || installation
+                .detected_version
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().contains("edge"))
+        {
+            "Xenia Edge".to_string()
+        } else if exe_name.contains("canary") {
+            "Xenia Canary".to_string()
+        } else {
+            "Xenia (Fork Personalizado)".to_string()
+        };
+
+        let local_dash = Self::find_local_dash_xex(installation);
+        let effective_dash = registered_dash
+            .filter(|p| p.is_file() && Self::is_valid_xex2_file(p))
+            .map(Path::to_path_buf)
+            .or(local_dash);
+
+        let mut dash_version = None;
+        let mut dash_build_number = None;
+        let mut dash_generation = None;
+        if let Some(dp) = effective_dash.as_deref() {
+            if let Some(meta) =
+                probe_file_header(dp, MAX_HEADER_PROBE_BYTES).and_then(|b| parse_xex2_metadata(&b))
+            {
+                dash_version = meta.version;
+                dash_build_number = meta.build_number;
+                dash_generation = meta
+                    .build_number
+                    .map(|b| classify_xbox360_dashboard_generation(b).to_string());
+            }
+        }
+
+        let mut has_xam_module = false;
+        let mut has_hud_module = false;
+        let mut found_xzp_files = Vec::new();
+        let mut found_font_files = Vec::new();
+        let mut scan_dirs = Vec::new();
+        if let Some(dash_parent) = effective_dash.as_deref().and_then(|p| p.parent()) {
+            scan_dirs.push(dash_parent.to_path_buf());
+        }
+        if !scan_dirs.iter().any(|d| d == &installation.root_dir) {
+            scan_dirs.push(installation.root_dir.clone());
+        }
+        for dir in scan_dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "xam.xex" | "$flash_xam.xex") {
+                    has_xam_module = true;
+                } else if matches!(lower.as_str(), "hud.xex" | "$flash_hud.xex") {
+                    has_hud_module = true;
+                } else if lower.ends_with(".xzp") && !found_xzp_files.contains(&name) {
+                    found_xzp_files.push(name);
+                } else if (lower.ends_with(".xtt") || lower.ends_with(".ttf"))
+                    && !found_font_files.contains(&name)
+                {
+                    found_font_files.push(name);
+                }
+            }
+        }
+        found_xzp_files.sort();
+        found_font_files.sort();
+
+        let mut missing_recommended_files = Vec::new();
+        if effective_dash.is_none() {
+            missing_recommended_files.push(
+                "dash.xex (dump legal do console — ex.: Blades, NXE ou Metro 17559)".to_string(),
+            );
+        } else {
+            if !has_xam_module
+                && !found_xzp_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case("xam.xzp"))
+            {
+                missing_recommended_files
+                    .push("xam.xex / $flash_xam.xex (ou xam.xzp extraído via xextool)".to_string());
+            }
+            if !found_xzp_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("shrdres.xzp"))
+            {
+                missing_recommended_files
+                    .push("shrdres.xzp (recursos compartilhados da UI)".to_string());
+            }
+            if found_font_files.is_empty() {
+                missing_recommended_files
+                    .push("XenonJKLatin.xtt (fontes do sistema Xbox 360)".to_string());
+            }
+            if !has_hud_module {
+                missing_recommended_files.push(
+                    "hud.xex / $flash_hud.xex (opcional — necessário apenas em forks XAM LLE de Guide nativo)"
+                        .to_string(),
+                );
+            }
+        }
+
+        let raw_toml = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
+        let config_kernel_build_version = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_u32_key(r, "kernel_build_version"));
+        let config_protect_zero = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "protect_zero"));
+        let config_guide_button = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "guide_button"));
+        let config_mount_cache = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "mount_cache"));
+        let config_allow_avatar_initialization = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "allow_avatar_initialization"));
+
+        let windows_gamebar_intercepting_guide = is_windows_gamebar_intercepting_guide();
+        let log_analysis = Self::inspect_xenia_log_analysis(&installation.root_dir);
+
+        let mut warnings = Vec::new();
+        let mut recommended_config_changes = Vec::new();
+
+        if let (Some(dash_b), Some(cfg_b)) = (dash_build_number, config_kernel_build_version) {
+            if u32::from(dash_b) != cfg_b {
+                warnings.push(format!(
+                    "kernel_build_version ({cfg_b}) diverge do build real do dash.xex ({dash_b} · {}).",
+                    dash_generation.as_deref().unwrap_or("Xbox 360")
+                ));
+                recommended_config_changes.push(format!("kernel_build_version = {dash_b}"));
+            }
+        }
+
+        if effective_dash.is_some() && config_protect_zero == Some(true) {
+            warnings.push(
+                "protect_zero = true no arquivo .toml causa crash imediato (Access violation em 0x0000000100000008) em dashboards Xbox 360 (Blades/NXE/Metro)."
+                    .to_string(),
+            );
+            recommended_config_changes.push("protect_zero = false".to_string());
+        }
+
+        if config_guide_button == Some(false) {
+            warnings.push(
+                "guide_button = false impede o envio do botão Xbox do controle ao emulador."
+                    .to_string(),
+            );
+            recommended_config_changes.push("guide_button = true".to_string());
+        }
+
+        if config_mount_cache == Some(false) {
+            warnings.push(
+                "mount_cache = false pode impedir leitura de cache da dashboard e jogos."
+                    .to_string(),
+            );
+            recommended_config_changes.push("mount_cache = true".to_string());
+        }
+
+        if dash_build_number.is_some_and(|b| b >= 6718)
+            && config_allow_avatar_initialization == Some(false)
+        {
+            warnings.push(
+                "Dashboard NXE/Kinect/Metro detectada com allow_avatar_initialization = false (ative somente se possuir o pacote legal de Avatares)."
+                    .to_string(),
+            );
+        }
+
+        if windows_gamebar_intercepting_guide == Some(true) {
+            warnings.push(
+                "Windows Xbox Game Bar está interceptando o botão Xbox do controle. Desative 'Abrir a Game Bar usando este botão em um controle' nas Configurações do Windows para o Guide ir direto ao console."
+                    .to_string(),
+            );
+        }
+
+        if let Some(crash) = log_analysis.last_crash_summary.as_ref() {
+            warnings.push(format!("Último crash detectado no xenia.log: {crash}"));
+        }
+
+        Xbox360DashboardDiagnostics {
+            emulator_build_variant,
+            emulator_version: installation.detected_version.clone(),
+            config_path: layout.config_path.map(|p| p.to_string_lossy().to_string()),
+            dash_path: effective_dash.map(|p| p.to_string_lossy().to_string()),
+            dash_version,
+            dash_build_number,
+            dash_generation,
+            has_xam_module,
+            has_hud_module,
+            found_xzp_files,
+            found_font_files,
+            missing_recommended_files,
+            config_kernel_build_version,
+            config_protect_zero,
+            config_guide_button,
+            config_mount_cache,
+            config_allow_avatar_initialization,
+            windows_gamebar_intercepting_guide,
+            last_crash_summary: log_analysis.last_crash_summary,
+            last_exit_intent: log_analysis.last_exit_intent,
+            warnings,
+            recommended_config_changes,
+        }
+    }
+
+    /// Explicitly applies user-confirmed dashboard settings to `xenia-*.config.toml`,
+    /// ALWAYS creating a verified `.bak` backup alongside the file before writing.
+    pub fn apply_dashboard_config_preset(
+        config_path: &Path,
+        target_build: Option<u16>,
+        disable_protect_zero: bool,
+        enable_avatars: bool,
+    ) -> Result<XeniaConfigApplyReport, DomainError> {
+        let valid_cfg = SecurityManager::validate_existing_file(config_path)?;
+        let is_toml = valid_cfg
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        if !is_toml {
+            return Err(DomainError::Validation(
+                "o arquivo de configuração do Xenia precisa ter extensão .toml".to_string(),
+            ));
+        }
+
+        let original_content = fs::read_to_string(&valid_cfg).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao ler '{}' para backup: {e}",
+                valid_cfg.display()
+            ))
+        })?;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let orig_name = valid_cfg
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("xenia-canary.config.toml");
+        let backup_path = valid_cfg
+            .parent()
+            .ok_or_else(|| DomainError::Io("diretório pai do .toml indisponível".to_string()))?
+            .join(format!("{orig_name}.bak.{ts}"));
+
+        fs::write(&backup_path, &original_content).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao criar backup obrigatório '{}': {e}",
+                backup_path.display()
+            ))
+        })?;
+
+        let mut desired: Vec<(&str, String)> = vec![
+            ("guide_button", "true".to_string()),
+            ("mount_cache", "true".to_string()),
+        ];
+        if let Some(build) = target_build {
+            desired.push(("kernel_build_version", build.to_string()));
+        }
+        if disable_protect_zero {
+            desired.push(("protect_zero", "false".to_string()));
+        }
+        if enable_avatars {
+            desired.push(("allow_avatar_initialization", "true".to_string()));
+        }
+
+        let line_ending = if original_content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut updated_keys = Vec::new();
+        let mut out_lines: Vec<String> = Vec::new();
+
+        for line in original_content.lines() {
+            let trimmed = line.trim();
+            let mut replaced_line: Option<String> = None;
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('[') {
+                if let Some((lhs, rhs)) = line.split_once('=') {
+                    let key_name = lhs.trim();
+                    if let Some((_, new_val)) = desired.iter().find(|(k, _)| *k == key_name) {
+                        let comment_suffix = rhs
+                            .find('#')
+                            .map(|idx| format!(" {}", &rhs[idx..]))
+                            .unwrap_or_default();
+                        let current_val = rhs.split('#').next().unwrap_or("").trim();
+                        if current_val != new_val {
+                            updated_keys.push(format!("{key_name} = {new_val}"));
+                        }
+                        replaced_line = Some(format!("{key_name} = {new_val}{comment_suffix}"));
+                    }
+                }
+            }
+            out_lines.push(replaced_line.unwrap_or_else(|| line.to_string()));
+        }
+
+        let mut rebuilt = out_lines.join(line_ending);
+        if original_content.ends_with('\n') {
+            rebuilt.push_str(line_ending);
+        }
+        fs::write(&valid_cfg, rebuilt).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao gravar configuração atualizada '{}': {e}",
+                valid_cfg.display()
+            ))
+        })?;
+
+        Ok(XeniaConfigApplyReport {
+            config_path: valid_cfg.to_string_lossy().to_string(),
+            backup_path: backup_path.to_string_lossy().to_string(),
+            updated_keys,
+        })
     }
 
     fn resolve_config_relative_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -301,9 +877,12 @@ impl EmulatorAdapter for XeniaCanaryAdapter {
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        if file_name != "xenia_canary.exe" && file_name != "xenia-canary.exe" {
+        if !matches!(
+            file_name.as_str(),
+            "xenia_canary.exe" | "xenia-canary.exe" | "xenia_edge.exe" | "xenia-edge.exe"
+        ) {
             issues.push(format!(
-                "Nome de executável incomum '{file_name}' (esperado 'xenia_canary.exe' ou 'xenia-canary.exe'). Verifique se apontou para o binário correto."
+                "Nome de executável incomum '{file_name}' (esperado 'xenia_canary.exe', 'xenia-canary.exe', 'xenia_edge.exe' ou 'xenia-edge.exe'). Verifique se apontou para o binário correto."
             ));
         }
 
@@ -669,4 +1248,80 @@ fn resolve_windows_known_documents_dir() -> Option<PathBuf> {
     } else {
         Some(path)
     }
+}
+
+/// Read-only check on `HKCU\Software\Microsoft\GameBar\UseNexusForGameBarEnabled`.
+/// Windows defaults to intercepting the Xbox Guide button (`true`) unless explicitly set to `0`.
+#[cfg(windows)]
+pub fn is_windows_gamebar_intercepting_guide() -> Option<bool> {
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut c_void,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\GameBar"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = "UseNexusForGameBarEnabled"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: isize = 0;
+    // SAFETY: Standard read-only Win32 registry query with null-terminated UTF-16 strings.
+    let open_res =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if open_res != 0 {
+        return Some(true);
+    }
+
+    let mut val_type: u32 = 0;
+    let mut val_data: u32 = 1;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    let query_res = unsafe {
+        let res = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            (&mut val_data as *mut u32).cast::<c_void>(),
+            &mut data_len,
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+
+    if query_res == 0 && val_type == REG_DWORD {
+        Some(val_data != 0)
+    } else {
+        // When unset on Windows 10/11, Game Bar intercepts the Guide button by default
+        Some(true)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_windows_gamebar_intercepting_guide() -> Option<bool> {
+    None
 }

@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+/// Undocumented-but-standard XInput Guide button bit exposed by `XInputGetStateEx` (ordinal 100).
+pub const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GamepadGlyphFamily {
@@ -273,16 +276,59 @@ impl ExitChordTracker {
 }
 
 type ExitChordCallback = Arc<dyn Fn() + Send + Sync>;
+type GuideButtonCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Non-exclusive Windows XInput poller with graceful emulator handoff (`pause` / `resume_with_drain`),
-/// foreground window guard, dominant cardinal stick lock, live user config, right-stick scroll,
-/// and couch-friendly Back+Start hold exit chord.
+/// Debounced edge tracker for the physical Xbox Guide button (`0x0400`) during active sessions,
+/// preventing bounce triggers while allowing instant toggle between the emulator and the Hub
+/// Session Control Overlay without mouse or keyboard.
+#[derive(Debug, Clone)]
+pub struct GuideButtonTracker {
+    was_down: bool,
+    last_fired: Option<Instant>,
+    cooldown: Duration,
+}
+
+impl GuideButtonTracker {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            was_down: false,
+            last_fired: None,
+            cooldown,
+        }
+    }
+
+    pub fn update(&mut self, is_down: bool, now: Instant) -> bool {
+        let rising_edge = is_down && !self.was_down;
+        self.was_down = is_down;
+        if !rising_edge {
+            return false;
+        }
+        if let Some(prev) = self.last_fired {
+            if now.duration_since(prev) < self.cooldown {
+                return false;
+            }
+        }
+        self.last_fired = Some(now);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.was_down = false;
+    }
+}
+
+/// Non-exclusive Windows XInput poller (`XInputGetStateEx` ordinal 100 with `XInputGetState`
+/// fallback) with graceful emulator handoff (`pause` / `resume_with_drain`), bidirectional
+/// Session Guide Overlay toggle via physical Xbox Guide (`0x0400`), foreground window guard,
+/// dominant cardinal stick lock, live user config, right-stick scroll, and Back+Start exit chord.
 pub struct WindowsGamepadMonitor {
     paused: AtomicBool,
+    overlay_active: AtomicBool,
     drain_until: Mutex<Option<Instant>>,
     connected: Mutex<Vec<ConnectedGamepadInfo>>,
     config: Mutex<GamepadRuntimeConfig>,
     exit_chord_callback: Mutex<Option<ExitChordCallback>>,
+    guide_button_callback: Mutex<Option<GuideButtonCallback>>,
     running: AtomicBool,
 }
 
@@ -296,10 +342,12 @@ impl WindowsGamepadMonitor {
     pub fn new() -> Self {
         Self {
             paused: AtomicBool::new(false),
+            overlay_active: AtomicBool::new(false),
             drain_until: Mutex::new(None),
             connected: Mutex::new(Vec::new()),
             config: Mutex::new(GamepadRuntimeConfig::default()),
             exit_chord_callback: Mutex::new(None),
+            guide_button_callback: Mutex::new(None),
             running: AtomicBool::new(false),
         }
     }
@@ -310,6 +358,27 @@ impl WindowsGamepadMonitor {
         if let Ok(mut guard) = self.exit_chord_callback.lock() {
             *guard = Some(cb);
         }
+    }
+
+    /// Registers a callback triggered when the player presses the physical Xbox Guide button
+    /// (`0x0400` via `XInputGetStateEx`) during an active session to toggle the Session Guide Overlay.
+    pub fn set_guide_button_callback(&self, cb: GuideButtonCallback) {
+        if let Ok(mut guard) = self.guide_button_callback.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Enables/disables controller navigation inside the Hub's in-session Guide Overlay while an
+    /// emulator process remains running in the background.
+    pub fn set_overlay_active(&self, active: bool) {
+        if let Ok(mut guard) = self.drain_until.lock() {
+            *guard = Some(Instant::now() + Duration::from_millis(180));
+        }
+        self.overlay_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_overlay_active(&self) -> bool {
+        self.overlay_active.load(Ordering::SeqCst)
     }
 
     /// Live-updates XInput deadzone, repeat timings, and button remappings from `gamepad.config_json`.
@@ -365,12 +434,14 @@ impl WindowsGamepadMonitor {
 
     /// Suspends hub gamepad processing immediately before launching an emulator (zero ghost input).
     pub fn pause(&self) {
+        self.overlay_active.store(false, Ordering::SeqCst);
         self.paused.store(true, Ordering::SeqCst);
     }
 
     /// Resumes hub gamepad processing after an emulator exits with an input-drain cooldown so
     /// trailing presses inside the game never trigger accidental Hub confirmations.
     pub fn resume_with_drain(&self, cooldown: Duration) {
+        self.overlay_active.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.drain_until.lock() {
             *guard = Some(Instant::now() + cooldown);
         }
@@ -408,6 +479,8 @@ impl WindowsGamepadMonitor {
         });
         let mut exit_chords: [ExitChordTracker; 4] =
             std::array::from_fn(|_| ExitChordTracker::new(Duration::from_millis(1800)));
+        let mut guide_trackers: [GuideButtonTracker; 4] =
+            std::array::from_fn(|_| GuideButtonTracker::new(Duration::from_millis(450)));
         let mut stick_dirs: [Option<GamepadNavAction>; 4] = [None; 4];
         let mut last_devices: Vec<ConnectedGamepadInfo> = Vec::new();
         let mut focus_check_tick: u8 = 0;
@@ -450,23 +523,47 @@ impl WindowsGamepadMonitor {
                     });
 
                     let is_paused = self.paused.load(Ordering::SeqCst);
+                    let is_overlay = self.overlay_active.load(Ordering::SeqCst);
+                    let guide_down = (state.gamepad.buttons & XINPUT_GAMEPAD_GUIDE) != 0;
                     if is_paused {
-                        gates[slot as usize].clear();
-                        stick_dirs[slot as usize] = None;
-                        // While an emulator owns the gamepad, watch strictly for deliberate 1.8s
-                        // simultaneous Back (0x0020) + Start (0x0010) hold to return cleanly to Hub.
-                        let chord_down = (state.gamepad.buttons & 0x0030) == 0x0030;
-                        if exit_chords[slot as usize].update(chord_down, now) {
-                            let _ = app_handle.emit("session:exit-chord", slot);
-                            if let Ok(guard) = self.exit_chord_callback.lock() {
+                        if guide_trackers[slot as usize].update(guide_down, now) {
+                            let _ = app_handle.emit("session:guide-pressed", slot);
+                            if let Ok(guard) = self.guide_button_callback.lock() {
                                 if let Some(cb) = guard.as_ref() {
                                     cb();
                                 }
                             }
                         }
-                        continue;
+                        // While an emulator owns the gamepad (and Session Overlay is closed), watch
+                        // strictly for deliberate 1.8s Back+Start hold or Xbox Guide button.
+                        if !is_overlay {
+                            gates[slot as usize].clear();
+                            stick_dirs[slot as usize] = None;
+                            let chord_down = (state.gamepad.buttons & 0x0030) == 0x0030;
+                            if exit_chords[slot as usize].update(chord_down, now) {
+                                let _ = app_handle.emit("session:exit-chord", slot);
+                                if let Ok(guard) = self.exit_chord_callback.lock() {
+                                    if let Some(cb) = guard.as_ref() {
+                                        cb();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    } else {
+                        exit_chords[slot as usize].reset();
+                        if guide_trackers[slot as usize].update(guide_down, now) && window_focused {
+                            let _ = app_handle.emit(
+                                "gamepad:action",
+                                GamepadActionEvent {
+                                    slot,
+                                    action: GamepadNavAction::QuickMenu,
+                                    glyph_family: GamepadGlyphFamily::Xbox,
+                                    repeated: false,
+                                },
+                            );
+                        }
                     }
-                    exit_chords[slot as usize].reset();
 
                     if draining || !window_focused {
                         gates[slot as usize].clear();
@@ -572,6 +669,7 @@ impl WindowsGamepadMonitor {
                 } else {
                     gates[slot as usize].clear();
                     exit_chords[slot as usize].reset();
+                    guide_trackers[slot as usize].reset();
                     stick_dirs[slot as usize] = None;
                 }
             }
@@ -631,6 +729,15 @@ fn load_xinput_get_state() -> Option<XInputGetStateFn> {
         if handle.is_null() {
             continue;
         }
+        // Prefer ordinal 100 (`XInputGetStateEx`) which exposes bit `0x0400` (Xbox Guide button)
+        // with identical struct ABI, falling back cleanly to `XInputGetState`.
+        // SAFETY: `MAKEINTRESOURCEA(100)` ordinal lookup on a valid system XInput HMODULE.
+        let proc_ex = unsafe { GetProcAddress(handle, 100usize as *const u8) };
+        if !proc_ex.is_null() {
+            // SAFETY: `XInputGetStateEx` shares exact Win32 ABI `extern "system" fn(u32, *mut XInputState) -> u32`.
+            let f: XInputGetStateFn = unsafe { std::mem::transmute(proc_ex) };
+            return Some(f);
+        }
         // SAFETY: Null-terminated ASCII symbol name on valid HMODULE returned by `LoadLibraryW`.
         let proc = unsafe { GetProcAddress(handle, c"XInputGetState".as_ptr().cast::<u8>()) };
         if !proc.is_null() {
@@ -640,4 +747,47 @@ fn load_xinput_get_state() -> Option<XInputGetStateFn> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod guide_button_tests {
+    use super::*;
+
+    #[test]
+    fn guide_button_tracker_fires_once_per_press_and_respects_cooldown() {
+        assert_eq!(XINPUT_GAMEPAD_GUIDE, 0x0400);
+        let mut tracker = GuideButtonTracker::new(Duration::from_millis(400));
+        let t0 = Instant::now();
+
+        // Idle -> no fire
+        assert!(!tracker.update(false, t0));
+        // Rising edge -> fires once (at +10ms; cooldown lasts until +410ms)
+        assert!(tracker.update(true, t0 + Duration::from_millis(10)));
+        // Held down -> never re-fires
+        assert!(!tracker.update(true, t0 + Duration::from_millis(100)));
+        // Release and press too quickly inside cooldown (+200ms < +410ms) -> ignored
+        assert!(!tracker.update(false, t0 + Duration::from_millis(150)));
+        assert!(!tracker.update(true, t0 + Duration::from_millis(200)));
+        // Release and press after cooldown (+500ms > +410ms) -> fires again
+        assert!(!tracker.update(false, t0 + Duration::from_millis(450)));
+        assert!(tracker.update(true, t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn monitor_tracks_overlay_active_state_independently_from_paused() {
+        let monitor = WindowsGamepadMonitor::new();
+        assert!(!monitor.paused.load(Ordering::SeqCst));
+        assert!(!monitor.is_overlay_active());
+
+        monitor.pause();
+        assert!(monitor.paused.load(Ordering::SeqCst));
+        assert!(!monitor.is_overlay_active());
+
+        monitor.set_overlay_active(true);
+        assert!(monitor.is_overlay_active());
+
+        monitor.resume_with_drain(Duration::from_millis(50));
+        assert!(!monitor.paused.load(Ordering::SeqCst));
+        assert!(!monitor.is_overlay_active());
+    }
 }

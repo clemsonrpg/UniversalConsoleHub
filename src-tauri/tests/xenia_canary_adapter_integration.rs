@@ -299,3 +299,129 @@ fn resolves_os_documents_xenia_dir_and_syncs_validated_dash_xex_version() {
         Some("dash.xex v2.0.1888.0 (PARTIAL_DASHBOARD)")
     );
 }
+
+#[test]
+fn xenia_edge_detection_diagnostics_crash_parsing_and_backup_first_config_preset() {
+    use universal_console_hub_lib::adapters::xenia_canary::classify_xbox360_dashboard_generation;
+
+    assert_eq!(classify_xbox360_dashboard_generation(1888), "Blades");
+    assert_eq!(classify_xbox360_dashboard_generation(9199), "NXE");
+    assert_eq!(classify_xbox360_dashboard_generation(12611), "Kinect");
+    assert_eq!(classify_xbox360_dashboard_generation(17559), "Metro");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let xenia_dir = tmp.path().join("XeniaEdge");
+    let dash_dir = xenia_dir.join("dash");
+    fs::create_dir_all(&dash_dir).unwrap();
+    let exe_path = xenia_dir.join("xenia_edge.exe");
+    fs::write(&exe_path, b"synthetic-xenia-edge").unwrap();
+    fs::write(xenia_dir.join("portable.txt"), b"").unwrap();
+
+    // Synthetic XEX2 header carrying ExecutionId version 2.0.1888.0 + TitleID FFFE07D1
+    let mut dash_bytes = vec![0u8; 64];
+    dash_bytes[0..4].copy_from_slice(b"XEX2");
+    dash_bytes[20..24].copy_from_slice(&1u32.to_be_bytes());
+    dash_bytes[24..28].copy_from_slice(&0x0004_0006u32.to_be_bytes());
+    dash_bytes[28..32].copy_from_slice(&40u32.to_be_bytes());
+    dash_bytes[44..48].copy_from_slice(&0x2007_6000u32.to_be_bytes());
+    dash_bytes[52..56].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+    let dash_path = dash_dir.join("dash.xex");
+    fs::write(&dash_path, &dash_bytes).unwrap();
+    fs::write(dash_dir.join("shrdres.xzp"), b"xzp").unwrap();
+
+    let orig_toml = "\
+# Xenia Edge config comment preserved\n\
+[General]\n\
+mount_cache = false\n\
+[HID]\n\
+guide_button = false\n\
+[Kernel]\n\
+kernel_build_version = 17559\n\
+[Memory]\n\
+protect_zero = true\n\
+[XConfig]\n\
+allow_avatar_initialization = false\n";
+    let cfg_path = xenia_dir.join("xenia-edge.config.toml");
+    fs::write(&cfg_path, orig_toml).unwrap();
+
+    fs::write(
+        xenia_dir.join("xenia-edge.log"),
+        "i> Build: edge_main@deadbeef\n\
+         i> User clemson rpg (XUID: E03000007A951A6C) doesn't have profile GPD!\n\
+         w> File not found: \\Device\\Harddisk0\\Partition1\\xam.xex\n\
+         !> ==== CRASH DUMP ====\n\
+         !> Access violation (read) at 0x0000000100000008\n\
+         i> Game requested exit to dashboard.\n",
+    )
+    .unwrap();
+
+    let adapter = XeniaCanaryAdapter::new();
+    let inst = adapter
+        .detect_installation(Some(&exe_path))
+        .expect("detect xenia_edge");
+    assert!(inst.is_valid);
+
+    let log_info = XeniaCanaryAdapter::inspect_xenia_log_analysis(&xenia_dir);
+    assert_eq!(
+        log_info
+            .detected_gamertags
+            .get("E03000007A951A6C")
+            .map(String::as_str),
+        Some("clemson rpg")
+    );
+    assert_eq!(
+        log_info.last_exit_intent.as_deref(),
+        Some("exit_to_dashboard")
+    );
+    assert!(log_info
+        .last_crash_summary
+        .as_deref()
+        .is_some_and(|s| s.contains("Access violation")));
+
+    let diag = XeniaCanaryAdapter::inspect_dashboard_diagnostics(&inst, Some(&dash_path));
+    assert_eq!(diag.emulator_build_variant, "Xenia Edge");
+    assert_eq!(diag.dash_build_number, Some(1888));
+    assert_eq!(diag.dash_generation.as_deref(), Some("Blades"));
+    assert!(!diag.has_xam_module);
+    assert_eq!(diag.found_xzp_files, vec!["shrdres.xzp".to_string()]);
+    assert_eq!(diag.config_kernel_build_version, Some(17559));
+    assert_eq!(diag.config_protect_zero, Some(true));
+    assert_eq!(diag.config_guide_button, Some(false));
+    assert!(diag.last_crash_summary.is_some());
+    assert!(!diag.warnings.is_empty());
+    assert!(!diag.recommended_config_changes.is_empty());
+
+    // Backup-first explicit preset apply
+    let report =
+        XeniaCanaryAdapter::apply_dashboard_config_preset(&cfg_path, Some(1888), true, true)
+            .expect("apply dashboard preset");
+    assert!(std::path::Path::new(&report.backup_path).is_file());
+    let backup_contents = fs::read_to_string(&report.backup_path).unwrap();
+    assert_eq!(
+        backup_contents, orig_toml,
+        "backup MUST be byte-identical to original .toml"
+    );
+
+    let updated = fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated.contains("# Xenia Edge config comment preserved"));
+    assert_eq!(
+        XeniaCanaryAdapter::parse_toml_u32_key(&updated, "kernel_build_version"),
+        Some(1888)
+    );
+    assert_eq!(
+        XeniaCanaryAdapter::parse_toml_bool_key(&updated, "protect_zero"),
+        Some(false)
+    );
+    assert_eq!(
+        XeniaCanaryAdapter::parse_toml_bool_key(&updated, "guide_button"),
+        Some(true)
+    );
+    assert_eq!(
+        XeniaCanaryAdapter::parse_toml_bool_key(&updated, "mount_cache"),
+        Some(true)
+    );
+    assert_eq!(
+        XeniaCanaryAdapter::parse_toml_bool_key(&updated, "allow_avatar_initialization"),
+        Some(true)
+    );
+}

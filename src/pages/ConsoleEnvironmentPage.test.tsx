@@ -496,4 +496,126 @@ describe('ConsoleEnvironmentPage (independent console experience)', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Emulador & Verificações/i }));
     expect(screen.getByText(/Dashboard Parcial \(dash\.xex · Opcional/i)).toBeInTheDocument();
   });
+
+  it('displays Xbox 360 pre-boot dashboard diagnostics, crash summary, and ConfirmDialog-guarded .toml preset apply', async () => {
+    const xbox360Env: ConsoleEnvironmentDto = {
+      console: {
+        id: 'console-xbox360',
+        slug: 'xbox360',
+        name: 'Xbox 360',
+        manufacturer: 'Microsoft',
+        generation: 7,
+        releaseYear: 2005,
+        phaseStatus: 'phase_5_live',
+        notes: 'Xbox 360 via Xenia Canary.',
+        capabilities: {
+          supportedStates: ['DIRECT_GAME_ONLY', 'PARTIAL_DASHBOARD'],
+          features: [],
+        },
+      },
+      emulator: {
+        id: 'emu-xenia-canary',
+        slug: 'xenia-canary',
+        name: 'Xenia Canary',
+        consoleId: 'console-xbox360',
+        consoleSlug: 'xbox360',
+        executablePath: 'D:\\Xenia\\xenia_canary.exe',
+        configPath: 'D:\\Xenia\\xenia-canary.config.toml',
+        detectedVersion: 'canary_experimental@2da251989',
+        integrationPhase: 'phase_5_live',
+        capabilities: {
+          supportedStates: ['DIRECT_GAME_ONLY', 'PARTIAL_DASHBOARD'],
+          features: [],
+        },
+      },
+      environmentMode: 'integrated_alternative_only',
+      games: [],
+      scanPaths: [],
+      settings: [],
+      firmwareRecords: [],
+      runtimeVerifications: [],
+      rpcs3Inspection: null,
+      emulatorInspection: {
+        emulatorSlug: 'xenia-canary',
+        consoleSlug: 'xbox360',
+        configured: true,
+        installation: {
+          emulatorSlug: 'xenia-canary',
+          executablePath: 'D:\\Xenia\\xenia_canary.exe',
+          rootDir: 'D:\\Xenia',
+          detectedVersion: 'canary_experimental@2da251989',
+          isValid: true,
+          issues: [],
+        },
+        readiness: null,
+        diagnostic: 'Xenia Canary pronto.',
+      },
+    };
+
+    const onApply = vi.fn().mockResolvedValue({
+      configPath: 'D:\\Xenia\\xenia-canary.config.toml',
+      backupPath: 'D:\\Xenia\\xenia-canary.config.toml.bak.123',
+      updatedKeys: ['kernel_build_version=1888', 'protect_zero=false'],
+    });
+
+    render(
+      <ConsoleEnvironmentPage
+        environment={xbox360Env}
+        xbox360Diagnostics={{
+          emulatorBuildVariant: 'Xenia Canary',
+          emulatorVersion: 'canary_experimental@2da251989',
+          configPath: 'D:\\Xenia\\xenia-canary.config.toml',
+          dashPath: 'D:\\Xenia\\dash\\dash.xex',
+          dashVersion: '2.0.1888.0',
+          dashBuildNumber: 1888,
+          dashGeneration: 'Blades',
+          hasXamModule: false,
+          hasHudModule: false,
+          foundXzpFiles: ['shrdres.xzp'],
+          foundFontFiles: [],
+          missingRecommendedFiles: ['xam.xex', 'XenonJKLatin.xtt'],
+          configKernelBuildVersion: 1888,
+          configProtectZero: true,
+          configGuideButton: true,
+          configMountCache: true,
+          configAllowAvatarInitialization: false,
+          windowsGamebarInterceptingGuide: true,
+          lastCrashSummary: 'Access violation (read) at 0x0000000100000008',
+          lastExitIntent: null,
+          warnings: ['Faltam arquivos de flash da dashboard (xam.xex e fontes .xtt).'],
+          recommendedConfigChanges: ['protect_zero = false', 'allow_avatar_initialization = true'],
+        }}
+        onBack={() => {}}
+        onOpenEmulators={() => {}}
+        onOpenGame={() => {}}
+        onToggleFavorite={async () => {}}
+        onAddScanPath={async () => {}}
+        onRemoveScanPath={async () => {}}
+        onScanLibrary={async () => ({
+          consoleSlug: 'xbox360',
+          scannedDirectories: 0,
+          scannedFiles: 0,
+          gamesAdded: 0,
+          versionsAdded: 0,
+          skippedExisting: 0,
+          errors: [],
+        })}
+        onUpdateConsoleSetting={async () => {}}
+        onApplyXeniaDashboardConfig={onApply}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Emulador & Verificações/i }));
+    expect(screen.getByText(/Auditoria Pré-Boot da Dashboard Xbox 360/i)).toBeInTheDocument();
+    expect(screen.getByText(/Blades · v2\.0\.1888\.0/i)).toBeInTheDocument();
+    expect(screen.getByText(/Access violation \(read\) at 0x0000000100000008/i)).toBeInTheDocument();
+    expect(screen.getByText(/Interceptado pela Game Bar/i)).toBeInTheDocument();
+
+    // Must require explicit ConfirmDialog confirmation before modifying .toml
+    fireEvent.click(screen.getByRole('button', { name: /Aplicar Ajustes Recomendados no \.toml/i }));
+    expect(onApply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /Criar Backup \.bak e Aplicar/i }));
+    await waitFor(() => expect(onApply).toHaveBeenCalledWith(true, true));
+    expect(screen.getByText(/Backup criado em:/i)).toBeInTheDocument();
+  });
 });

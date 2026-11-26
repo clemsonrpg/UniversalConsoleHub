@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ActiveSessionSnapshot } from '../types/domain';
 import { ConsoleBootCurtain } from './ConsoleBootCurtain';
@@ -29,7 +29,7 @@ describe('ConsoleBootCurtain (seamless console entry & return transition)', () =
     expect(container.firstChild).toBeNull();
   });
 
-  it('transitions cleanly across launching, handoff-complete resume veil, and exiting states', () => {
+  it('transitions cleanly across launching, handoff-complete resume veil, and exiting states', async () => {
     const onResume = vi.fn().mockResolvedValue(undefined);
     const onStop = vi.fn().mockResolvedValue(undefined);
 
@@ -61,9 +61,12 @@ describe('ConsoleBootCurtain (seamless console entry & return transition)', () =
     );
     expect(screen.getByText(/PlayStation 3 em execução/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Retomar Console/i }));
-    expect(onResume).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onResume).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Encerrar Sessão/i })).not.toBeDisabled()
+    );
     fireEvent.click(screen.getByRole('button', { name: /Encerrar Sessão/i }));
-    expect(onStop).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onStop).toHaveBeenCalledTimes(1));
 
     // On exit, shows seamless return curtain
     rerender(
@@ -118,5 +121,97 @@ describe('ConsoleBootCurtain (seamless console entry & return transition)', () =
 
     expect(screen.getByRole('heading', { name: 'Halo 3' })).toBeInTheDocument();
     expect(screen.getByText(/Transferindo vídeo e controle para o jogo/i)).toBeInTheDocument();
+  });
+
+  it('renders controller-navigable Hub Session Guide Overlay with real profile, dashboard return, and game switcher', async () => {
+    const onResume = vi.fn().mockResolvedValue(undefined);
+    const onSwitchToGame = vi.fn().mockResolvedValue(undefined);
+    const onSwitchToDashboard = vi.fn().mockResolvedValue(undefined);
+    const onStop = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ConsoleBootCurtain
+        session={{
+          ...baseSession,
+          phase: 'running',
+          target: {
+            kind: 'direct_game_boot',
+            consoleSlug: 'xbox360',
+            gameId: 'g-halo3',
+            gameVersionId: null,
+          },
+          consoleSlug: 'xbox360',
+          emulatorSlug: 'xenia-canary',
+          gameId: 'g-halo3',
+          gameTitle: 'Halo 3',
+          elapsedSeconds: 120,
+        }}
+        consoleName="Xbox 360"
+        nativeUserName="clemson rpg"
+        canBootDashboard
+        consoleGames={[
+          {
+            id: 'g-halo3',
+            consoleId: 'console-xbox360',
+            consoleSlug: 'xbox360',
+            canonicalKey: 'serial:4D5307E6',
+            title: 'Halo 3',
+            description: '',
+            developer: null,
+            publisher: null,
+            releaseYear: 2007,
+            genre: null,
+            coverPath: null,
+            metadataSource: 'xbox360_xex2',
+            installState: 'installed',
+            associatedEmulatorId: 'emu-xenia-canary',
+            totalPlaytimeSeconds: 0,
+            lastPlayedAt: null,
+            completionPercent: 0,
+            isFavorite: false,
+            versionCount: 1,
+          },
+          {
+            id: 'g-forza4',
+            consoleId: 'console-xbox360',
+            consoleSlug: 'xbox360',
+            canonicalKey: 'serial:4D530910',
+            title: 'Forza Motorsport 4',
+            description: '',
+            developer: null,
+            publisher: null,
+            releaseYear: 2011,
+            genre: null,
+            coverPath: null,
+            metadataSource: 'xbox360_xex2',
+            installState: 'installed',
+            associatedEmulatorId: 'emu-xenia-canary',
+            totalPlaytimeSeconds: 0,
+            lastPlayedAt: null,
+            completionPercent: 0,
+            isFavorite: false,
+            versionCount: 1,
+          },
+        ]}
+        handoffComplete
+        guideOverlayOpen
+        onResumeConsole={onResume}
+        onSwitchToGame={onSwitchToGame}
+        onSwitchToDashboard={onSwitchToDashboard}
+        onStopSession={onStop}
+      />
+    );
+
+    expect(screen.getByText(/Painel de Sessão do Hub · Halo 3/i)).toBeInTheDocument();
+    expect(screen.getByText('clemson rpg')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Voltar para Dashboard \(dash\.xex\)/i }));
+    await waitFor(() => expect(onSwitchToDashboard).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Forza Motorsport 4/i })).not.toBeDisabled()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Forza Motorsport 4/i }));
+    await waitFor(() => expect(onSwitchToGame).toHaveBeenCalledWith('g-forza4'));
   });
 });

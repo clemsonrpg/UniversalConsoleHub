@@ -21,6 +21,7 @@ pub const STFS_CONTENT_GAME_DEMO: u32 = 0x0008_0000;
 pub struct Xex2Metadata {
     pub title_id: Option<String>,
     pub version: Option<String>,
+    pub build_number: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
 
     let mut title_id = None;
     let mut version = None;
+    let mut build_number = None;
     for i in 0..capped_count {
         let entry_off = 24usize.checked_add(i.checked_mul(8)?)?;
         let Some(key) = read_u32_be(bytes, entry_off) else {
@@ -97,9 +99,12 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
                     if ver != 0 {
                         let major = (ver >> 28) & 0xF;
                         let minor = (ver >> 24) & 0xF;
-                        let build = (ver >> 8) & 0xFFFF;
+                        let build = ((ver >> 8) & 0xFFFF) as u16;
                         let qfe = ver & 0xFF;
                         version = Some(format!("{major}.{minor}.{build}.{qfe}"));
+                        if build != 0 {
+                            build_number = Some(build);
+                        }
                     }
                 }
             }
@@ -114,7 +119,11 @@ pub fn parse_xex2_metadata(bytes: &[u8]) -> Option<Xex2Metadata> {
         }
     }
 
-    Some(Xex2Metadata { title_id, version })
+    Some(Xex2Metadata {
+        title_id,
+        version,
+        build_number,
+    })
 }
 
 /// Parses an Xbox 360 STFS (`CON `, `LIVE`, `PIRS`) metadata header safely with strict bounds checks.
@@ -208,6 +217,7 @@ mod tests {
         let parsed = parse_xex2_metadata(&buf).expect("valid XEX2");
         assert_eq!(parsed.title_id.as_deref(), Some("FFFE07D1"));
         assert_eq!(parsed.version.as_deref(), Some("2.0.1888.0"));
+        assert_eq!(parsed.build_number, Some(1888));
     }
 
     #[test]

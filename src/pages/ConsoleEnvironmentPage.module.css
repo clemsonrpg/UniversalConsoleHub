@@ -190,3 +190,47 @@
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.35);
 }
+
+.localUserRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.localUserAvatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.diagListBox {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diagList {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.confirmOptions {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

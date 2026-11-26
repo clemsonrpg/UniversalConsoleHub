@@ -55,6 +55,7 @@ impl XeniaCanaryProfileProvider {
         dir: &Path,
         profiles: &mut BTreeMap<String, DetectedLocalUser>,
         gpd_count: &mut usize,
+        log_gamertags: &BTreeMap<String, String>,
     ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -85,15 +86,18 @@ impl XeniaCanaryProfileProvider {
                 Self::read_unencrypted_profile_display_name(&path)
             } else {
                 None
-            };
+            }
+            .or_else(|| log_gamertags.get(&xuid).cloned());
             let fallback_name = format!("Perfil Xbox 360 ({xuid})");
 
             match profiles.get_mut(&xuid) {
                 Some(existing) => {
-                    // Prefer an actual profile file & readable STFS name over a bare `.dir` fallback
+                    // Prefer an actual profile file & readable STFS/log gamertag over a bare `.dir` fallback
                     if let Some(better_name) = readable_name {
                         existing.display_name = better_name;
-                        existing.source_path = path;
+                        if is_file || existing.source_path.is_dir() {
+                            existing.source_path = path;
+                        }
                     } else if is_file && existing.source_path.is_dir() {
                         existing.source_path = path;
                     }
@@ -110,6 +114,42 @@ impl XeniaCanaryProfileProvider {
                 }
             }
         }
+    }
+
+    /// Locates the STFS profile `.header` file (or raw `CON ` profile) for `xuid` and extracts its
+    /// embedded Gamerpic PNG bytes read-only (zero proprietary Microsoft decryption keys).
+    pub fn extract_profile_gamerpic_png(content_dir: &Path, xuid: &str) -> Option<Vec<u8>> {
+        let candidates = [
+            content_dir
+                .join(xuid)
+                .join("FFFE07D1")
+                .join("Headers")
+                .join("00010000")
+                .join(format!("{xuid}.header")),
+            content_dir
+                .join("FFFE07D1")
+                .join("Headers")
+                .join("00010000")
+                .join(format!("{xuid}.header")),
+            content_dir
+                .join(xuid)
+                .join("FFFE07D1")
+                .join("00010000")
+                .join(xuid),
+            content_dir.join("FFFE07D1").join("00010000").join(xuid),
+        ];
+        for cand in candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            if let Some(png) = probe_file_header(&cand, MAX_HEADER_PROBE_BYTES)
+                .and_then(|bytes| parse_stfs_metadata(&bytes))
+                .and_then(|meta| meta.icon_png)
+            {
+                return Some(png);
+            }
+        }
+        None
     }
 
     fn count_gpd_files(dir: &Path) -> usize {
@@ -286,6 +326,7 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
 
         let layout = XeniaCanaryAdapter::resolve_storage_layout(&root_dir);
         let detected_emulator_version = XeniaCanaryAdapter::read_xenia_log_version(&root_dir);
+        let log_analysis = XeniaCanaryAdapter::inspect_xenia_log_analysis(&root_dir);
         let mut diagnostics = Vec::new();
         let mut profiles_map: BTreeMap<String, DetectedLocalUser> = BTreeMap::new();
         let mut native_save_count = 0i64;
@@ -301,7 +342,12 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
             for sub in ["00010000", "00000001"] {
                 let p = sys_dir.join(sub);
                 if p.is_dir() {
-                    Self::scan_profile_folder(&p, &mut profiles_map, &mut gpd_files_detected);
+                    Self::scan_profile_folder(
+                        &p,
+                        &mut profiles_map,
+                        &mut gpd_files_detected,
+                        &log_analysis.detected_gamertags,
+                    );
                 }
             }
 
@@ -332,6 +378,7 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
                             &nested_kprofile,
                             &mut profiles_map,
                             &mut gpd_files_detected,
+                            &log_analysis.detected_gamertags,
                         );
                     }
                     native_save_count += Self::count_title_saves_under_parent(&xuid_dir);

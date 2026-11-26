@@ -32,6 +32,11 @@ pub trait WindowLifecycleHook: Send + Sync {
     fn focus_emulator_window(&self, _pid: u32) -> bool {
         false
     }
+    /// Surfaces the Hub fullscreen window cleanly above a running emulator without closing it
+    /// (used when the player presses the physical Xbox Guide button to open the Session Overlay).
+    fn focus_hub_overlay(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
     fn on_emulator_exited(&self) -> Result<(), DomainError>;
 }
 
@@ -182,6 +187,19 @@ impl WindowLifecycleHook for TauriWindowManager {
             return false;
         };
         promote_window_seamless(hwnd, pid, false)
+    }
+
+    fn focus_hub_overlay(&self) -> Result<(), DomainError> {
+        if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                force_focus_hwnd(hwnd.0 as isize);
+            }
+            let _ = window.set_focus();
+        }
+        Ok(())
     }
 
     fn on_emulator_exited(&self) -> Result<(), DomainError> {

@@ -639,3 +639,167 @@ async fn live_session_orchestrator_launches_real_xbox360_game_and_optional_dash_
         .await
         .expect("return to idle after dash exit");
 }
+
+#[test]
+fn xenia_profile_sync_extracts_log_gamertag_and_caches_real_stfs_header_gamerpic_png() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("xenia_gamerpic.db")).expect("open db");
+    let cover_dir = tmp.path().join("covers");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        cover_dir.clone(),
+    );
+
+    let xenia_root = tmp.path().join("XeniaGamerpic");
+    let xuid = "E03000007A951A6C";
+    let account_dir = xenia_root
+        .join("content")
+        .join(xuid)
+        .join("FFFE07D1")
+        .join("00010000")
+        .join(xuid);
+    let headers_dir = xenia_root
+        .join("content")
+        .join(xuid)
+        .join("FFFE07D1")
+        .join("Headers")
+        .join("00010000");
+    fs::create_dir_all(&account_dir).unwrap();
+    fs::create_dir_all(&headers_dir).unwrap();
+
+    let exe_path = xenia_root.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-xenia").unwrap();
+    fs::write(xenia_root.join("portable.txt"), b"").unwrap();
+    // Encrypted Account blob (no plaintext gamertag — must NOT attempt decryption)
+    fs::write(account_dir.join("Account"), vec![0xA5u8; 404]).unwrap();
+    // Real STFS CON header carrying valid embedded PNG Gamerpic
+    let png_bytes = minimal_valid_png();
+    fs::write(
+        headers_dir.join(format!("{xuid}.header")),
+        build_synthetic_stfs(
+            b"CON ",
+            0x0001_0000,
+            0xFFFE_07D1,
+            "clemson rpg",
+            Some(&png_bytes),
+        ),
+    )
+    .unwrap();
+    // Real Xenia log line exposing Gamertag alongside XUID
+    fs::write(
+        xenia_root.join("xenia.log"),
+        format!("i> Build: canary@2da251989\ni> User clemson rpg (XUID: {xuid}) doesn't have profile GPD!\n"),
+    )
+    .unwrap();
+
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia");
+
+    let overview = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .expect("overview");
+    assert_eq!(overview.local_users.len(), 1);
+    assert_eq!(overview.local_users[0].native_user_key, xuid);
+    assert_eq!(overview.local_users[0].display_name, "clemson rpg");
+
+    let meta_json = overview
+        .profile
+        .expect("console profile")
+        .native_metadata_json;
+    let parsed: serde_json::Value = serde_json::from_str(&meta_json).expect("valid metadata json");
+    let cached_avatar = parsed["localUserAvatars"][xuid]
+        .as_str()
+        .expect("cached gamerpic path must be persisted in native_metadata_json.localUserAvatars");
+    assert!(
+        std::path::Path::new(cached_avatar).is_file() && cached_avatar.ends_with(".png"),
+        "expected valid cached .png gamerpic file, got {cached_avatar}"
+    );
+}
+
+#[tokio::test]
+async fn live_session_orchestrator_supports_guide_overlay_and_seamless_switch_between_game_and_dash(
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("xenia_switch.db")).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    let xenia_root = tmp.path().join("XeniaSwitch");
+    fs::create_dir_all(xenia_root.join("content")).unwrap();
+    fs::write(xenia_root.join("portable.txt"), b"").unwrap();
+    let exe_path = xenia_root.join("xenia_canary.exe");
+    copy_windows_hostname_as_xenia(&exe_path);
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure");
+
+    let dash_path = xenia_root.join("dash.xex");
+    fs::write(&dash_path, build_synthetic_xex2(0xFFFE_07D1)).unwrap();
+    services
+        .register_firmware_file("xbox360", "xenia-canary", &dash_path.to_string_lossy())
+        .expect("register dash");
+
+    let game_dir = tmp.path().join("JogosSwitch").join("Forza Motorsport 4");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(
+        game_dir.join("default.xex"),
+        build_synthetic_xex2(0x4D53_0910),
+    )
+    .unwrap();
+    services
+        .environment_service()
+        .add_scan_path(
+            "xbox360",
+            &tmp.path().join("JogosSwitch").to_string_lossy(),
+            true,
+        )
+        .expect("scan path");
+    services
+        .scanner_service()
+        .scan_console("xbox360", |_| {})
+        .expect("scan");
+    let game_id = services.list_games_sanitized().unwrap()[0].id.clone();
+
+    let window_hook = Arc::new(RecordingWindowHook::default());
+    services
+        .live_session_orchestrator()
+        .attach_runtime_hooks(window_hook.clone(), Arc::new(NoopSessionEventSink));
+
+    // When idle, toggle_session_guide_overlay cleanly returns false
+    assert!(!services
+        .live_session_orchestrator()
+        .toggle_session_guide_overlay());
+
+    // Switch directly to system boot (dash.xex) then switch seamlessly to game
+    let sys_snap = services
+        .live_session_orchestrator()
+        .switch_session_to_system("xbox360")
+        .await
+        .expect("switch to xbox360 system");
+    assert_eq!(sys_snap.console_slug.as_deref(), Some("xbox360"));
+    services
+        .live_session_orchestrator()
+        .wait_until_idle(Duration::from_secs(10))
+        .await
+        .expect("idle after dash");
+
+    let game_snap = services
+        .live_session_orchestrator()
+        .switch_session_to_game(&game_id)
+        .await
+        .expect("switch to xbox360 game");
+    assert_eq!(game_snap.game_id.as_deref(), Some(game_id.as_str()));
+    services
+        .live_session_orchestrator()
+        .wait_until_idle(Duration::from_secs(10))
+        .await
+        .expect("idle after game");
+}

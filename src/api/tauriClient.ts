@@ -38,6 +38,8 @@ import type {
   TrophySyncReport,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
+  Xbox360DashboardDiagnostics,
+  XeniaConfigApplyReport,
 } from '../types/domain';
 
 export interface HubTransport {
@@ -317,11 +319,38 @@ export class HubApiClient {
   focusActiveSessionWindow(): Promise<boolean> {
     return this.transport.invoke('focus_active_session_window');
   }
+
+  getXbox360DashboardDiagnostics(): Promise<Xbox360DashboardDiagnostics> {
+    return this.transport.invoke('get_xbox360_dashboard_diagnostics');
+  }
+
+  applyXeniaDashboardConfig(
+    disableProtectZero: boolean,
+    enableAvatars: boolean
+  ): Promise<XeniaConfigApplyReport> {
+    return this.transport.invoke('apply_xenia_dashboard_config', {
+      disableProtectZero,
+      enableAvatars,
+    });
+  }
+
+  toggleSessionGuideOverlay(): Promise<boolean> {
+    return this.transport.invoke('toggle_session_guide_overlay');
+  }
+
+  switchSessionToGame(gameId: string): Promise<ActiveSessionSnapshot> {
+    return this.transport.invoke('switch_session_to_game', { gameId });
+  }
+
+  switchSessionToSystem(consoleSlug: string): Promise<ActiveSessionSnapshot> {
+    return this.transport.invoke('switch_session_to_system', { consoleSlug });
+  }
 }
 
 export interface HubRuntimeEventHandlers {
   onSessionStarted?: (snapshot: ActiveSessionSnapshot) => void;
   onSessionHandoffComplete?: (pid: number) => void;
+  onSessionGuideOverlay?: (open: boolean) => void;
   onSessionExiting?: (snapshot: ActiveSessionSnapshot) => void;
   onSessionHeartbeat?: (snapshot: ActiveSessionSnapshot) => void;
   onSessionExited?: (payload: SessionExitedPayload) => void;
@@ -352,6 +381,13 @@ export async function subscribeHubRuntimeEvents(
     unlisteners.push(
       await listen<number>('session:handoff-complete', (evt) =>
         handlers.onSessionHandoffComplete?.(evt.payload)
+      )
+    );
+  }
+  if (handlers.onSessionGuideOverlay) {
+    unlisteners.push(
+      await listen<boolean>('session:guide-overlay', (evt) =>
+        handlers.onSessionGuideOverlay?.(evt.payload)
       )
     );
   }

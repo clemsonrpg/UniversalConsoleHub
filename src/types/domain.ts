@@ -842,3 +842,34 @@ export interface GamepadActionEvent {
   glyphFamily: GamepadGlyphFamily;
   repeated: boolean;
 }
+
+export interface Xbox360DashboardDiagnostics {
+  emulatorBuildVariant: string;
+  emulatorVersion: string | null;
+  configPath: string | null;
+  dashPath: string | null;
+  dashVersion: string | null;
+  dashBuildNumber: number | null;
+  dashGeneration: string | null;
+  hasXamModule: boolean;
+  hasHudModule: boolean;
+  foundXzpFiles: string[];
+  foundFontFiles: string[];
+  missingRecommendedFiles: string[];
+  configKernelBuildVersion: number | null;
+  configProtectZero: boolean | null;
+  configGuideButton: boolean | null;
+  configMountCache: boolean | null;
+  configAllowAvatarInitialization: boolean | null;
+  windowsGamebarInterceptingGuide: boolean | null;
+  lastCrashSummary: string | null;
+  lastExitIntent: string | null;
+  warnings: string[];
+  recommendedConfigChanges: string[];
+}
+
+export interface XeniaConfigApplyReport {
+  configPath: string;
+  backupPath: string;
+  updatedKeys: string[];
+}

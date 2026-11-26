@@ -117,6 +117,11 @@ pub fn run() {
             ipc::commands::list_connected_gamepads,
             ipc::commands::focus_active_session_window,
             ipc::commands::inspect_emulator,
+            ipc::commands::get_xbox360_dashboard_diagnostics,
+            ipc::commands::apply_xenia_dashboard_config,
+            ipc::commands::toggle_session_guide_overlay,
+            ipc::commands::switch_session_to_game,
+            ipc::commands::switch_session_to_system,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

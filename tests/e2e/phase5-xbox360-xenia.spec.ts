@@ -425,6 +425,37 @@ test.beforeEach(async ({ page }) => {
             };
             return structuredClone(activeSession);
           }
+          case 'get_xbox360_dashboard_diagnostics':
+            return {
+              emulatorBuildVariant: 'Xenia Canary',
+              emulatorVersion: 'canary@e2e1234',
+              configPath: 'D:\\Emulators\\Xenia Canary\\xenia-canary.config.toml',
+              dashPath: 'D:\\Emulators\\Xenia Canary\\dash.xex',
+              dashVersion: '2.0.17559.0',
+              dashBuildNumber: 17559,
+              dashGeneration: 'Metro',
+              hasXamModule: false,
+              hasHudModule: false,
+              foundXzpFiles: ['shrdres.xzp'],
+              foundFontFiles: [],
+              missingRecommendedFiles: ['xam.xex'],
+              configKernelBuildVersion: 1888,
+              configProtectZero: true,
+              configGuideButton: true,
+              configMountCache: true,
+              configAllowAvatarInitialization: false,
+              windowsGamebarInterceptingGuide: true,
+              lastCrashSummary: 'Access violation (read) at 0x0000000100000008',
+              lastExitIntent: null,
+              warnings: ['kernel_build_version (1888) diverge do dash.xex (17559).'],
+              recommendedConfigChanges: ['kernel_build_version = 17559'],
+            };
+          case 'apply_xenia_dashboard_config':
+            return {
+              configPath: 'D:\\Emulators\\Xenia Canary\\xenia-canary.config.toml',
+              backupPath: 'D:\\Emulators\\Xenia Canary\\xenia-canary.config.toml.bak.e2e',
+              updatedKeys: ['kernel_build_version=17559', 'guide_button=true', 'mount_cache=true'],
+            };
           case 'stop_active_session':
             activeSession = {
               phase: 'idle',
@@ -480,6 +511,15 @@ test('Phase 5.1 Xbox 360 (Xenia Canary): configures executable, validates option
   await expect(
     page.getByRole('button', { name: /Dashboard Parcial \(dash\.xex\)/i })
   ).toBeVisible();
+
+  // 2b. Verify Xbox 360 Dashboard Pre-Boot Audit & backup-first .toml confirmation dialog
+  await page.getByRole('tab', { name: /Emulador & Verificações/i }).click();
+  await expect(page.getByText(/Auditoria Pré-Boot da Dashboard Xbox 360/i)).toBeVisible();
+  await expect(page.getByText(/Metro · v2\.0\.17559\.0/i)).toBeVisible();
+  await page.getByRole('button', { name: /Aplicar Ajustes Recomendados no \.toml/i }).click();
+  await page.getByRole('button', { name: /Criar Backup \.bak e Aplicar/i }).click();
+  await expect(page.getByText(/Backup criado em:/i)).toBeVisible();
+  await page.getByRole('tab', { name: /Jogos do Console/i }).click();
 
   // 3. Launch Halo 3 directly and verify seamless ConsoleBootCurtain with XENIA CANARY
   await page.getByRole('button', { name: /^Jogar$/i }).click();

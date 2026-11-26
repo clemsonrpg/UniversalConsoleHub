@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use crate::adapters::registry::AdapterRegistry;
+use crate::adapters::xenia_canary::XeniaCanaryAdapter;
 use crate::domain::console_profile::{ConsoleSyncReport, SyncTrigger};
 use crate::domain::environment::{
     RuntimeVerificationFeature, RuntimeVerificationRecord, RuntimeVerificationStatus,
@@ -50,6 +51,7 @@ pub struct SessionExitedPayload {
 pub trait SessionEventSink: Send + Sync {
     fn on_session_started(&self, snapshot: &ActiveSessionSnapshot);
     fn on_session_window_ready(&self, _pid: u32) {}
+    fn on_session_guide_overlay(&self, _open: bool) {}
     fn on_session_exiting(&self, _snapshot: &ActiveSessionSnapshot) {}
     fn on_session_heartbeat(&self, snapshot: &ActiveSessionSnapshot);
     fn on_session_exited(&self, payload: &SessionExitedPayload);
@@ -86,6 +88,10 @@ impl SessionEventSink for TauriSessionEventSink {
 
     fn on_session_window_ready(&self, pid: u32) {
         let _ = self.app_handle.emit("session:handoff-complete", pid);
+    }
+
+    fn on_session_guide_overlay(&self, open: bool) {
+        let _ = self.app_handle.emit("session:guide-overlay", open);
     }
 
     fn on_session_exiting(&self, snapshot: &ActiveSessionSnapshot) {
@@ -243,7 +249,8 @@ impl LiveSessionOrchestrator {
         Ok(handle.is_some_and(|h| h.request_stop(Duration::from_secs(3))))
     }
 
-    /// Re-focuses the running emulator's window (e.g., when user clicks "Retomar Console" after Alt+Tab).
+    /// Re-focuses the running emulator's window (e.g., when user clicks "Retomar Console" after Alt+Tab
+    /// or closes the Session Guide Overlay).
     pub fn focus_active_session_window(&self) -> bool {
         let pid = self
             .runtime
@@ -255,7 +262,66 @@ impl LiveSessionOrchestrator {
             return false;
         };
         let hooks = self.current_hooks();
+        if let Some(gp) = hooks.gamepad_monitor.as_ref() {
+            gp.set_overlay_active(false);
+        }
+        hooks.event_sink.on_session_guide_overlay(false);
         hooks.window_hook.focus_emulator_window(pid)
+    }
+
+    /// Toggles the controller-driven Hub Session Guide Overlay above a running console session
+    /// (invoked by pressing the physical Xbox Guide button `0x0400` or UI action).
+    pub fn toggle_session_guide_overlay(&self) -> bool {
+        let is_running = self
+            .runtime
+            .lock()
+            .ok()
+            .is_some_and(|r| r.snapshot.phase == ActiveSessionPhase::Running);
+        if !is_running {
+            return false;
+        }
+        let hooks = self.current_hooks();
+        let currently_open = hooks
+            .gamepad_monitor
+            .as_ref()
+            .is_some_and(|gp| gp.is_overlay_active());
+        if currently_open {
+            let _ = self.focus_active_session_window();
+            false
+        } else {
+            let _ = hooks.window_hook.focus_hub_overlay();
+            if let Some(gp) = hooks.gamepad_monitor.as_ref() {
+                gp.set_overlay_active(true);
+            }
+            hooks.event_sink.on_session_guide_overlay(true);
+            true
+        }
+    }
+
+    /// Cleanly transitions an active console session (e.g. Xbox 360 `dash.xex`) directly into a
+    /// discovered game title without returning to the Windows desktop.
+    pub async fn switch_session_to_game(
+        &self,
+        game_id: &str,
+    ) -> Result<ActiveSessionSnapshot, DomainError> {
+        if self.get_active_session().phase != ActiveSessionPhase::Idle {
+            let _ = self.stop_active_session();
+            self.wait_until_idle(Duration::from_secs(6)).await?;
+        }
+        self.launch_game(game_id, None).await
+    }
+
+    /// Cleanly transitions an active game session straight back to the console's dashboard/system
+    /// software (e.g. Xbox 360 `dash.xex` or PS3 XMB) without mouse or keyboard.
+    pub async fn switch_session_to_system(
+        &self,
+        console_slug: &str,
+    ) -> Result<ActiveSessionSnapshot, DomainError> {
+        if self.get_active_session().phase != ActiveSessionPhase::Idle {
+            let _ = self.stop_active_session();
+            self.wait_until_idle(Duration::from_secs(6)).await?;
+        }
+        self.launch_console_system(console_slug).await
     }
 
     fn wants_fullscreen_promotion(&self, console_slug: &str) -> bool {
@@ -841,7 +907,19 @@ impl LiveSessionOrchestrator {
         }
 
         let ended_at = now_utc_rfc3339();
-        let (exit_code, exit_status, diagnostic) = match exit_result {
+        let xenia_log_analysis = if emulator_slug == "xenia-canary" {
+            self.repos
+                .list_emulators()
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.slug == "xenia-canary"))
+                .and_then(|e| e.executable_path)
+                .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+                .map(|root| XeniaCanaryAdapter::inspect_xenia_log_analysis(&root))
+        } else {
+            None
+        };
+
+        let (exit_code, exit_status, diagnostic, stopped_by_user_flag) = match exit_result {
             Ok(exit) => {
                 let status = if exit.stopped_by_user {
                     EXIT_STATUS_USER_STOPPED.to_string()
@@ -851,7 +929,7 @@ impl LiveSessionOrchestrator {
                     EXIT_STATUS_NON_ZERO.to_string()
                 };
                 let stderr_summary = exit.stderr_tail.join(" | ");
-                let diag = if let Some(adapter) = self.adapters.get(&emulator_slug) {
+                let mut diag = if let Some(adapter) = self.adapters.get(&emulator_slug) {
                     adapter
                         .parse_exit_status(exit.exit_code, &stderr_summary)
                         .diagnostic
@@ -861,12 +939,21 @@ impl LiveSessionOrchestrator {
                         exit.exit_code
                     )
                 };
-                (exit.exit_code, status, diag)
+                if !exit.stopped_by_user {
+                    if let Some(crash) = xenia_log_analysis
+                        .as_ref()
+                        .and_then(|a| a.last_crash_summary.as_deref())
+                    {
+                        diag = format!("{diag} — xenia.log: {crash}");
+                    }
+                }
+                (exit.exit_code, status, diag, exit.stopped_by_user)
             }
             Err(err) => (
                 None,
                 EXIT_STATUS_NON_ZERO.to_string(),
                 format!("Erro ao monitorar processo do emulador: {err}"),
+                false,
             ),
         };
 
@@ -929,10 +1016,28 @@ impl LiveSessionOrchestrator {
         };
 
         self.reset_to_idle();
+        event_sink.on_session_guide_overlay(false);
+
+        let should_return_to_xbox_dash = !stopped_by_user_flag
+            && is_game_session
+            && console_slug == "xbox360"
+            && xenia_log_analysis
+                .as_ref()
+                .and_then(|a| a.last_exit_intent.as_deref())
+                == Some("exit_to_dashboard")
+            && !self
+                .env_repo
+                .list_console_settings("xbox360")
+                .unwrap_or_default()
+                .iter()
+                .any(|s| {
+                    s.key == "return_to_dashboard_on_game_exit"
+                        && s.value.eq_ignore_ascii_case("false")
+                });
 
         event_sink.on_session_exited(&SessionExitedPayload {
             session_id,
-            console_slug,
+            console_slug: console_slug.clone(),
             game_id,
             game_title,
             emulator_slug,
@@ -951,6 +1056,13 @@ impl LiveSessionOrchestrator {
             if !trophy_report.newly_unlocked.is_empty() {
                 event_sink.on_trophies_unlocked(&trophy_report.newly_unlocked);
             }
+        }
+
+        if should_return_to_xbox_dash {
+            let orchestrator_dash = self.clone();
+            tokio::spawn(async move {
+                let _ = orchestrator_dash.launch_console_system("xbox360").await;
+            });
         }
     }
 }

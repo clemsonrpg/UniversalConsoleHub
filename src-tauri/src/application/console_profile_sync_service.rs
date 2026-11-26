@@ -10,6 +10,7 @@ use crate::adapters::discovery::xex_stfs::{
     parse_xex2_metadata, probe_file_header, MAX_HEADER_PROBE_BYTES,
 };
 use crate::adapters::profiles::profile_provider_for_console;
+use crate::adapters::profiles::xenia_canary_profile::XeniaCanaryProfileProvider;
 use crate::adapters::xenia_canary::XeniaCanaryAdapter;
 use crate::domain::console_profile::{
     ConsoleSyncReport, EmulatorStatus, ProfileField, SyncTrigger, TrophySyncReadiness,
@@ -114,6 +115,45 @@ impl ConsoleProfileSyncService {
                             Some(ver) => format!("dash.xex v{ver} (PARTIAL_DASHBOARD)"),
                             None => "dash.xex (PARTIAL_DASHBOARD)".to_string(),
                         });
+                    }
+                }
+            }
+        }
+        // Cache real Xbox 360 STFS Gamerpic PNGs read-only into authorized CoverCache
+        if console_slug == "xbox360" {
+            if let Some(root_dir) = snapshot.emulator_root_dir.as_deref() {
+                let layout = XeniaCanaryAdapter::resolve_storage_layout(root_dir);
+                if layout.content_dir.is_dir() && !snapshot.local_users.is_empty() {
+                    let mut gamerpic_map = serde_json::Map::new();
+                    for user in &snapshot.local_users {
+                        if let Some(png_bytes) =
+                            XeniaCanaryProfileProvider::extract_profile_gamerpic_png(
+                                &layout.content_dir,
+                                &user.native_user_key,
+                            )
+                        {
+                            if let Ok(cached) =
+                                CoverCache::import_image_bytes(&png_bytes, &self.cover_cache_dir)
+                            {
+                                gamerpic_map.insert(
+                                    user.native_user_key.clone(),
+                                    serde_json::Value::String(cached.to_string_lossy().to_string()),
+                                );
+                            }
+                        }
+                    }
+                    if !gamerpic_map.is_empty() {
+                        if let Ok(mut meta_val) = serde_json::from_str::<serde_json::Value>(
+                            &snapshot.native_metadata_json,
+                        ) {
+                            if let Some(obj) = meta_val.as_object_mut() {
+                                obj.insert(
+                                    "localUserAvatars".to_string(),
+                                    serde_json::Value::Object(gamerpic_map),
+                                );
+                                snapshot.native_metadata_json = meta_val.to_string();
+                            }
+                        }
                     }
                 }
             }

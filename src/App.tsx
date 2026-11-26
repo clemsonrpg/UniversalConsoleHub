@@ -44,6 +44,8 @@ import type {
   TrophyCenterOverviewDto,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
+  Xbox360DashboardDiagnostics,
+  XeniaConfigApplyReport,
 } from './types/domain';
 
 const IDLE_SESSION: ActiveSessionSnapshot = {
@@ -85,6 +87,12 @@ export function App() {
   const [selectedGameTrophies, setSelectedGameTrophies] = useState<DetailedTrophyRow[]>([]);
   const [activeSession, setActiveSession] = useState<ActiveSessionSnapshot>(IDLE_SESSION);
   const [sessionHandoffComplete, setSessionHandoffComplete] = useState(false);
+  const [sessionGuideOverlayOpen, setSessionGuideOverlayOpen] = useState(false);
+  const [activeSessionConsoleProfile, setActiveSessionConsoleProfile] =
+    useState<ConsoleProfileOverviewDto | null>(null);
+  const [xbox360Diagnostics, setXbox360Diagnostics] =
+    useState<Xbox360DashboardDiagnostics | null>(null);
+  const [sessionDiagnosticBanner, setSessionDiagnosticBanner] = useState<string | null>(null);
   const [statsOverview, setStatsOverview] = useState<StatisticsOverview | null>(null);
   const [activityItems, setActivityItems] = useState<ActivityEntryDto[]>([]);
   const [backups, setBackups] = useState<BackupFileEntry[]>([]);
@@ -155,18 +163,34 @@ export function App() {
     }
   }, [clientResolution.client]);
 
+  const refreshXbox360Diagnostics = useCallback(async () => {
+    if (!clientResolution.client) return;
+    try {
+      const diag = await clientResolution.client.getXbox360DashboardDiagnostics();
+      setXbox360Diagnostics(diag);
+    } catch {
+      setXbox360Diagnostics(null);
+    }
+  }, [clientResolution.client]);
+
   const refreshActiveConsoleEnv = useCallback(async () => {
     if (!clientResolution.client || !selectedConsoleSlug) return;
-    const [env, profile, consoleTrophies] = await Promise.all([
+    const [env, profile, consoleTrophies, x360Diag] = await Promise.all([
       clientResolution.client.getConsoleEnvironment(selectedConsoleSlug),
       clientResolution.client.getConsoleProfile(selectedConsoleSlug).catch(() => null),
       selectedConsoleSlug === 'ps3'
         ? clientResolution.client.getTrophyCenterOverview('ps3').catch(() => null)
         : Promise.resolve(null),
+      selectedConsoleSlug === 'xbox360'
+        ? clientResolution.client.getXbox360DashboardDiagnostics().catch(() => null)
+        : Promise.resolve(null),
     ]);
     setConsoleEnv(env);
     setConsoleProfile(profile);
     setConsoleTrophyOverview(consoleTrophies);
+    if (selectedConsoleSlug === 'xbox360') {
+      setXbox360Diagnostics(x360Diag);
+    }
   }, [clientResolution.client, selectedConsoleSlug]);
 
   const handleSelectSection = useCallback(
@@ -208,6 +232,11 @@ export function App() {
   );
 
   const handleNavigateBack = useCallback((): boolean => {
+    if (sessionGuideOverlayOpen && clientResolution.client) {
+      setSessionGuideOverlayOpen(false);
+      void clientResolution.client.focusActiveSessionWindow().catch(() => {});
+      return true;
+    }
     const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
     if (selectedGameDetails) {
       setSelectedGameDetails(null);
@@ -224,7 +253,7 @@ export function App() {
       return true;
     }
     return false;
-  }, [selectedGameDetails, selectedConsoleSlug, section]);
+  }, [sessionGuideOverlayOpen, clientResolution.client, selectedGameDetails, selectedConsoleSlug, section]);
 
   useEffect(() => {
     void refreshBootstrap();
@@ -242,21 +271,62 @@ export function App() {
   }, [refreshBootstrap, refreshInstalledThemes, clientResolution.client]);
 
   useEffect(() => {
+    if (!clientResolution.client || activeSession.phase === 'idle' || !activeSession.consoleSlug) {
+      setActiveSessionConsoleProfile(null);
+      return;
+    }
+    let cancelled = false;
+    void clientResolution.client
+      .getConsoleProfile(activeSession.consoleSlug)
+      .then((profile) => {
+        if (!cancelled) setActiveSessionConsoleProfile(profile);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveSessionConsoleProfile(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clientResolution.client, activeSession.phase, activeSession.consoleSlug]);
+
+  useEffect(() => {
     let cleanup: (() => void) | null = null;
     void subscribeHubRuntimeEvents({
       onSessionStarted: (snap) => {
         setSessionHandoffComplete(false);
+        setSessionGuideOverlayOpen(false);
+        setSessionDiagnosticBanner(null);
         setActiveSession(snap);
       },
       onSessionHandoffComplete: () => setSessionHandoffComplete(true),
+      onSessionGuideOverlay: (open) => {
+        setSessionGuideOverlayOpen(open);
+        if (open) {
+          window.setTimeout(() => {
+            const target = document.querySelector<HTMLElement>(
+              '[data-focus-scope="modal"] [data-focus-default="true"]'
+            );
+            target?.focus();
+          }, 40);
+        }
+      },
       onSessionExiting: (snap) => {
         setSessionHandoffComplete(false);
+        setSessionGuideOverlayOpen(false);
         setActiveSession(snap);
       },
       onSessionHeartbeat: (snap) => setActiveSession(snap),
-      onSessionExited: () => {
+      onSessionExited: (payload) => {
         setSessionHandoffComplete(false);
+        setSessionGuideOverlayOpen(false);
         setActiveSession(IDLE_SESSION);
+        if (
+          payload.exitStatus === 'crashed' ||
+          payload.diagnostic.includes('CRASH DUMP') ||
+          payload.diagnostic.includes('Access violation')
+        ) {
+          setSessionDiagnosticBanner(payload.diagnostic);
+        }
         void refreshBootstrap();
         void refreshActiveConsoleEnv();
       },
@@ -303,16 +373,20 @@ export function App() {
       setSelectedGameDetails(null);
       setSelectedGameTrophies([]);
       try {
-        const [env, profile, consoleTrophies] = await Promise.all([
+        const [env, profile, consoleTrophies, x360Diag] = await Promise.all([
           clientResolution.client.getConsoleEnvironment(slug),
           clientResolution.client.getConsoleProfile(slug).catch(() => null),
           slug === 'ps3'
             ? clientResolution.client.getTrophyCenterOverview('ps3').catch(() => null)
             : Promise.resolve(null),
+          slug === 'xbox360'
+            ? clientResolution.client.getXbox360DashboardDiagnostics().catch(() => null)
+            : Promise.resolve(null),
         ]);
         setConsoleEnv(env);
         setConsoleProfile(profile);
         setConsoleTrophyOverview(consoleTrophies);
+        setXbox360Diagnostics(x360Diag);
         window.setTimeout(
           () => globalFocusManager.focusSectionEntry(`console-${slug}`, keepVisibleFocus),
           30
@@ -561,6 +635,7 @@ export function App() {
   };
 
   const handleResumeConsoleWindow = async () => {
+    setSessionGuideOverlayOpen(false);
     try {
       await client.focusActiveSessionWindow();
     } catch {
@@ -568,7 +643,36 @@ export function App() {
     }
   };
 
+  const handleSwitchSessionToGame = async (gameId: string) => {
+    setSessionGuideOverlayOpen(false);
+    setSessionHandoffComplete(false);
+    const snap = await client.switchSessionToGame(gameId);
+    setActiveSession(snap);
+    await refreshActiveConsoleEnv();
+  };
+
+  const handleSwitchSessionToDashboard = async () => {
+    const slug = activeSession.consoleSlug;
+    if (!slug) return;
+    setSessionGuideOverlayOpen(false);
+    setSessionHandoffComplete(false);
+    const snap = await client.switchSessionToSystem(slug);
+    setActiveSession(snap);
+    await refreshActiveConsoleEnv();
+  };
+
+  const handleApplyXeniaDashboardConfig = async (
+    disableProtectZero: boolean,
+    enableAvatars: boolean
+  ): Promise<XeniaConfigApplyReport> => {
+    const report = await client.applyXeniaDashboardConfig(disableProtectZero, enableAvatars);
+    await refreshXbox360Diagnostics();
+    await refreshActiveConsoleEnv();
+    return report;
+  };
+
   const handleStopActiveSession = async () => {
+    setSessionGuideOverlayOpen(false);
     await client.stopActiveSession();
     const snap = await client.getActiveSession();
     if (snap.phase === 'idle') {
@@ -661,7 +765,7 @@ export function App() {
   return (
     <InputProvider
       settings={bootstrap.settings}
-      suspended={activeSession.phase !== 'idle'}
+      suspended={activeSession.phase !== 'idle' && !sessionGuideOverlayOpen}
       nativeGamepads={nativeGamepads}
       lastNativeAction={null}
       registerNativeActionListener={registerNativeActionListener}
@@ -677,6 +781,11 @@ export function App() {
         consoleEnv={consoleEnv}
         consoleProfile={consoleProfile}
         consoleTrophyOverview={consoleTrophyOverview}
+        xbox360Diagnostics={xbox360Diagnostics}
+        activeSessionConsoleProfile={activeSessionConsoleProfile}
+        sessionGuideOverlayOpen={sessionGuideOverlayOpen}
+        sessionDiagnosticBanner={sessionDiagnosticBanner}
+        onDismissSessionDiagnostic={() => setSessionDiagnosticBanner(null)}
         effectiveTrophyOverview={effectiveTrophyOverview}
         recentUnlockedToast={recentUnlockedToast}
         setRecentUnlockedToast={setRecentUnlockedToast}
@@ -701,6 +810,7 @@ export function App() {
           setConsoleEnv(null);
           setConsoleProfile(null);
           setConsoleTrophyOverview(null);
+          setXbox360Diagnostics(null);
         }}
         onOpenGame={(gameId) => void openGameDetails(gameId)}
         onToggleFavorite={handleToggleFavorite}
@@ -715,8 +825,12 @@ export function App() {
         onLaunchConsoleSystem={handleLaunchConsoleSystem}
         onLaunchGame={handleLaunchGame}
         onResumeConsoleWindow={handleResumeConsoleWindow}
+        onSwitchSessionToGame={handleSwitchSessionToGame}
+        onSwitchSessionToDashboard={handleSwitchSessionToDashboard}
         onStopActiveSession={handleStopActiveSession}
         onRecordRuntimeVerification={handleRecordRuntimeVerification}
+        onRefreshXbox360Diagnostics={refreshXbox360Diagnostics}
+        onApplyXeniaDashboardConfig={handleApplyXeniaDashboardConfig}
         onUpdateProfile={handleUpdateProfile}
         onConfigureEmulator={handleConfigureEmulator}
         onInspectRpcs3={handleInspectRpcs3}
@@ -740,6 +854,11 @@ interface AppThemedWorkspaceProps {
   consoleEnv: ConsoleEnvironmentDto | null;
   consoleProfile: ConsoleProfileOverviewDto | null;
   consoleTrophyOverview: TrophyCenterOverviewDto | null;
+  xbox360Diagnostics: Xbox360DashboardDiagnostics | null;
+  activeSessionConsoleProfile: ConsoleProfileOverviewDto | null;
+  sessionGuideOverlayOpen: boolean;
+  sessionDiagnosticBanner: string | null;
+  onDismissSessionDiagnostic: () => void;
   effectiveTrophyOverview: TrophyCenterOverviewDto;
   recentUnlockedToast: NewlyUnlockedTrophy[];
   setRecentUnlockedToast: (next: NewlyUnlockedTrophy[]) => void;
@@ -776,8 +895,15 @@ interface AppThemedWorkspaceProps {
   onLaunchConsoleSystem: (slug: string) => Promise<void>;
   onLaunchGame: (gameId: string, versionId?: string | null) => Promise<void>;
   onResumeConsoleWindow: () => Promise<void>;
+  onSwitchSessionToGame: (gameId: string) => Promise<void>;
+  onSwitchSessionToDashboard: () => Promise<void>;
   onStopActiveSession: () => Promise<void>;
   onRecordRuntimeVerification: (req: RecordRuntimeVerificationRequest) => Promise<void>;
+  onRefreshXbox360Diagnostics: () => Promise<void>;
+  onApplyXeniaDashboardConfig: (
+    disableProtectZero: boolean,
+    enableAvatars: boolean
+  ) => Promise<XeniaConfigApplyReport>;
   onUpdateProfile: (req: UpdateProfileRequest) => Promise<void>;
   onConfigureEmulator: (slug: string, exePath: string) => Promise<void>;
   onInspectRpcs3: () => Promise<void>;
@@ -804,6 +930,11 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     consoleEnv,
     consoleProfile,
     consoleTrophyOverview,
+    xbox360Diagnostics,
+    activeSessionConsoleProfile,
+    sessionGuideOverlayOpen,
+    sessionDiagnosticBanner,
+    onDismissSessionDiagnostic,
     effectiveTrophyOverview,
     recentUnlockedToast,
     setRecentUnlockedToast,
@@ -837,8 +968,12 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     onLaunchConsoleSystem,
     onLaunchGame,
     onResumeConsoleWindow,
+    onSwitchSessionToGame,
+    onSwitchSessionToDashboard,
     onStopActiveSession,
     onRecordRuntimeVerification,
+    onRefreshXbox360Diagnostics,
+    onApplyXeniaDashboardConfig,
     onUpdateProfile,
     onConfigureEmulator,
     onInspectRpcs3,
@@ -850,6 +985,26 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     onRestoreBackup,
     onRefreshInstalledThemes,
   } = props;
+
+  const sessionNativeUser = activeSessionConsoleProfile?.localUsers[0] ?? null;
+  let sessionNativeAvatarPath: string | null = null;
+  if (sessionNativeUser && activeSessionConsoleProfile?.profile?.nativeMetadataJson) {
+    try {
+      const parsed = JSON.parse(activeSessionConsoleProfile.profile.nativeMetadataJson) as {
+        localUserAvatars?: Record<string, string>;
+      };
+      sessionNativeAvatarPath =
+        parsed?.localUserAvatars?.[sessionNativeUser.nativeUserKey] ?? null;
+    } catch {
+      sessionNativeAvatarPath = null;
+    }
+  }
+  const activeSessionGames = activeSession.consoleSlug
+    ? bootstrap.games.filter((g) => g.consoleSlug === activeSession.consoleSlug)
+    : [];
+  const activeSessionCanBootDashboard = Boolean(
+    activeSession.consoleSlug && systemBootReadySlugs.has(activeSession.consoleSlug)
+  );
 
   return (
     <ThemeProvider
@@ -884,10 +1039,54 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
               : null
           }
           playerName={bootstrap.profile.displayName}
+          nativeUserName={sessionNativeUser?.displayName ?? null}
+          nativeUserAvatarPath={sessionNativeAvatarPath}
+          consoleGames={activeSessionGames}
+          canBootDashboard={activeSessionCanBootDashboard}
           handoffComplete={sessionHandoffComplete}
+          guideOverlayOpen={sessionGuideOverlayOpen}
           onResumeConsole={onResumeConsoleWindow}
+          onSwitchToGame={onSwitchSessionToGame}
+          onSwitchToDashboard={onSwitchSessionToDashboard}
           onStopSession={onStopActiveSession}
         />
+
+        {sessionDiagnosticBanner ? (
+          <div
+            className={`${pageStyles.banner} ${pageStyles.bannerError}`}
+            role="alert"
+            style={{
+              margin: '12px 24px 0',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px',
+            }}
+          >
+            <div>
+              <strong>Diagnóstico da última sessão do emulador:</strong> {sessionDiagnosticBanner}
+            </div>
+            <div className={pageStyles.actionsRow}>
+              <button
+                type="button"
+                className={pageStyles.btnSecondary}
+                onClick={() => {
+                  onDismissSessionDiagnostic();
+                  onOpenConsoleEnvironment('xbox360');
+                }}
+              >
+                Abrir Auditoria Xbox 360
+              </button>
+              <button
+                type="button"
+                className={pageStyles.btnSecondary}
+                onClick={onDismissSessionDiagnostic}
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {recentUnlockedToast.length > 0 ? (
           <div
@@ -980,6 +1179,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             environment={consoleEnv}
             consoleProfile={consoleProfile}
             consoleTrophyOverview={consoleTrophyOverview}
+            xbox360Diagnostics={selectedConsoleSlug === 'xbox360' ? xbox360Diagnostics : null}
             activeSession={activeSession}
             onBack={onCloseConsoleEnvironment}
             onOpenEmulators={() => onSelectSection('emulators')}
@@ -995,6 +1195,8 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             onLaunchSystem={onLaunchConsoleSystem}
             onLaunchGame={onLaunchGame}
             onRecordVerification={onRecordRuntimeVerification}
+            onRefreshXbox360Diagnostics={onRefreshXbox360Diagnostics}
+            onApplyXeniaDashboardConfig={onApplyXeniaDashboardConfig}
           />
         ) : null}
 

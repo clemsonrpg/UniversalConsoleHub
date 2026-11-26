@@ -315,27 +315,28 @@ export function EmulatorsPage({
         ) : (
           <>
             <h2 className={styles.sectionTitle}>
-              Preparação Xenia Canary (Xbox 360 · Fase 5 Ao Vivo)
+              Preparação Xenia Canary / Xenia Edge (Xbox 360 · Fase 5 Ao Vivo)
             </h2>
             <p className={styles.muted}>{xeniaInspection.diagnostic}</p>
             <div className={`${styles.banner} ${styles.bannerInfo}`} role="note">
-              <strong>Modo Primário: Execução Direta de Jogos (DIRECT_GAME_ONLY).</strong> Jogos{' '}
+              <strong>Compatível com Xenia Canary e Xenia Edge.</strong> Jogos{' '}
               <code>.xex</code>, <code>.iso</code>, <code>.zar</code> e pacotes <code>GOD/XBLA</code>{' '}
-              funcionam assim que o <code>xenia_canary.exe</code> for configurado — sem necessidade de
-              BIOS ou firmware. O Hub lê <code>portable.txt</code> e{' '}
-              <code>xenia-canary.config.toml</code> apenas em modo somente leitura, sem alterar suas
-              configurações.
+              funcionam assim que o <code>xenia_canary.exe</code> (ou <code>xenia_edge.exe</code>) for
+              configurado. Para dashboard original (<code>dash.xex</code>, recomendado Metro{' '}
+              <code>2.0.17559.0</code> com arquivos do seu próprio console), o Hub audita o{' '}
+              <code>.toml</code> em modo somente leitura e só aplica ajustes recomendados se você
+              confirmar explicitamente (sempre criando backup <code>.bak</code> antes).
             </div>
 
             <form onSubmit={handleSaveXenia} className={styles.formGrid}>
               <div className={styles.field}>
                 <label className={styles.label} htmlFor="xenia-exe-path">
-                  Caminho local do xenia_canary.exe
+                  Caminho local do xenia_canary.exe ou xenia_edge.exe
                 </label>
                 <FilePathField
                   id="xenia-exe-path"
                   mode="file"
-                  dialogTitle="Selecionar executável xenia_canary.exe"
+                  dialogTitle="Selecionar executável xenia_canary.exe ou xenia_edge.exe"
                   filters={[{ name: 'Executáveis Windows', extensions: ['exe'] }]}
                   required
                   value={xeniaPath}

@@ -6,10 +6,14 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::registry::AdapterRegistry;
+use crate::adapters::xenia_canary::{
+    Xbox360DashboardDiagnostics, XeniaCanaryAdapter, XeniaConfigApplyReport,
+};
 use crate::domain::console::ConsoleRecord;
 use crate::domain::console_profile::SyncTrigger;
 use crate::domain::emulator::{
-    EmulatorInstallation, EmulatorRecord, FirmwarePackageReport, SystemBootReadiness,
+    EmulatorAdapter, EmulatorInstallation, EmulatorRecord, FirmwarePackageReport,
+    SystemBootReadiness,
 };
 use crate::domain::environment::{RuntimeVerificationFeature, RuntimeVerificationStatus};
 use crate::domain::error::DomainError;
@@ -163,6 +167,10 @@ impl AppServices {
             let sessions_for_chord = live_sessions.clone();
             gamepad_monitor.set_exit_chord_callback(Arc::new(move || {
                 let _ = sessions_for_chord.stop_active_session();
+            }));
+            let sessions_for_guide = live_sessions.clone();
+            gamepad_monitor.set_guide_button_callback(Arc::new(move || {
+                let _ = sessions_for_guide.toggle_session_guide_overlay();
             }));
         }
         let scanner = ScannerService::new(db.clone());
@@ -624,5 +632,69 @@ impl AppServices {
         file_name: Option<String>,
     ) -> Result<BackupReport, DomainError> {
         self.backups.create_backup(file_name)
+    }
+
+    /// Runs a comprehensive read-only pre-boot audit of the user's Xbox 360 Xenia installation,
+    /// registered `dash.xex` build generation, companion flash files, `.toml` settings, Windows
+    /// Game Bar Guide-button interception, and last `xenia.log` crash dump.
+    pub fn get_xbox360_dashboard_diagnostics(
+        &self,
+    ) -> Result<Xbox360DashboardDiagnostics, DomainError> {
+        let emu = self
+            .repos
+            .list_emulators()?
+            .into_iter()
+            .find(|e| e.slug == "xenia-canary")
+            .ok_or_else(|| {
+                DomainError::NotFound("emulador 'xenia-canary' não encontrado".to_string())
+            })?;
+        let exe_str = emu.executable_path.as_deref().ok_or_else(|| {
+            DomainError::Validation(
+                "configure o executável xenia_canary.exe / xenia_edge.exe antes de auditar a dashboard"
+                    .to_string(),
+            )
+        })?;
+        let adapter = XeniaCanaryAdapter::new();
+        let install = adapter.detect_installation(Some(Path::new(exe_str)))?;
+        let registered_dash = self
+            .repos
+            .list_firmware_records()?
+            .into_iter()
+            .find(|f| {
+                f.console_slug == "xbox360"
+                    && f.emulator_slug == "xenia-canary"
+                    && f.validation_status == "xex2_header_and_hash_validated"
+            })
+            .map(|f| PathBuf::from(f.file_path));
+        Ok(XeniaCanaryAdapter::inspect_dashboard_diagnostics(
+            &install,
+            registered_dash.as_deref(),
+        ))
+    }
+
+    /// Explicitly applies user-confirmed dashboard settings to the Xenia `.toml` file after
+    /// creating a mandatory `.bak` backup copy alongside it.
+    pub fn apply_xenia_dashboard_config(
+        &self,
+        disable_protect_zero: bool,
+        enable_avatars: bool,
+    ) -> Result<XeniaConfigApplyReport, DomainError> {
+        let diag = self.get_xbox360_dashboard_diagnostics()?;
+        let cfg_path = diag.config_path.as_deref().ok_or_else(|| {
+            DomainError::NotFound(
+                "nenhum arquivo xenia-canary.config.toml / xenia-edge.config.toml encontrado; execute o emulador uma vez primeiro"
+                    .to_string(),
+            )
+        })?;
+        let report = XeniaCanaryAdapter::apply_dashboard_config_preset(
+            Path::new(cfg_path),
+            diag.dash_build_number,
+            disable_protect_zero,
+            enable_avatars,
+        )?;
+        let _ = self
+            .console_profile_sync
+            .sync_console_profile("xbox360", SyncTrigger::EmulatorConfigured);
+        Ok(report)
     }
 }
