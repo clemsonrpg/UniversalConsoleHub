@@ -124,8 +124,12 @@ export function ConsoleBootCurtain({
   const statusSubcopy = isExiting
     ? 'Sincronizando perfil, tempo de jogo e troféus automaticamente.'
     : isPausedOverlay
-      ? 'Controle do Universal Console Hub ativo sem interromper o emulador. Use o botão Xbox Guide ou B para retomar, troque de título pelo controle ou encerre a sessão.'
-      : 'Pressione o botão Xbox Guide no controle para abrir o painel de sessão ou segure View + Menu (2s) para retornar ao Hub.';
+      ? slug === 'xbox360'
+        ? 'Controle do Universal Console Hub ativo sem interromper o console. Pressione B ou Retomar Console para voltar ao Xbox 360.'
+        : 'Controle do Universal Console Hub ativo sem interromper o emulador. Use o botão Xbox Guide ou B para retomar, troque de título pelo controle ou encerre a sessão.'
+      : slug === 'xbox360'
+        ? 'Botão Xbox dedicado ao Guide nativo do Xbox 360. Segure View + Menu (2s) no controle para retornar ao Universal Console Hub.'
+        : 'Pressione o botão Xbox Guide no controle para abrir o painel de sessão ou segure View + Menu (2s) para retornar ao Hub.';
 
   const handleStop = async () => {
     setSwitchError(null);

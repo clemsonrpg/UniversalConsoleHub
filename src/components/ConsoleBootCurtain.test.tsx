@@ -100,6 +100,7 @@ describe('ConsoleBootCurtain (seamless console entry & return transition)', () =
 
     expect(screen.getByText('Xbox 360')).toBeInTheDocument();
     expect(screen.getByText(/Iniciando dashboard parcial \(dash\.xex\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Botão Xbox dedicado ao Guide nativo do Xbox 360/i)).toBeInTheDocument();
     expect(screen.getByText(/XENIA CANARY · PID 4242/i)).toBeInTheDocument();
 
     rerender(

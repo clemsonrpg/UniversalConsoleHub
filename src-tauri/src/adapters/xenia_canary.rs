@@ -82,6 +82,7 @@ pub struct XeniaStorageLayout {
     pub portable_mode: bool,
     pub storage_root: PathBuf,
     pub content_dir: PathBuf,
+    pub virtual_hdd_content_dir: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
 }
 
@@ -94,13 +95,16 @@ impl XeniaCanaryAdapter {
     }
 
     /// Resolves Xenia Canary's active storage/content directory read-only without mutating user config.
-    /// Supports both Portable Mode (`portable.txt` or local `xenia-canary.config.toml` + `content/`)
-    /// and standard Windows Documents Mode (`%USERPROFILE%\Documents\Xenia`).
+    /// Supports Portable Mode (`portable.txt` or local `xenia-canary.config.toml` + `content/`),
+    /// standard Windows Documents Mode (`%USERPROFILE%\Documents\Xenia`), and Xenia Guide LLE's
+    /// virtual Xbox 360 HDD (`hdd\Partition1\Content` / `guide_hdd_path`).
     pub fn resolve_storage_layout(root_dir: &Path) -> XeniaStorageLayout {
         let local_portable = root_dir.join("portable.txt").is_file();
         let local_config = Self::find_config_in_dir(root_dir);
         let local_content = root_dir.join("content");
-        let portable_mode = local_portable || (local_config.is_some() && local_content.is_dir());
+        let local_systems = root_dir.join("systems").is_dir();
+        let portable_mode =
+            local_portable || (local_config.is_some() && (local_content.is_dir() || local_systems));
 
         let storage_root = if portable_mode {
             root_dir.to_path_buf()
@@ -112,6 +116,7 @@ impl XeniaCanaryAdapter {
 
         let mut content_dir = Self::find_case_tolerant_dir(&storage_root, &["content", "Content"])
             .unwrap_or_else(|| storage_root.join("content"));
+        let mut virtual_hdd_content_dir: Option<PathBuf> = None;
 
         if let Some(cfg) = config_path.as_deref() {
             if let Some(raw_toml) = Self::read_bounded_utf8(cfg, MAX_CONFIG_PROBE_BYTES) {
@@ -131,6 +136,23 @@ impl XeniaCanaryAdapter {
                         Self::resolve_config_relative_path(&storage_root, &custom_content);
                     content_dir = resolved;
                 }
+                if let Some(hdd_path) = Self::parse_toml_string_key(&raw_toml, "guide_hdd_path") {
+                    let resolved_hdd = Self::resolve_config_relative_path(&storage_root, &hdd_path);
+                    if let Some(hdd_content) =
+                        Self::find_case_tolerant_dir(&resolved_hdd, &["Content", "content"])
+                    {
+                        virtual_hdd_content_dir = Some(hdd_content);
+                    }
+                }
+            }
+        }
+
+        if virtual_hdd_content_dir.is_none() {
+            let default_hdd = storage_root.join("hdd").join("Partition1");
+            if let Some(hdd_content) =
+                Self::find_case_tolerant_dir(&default_hdd, &["Content", "content"])
+            {
+                virtual_hdd_content_dir = Some(hdd_content);
             }
         }
 
@@ -138,8 +160,70 @@ impl XeniaCanaryAdapter {
             portable_mode,
             storage_root,
             content_dir,
+            virtual_hdd_content_dir,
             config_path,
         }
+    }
+
+    /// Detects whether an installation is a `xenia-guide-hud` (`xam-lle-dashboard`) build capable
+    /// of executing real `xam.xex` + `hud.xex` LLE alongside `systems/<build>/dash.xex`.
+    pub fn is_guide_lle_installation(root_dir: &Path, raw_toml: Option<&str>) -> bool {
+        if let Some(toml) = raw_toml {
+            if Self::parse_toml_bool_key(toml, "guide_system_updates_folder").is_some()
+                || Self::parse_toml_bool_key(toml, "kernel_xinputd").is_some()
+                || Self::parse_toml_bool_key(toml, "kernel_boot_via_xam").is_some()
+            {
+                return true;
+            }
+        }
+        Self::find_imported_system_dir(root_dir, root_dir, None).is_some()
+    }
+
+    /// Locates an imported system folder under `<dir>/systems/<build>/` (used by `Xenia Guide LLE`).
+    /// Prefers `preferred_build` when non-zero; otherwise chooses the highest numeric build containing
+    /// a valid XEX2 `dash.xex`.
+    pub fn find_imported_system_dir(
+        storage_root: &Path,
+        root_dir: &Path,
+        preferred_build: Option<u32>,
+    ) -> Option<PathBuf> {
+        let mut bases = vec![storage_root.join("systems")];
+        let alt = root_dir.join("systems");
+        if alt != bases[0] {
+            bases.push(alt);
+        }
+        let mut candidates: Vec<(u32, PathBuf)> = Vec::new();
+        for base in bases {
+            let Ok(entries) = fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Ok(build_num) = name.parse::<u32>() else {
+                    continue;
+                };
+                let dir = entry.path();
+                let dash = dir.join("dash.xex");
+                if dash.is_file() && Self::is_valid_xex2_file(&dash) {
+                    candidates.push((build_num, dir));
+                }
+            }
+        }
+        if let Some(pref) = preferred_build.filter(|&b| b > 0) {
+            if let Some((_, dir)) = candidates.iter().find(|(b, _)| *b == pref) {
+                return Some(dir.clone());
+            }
+        }
+        candidates.sort_by_key(|(b, _)| *b);
+        candidates.pop().map(|(_, dir)| dir)
     }
 
     pub(crate) fn read_bounded_utf8(path: &Path, limit: usize) -> Option<String> {
@@ -433,13 +517,21 @@ impl XeniaCanaryAdapter {
         registered_dash: Option<&Path>,
     ) -> Xbox360DashboardDiagnostics {
         let layout = Self::resolve_storage_layout(&installation.root_dir);
+        let raw_toml = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
+        let is_guide_lle =
+            Self::is_guide_lle_installation(&installation.root_dir, raw_toml.as_deref());
         let exe_name = installation
             .executable_path
             .file_name()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let emulator_build_variant = if exe_name.contains("edge")
+        let emulator_build_variant = if is_guide_lle {
+            "Xenia Guide LLE".to_string()
+        } else if exe_name.contains("edge")
             || installation
                 .detected_version
                 .as_deref()
@@ -481,9 +573,23 @@ impl XeniaCanaryAdapter {
         if let Some(dash_parent) = effective_dash.as_deref().and_then(|p| p.parent()) {
             scan_dirs.push(dash_parent.to_path_buf());
         }
+        let preferred_build = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_u32_key(r, "guide_system_build"));
+        if let Some(imported_sys) = Self::find_imported_system_dir(
+            &layout.storage_root,
+            &installation.root_dir,
+            preferred_build,
+        ) {
+            if !scan_dirs.iter().any(|d| d == &imported_sys) {
+                scan_dirs.push(imported_sys);
+            }
+        }
         for extra in [
             layout.storage_root.join("system").join("flash"),
             layout.storage_root.join("system").join("sysext"),
+            layout.storage_root.join("support").join("fonts"),
+            installation.root_dir.join("support").join("fonts"),
             installation.root_dir.clone(),
         ] {
             if extra.is_dir() && !scan_dirs.iter().any(|d| d == &extra) {
@@ -539,6 +645,7 @@ impl XeniaCanaryAdapter {
         let is_edge_with_system_flash = emulator_build_variant == "Xenia Edge"
             && has_xam_module
             && !found_font_files.is_empty();
+        let is_guide_lle_ready = is_guide_lle && has_xam_module && has_hud_module;
 
         let mut missing_recommended_files = Vec::new();
         if effective_dash.is_none() {
@@ -557,6 +664,7 @@ impl XeniaCanaryAdapter {
             if !found_xzp_files
                 .iter()
                 .any(|f| f.to_ascii_lowercase().contains("shrdres.xzp"))
+                && !is_guide_lle_ready
             {
                 missing_recommended_files
                     .push("shrdres.xzp (recursos compartilhados da UI)".to_string());
@@ -573,10 +681,6 @@ impl XeniaCanaryAdapter {
             }
         }
 
-        let raw_toml = layout
-            .config_path
-            .as_deref()
-            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
         let config_kernel_build_version = raw_toml
             .as_deref()
             .and_then(|r| Self::parse_toml_u32_key(r, "kernel_build_version"));
@@ -592,6 +696,12 @@ impl XeniaCanaryAdapter {
         let config_allow_avatar_initialization = raw_toml
             .as_deref()
             .and_then(|r| Self::parse_toml_bool_key(r, "allow_avatar_initialization"));
+        let config_kernel_xinputd = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "kernel_xinputd"));
+        let config_guide_system_updates_folder = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "guide_system_updates_folder"));
 
         let windows_gamebar_intercepting_guide = is_windows_gamebar_intercepting_guide();
         let log_analysis = Self::inspect_xenia_log_analysis(&installation.root_dir);
@@ -600,7 +710,7 @@ impl XeniaCanaryAdapter {
         let mut recommended_config_changes = Vec::new();
 
         if let (Some(dash_b), Some(cfg_b)) = (dash_build_number, config_kernel_build_version) {
-            if u32::from(dash_b) != cfg_b {
+            if u32::from(dash_b) != cfg_b && config_guide_system_updates_folder != Some(true) {
                 warnings.push(format!(
                     "kernel_build_version ({cfg_b}) diverge do build real do dash.xex ({dash_b} · {}).",
                     dash_generation.as_deref().unwrap_or("Xbox 360")
@@ -612,6 +722,7 @@ impl XeniaCanaryAdapter {
         if effective_dash.is_some()
             && config_protect_zero == Some(true)
             && !is_edge_with_system_flash
+            && !is_guide_lle_ready
         {
             warnings.push(
                 "protect_zero = true no arquivo .toml causa crash imediato (Access violation em 0x0000000100000008) em dashboards Xbox 360 (Blades/NXE/Metro)."
@@ -620,12 +731,27 @@ impl XeniaCanaryAdapter {
             recommended_config_changes.push("protect_zero = false".to_string());
         }
 
+        if is_guide_lle && config_kernel_xinputd == Some(false) {
+            warnings.push(
+                "kernel_xinputd = false desativa o driver nativo de controle e o botão Xbox Guide (hud.xex) em builds retail do Xenia Guide LLE."
+                    .to_string(),
+            );
+            recommended_config_changes.push("kernel_xinputd = true".to_string());
+        }
+
         if config_guide_button == Some(false) {
             warnings.push(
                 "guide_button = false impede o envio do botão Xbox do controle ao emulador."
                     .to_string(),
             );
             recommended_config_changes.push("guide_button = true".to_string());
+        }
+
+        if emulator_build_variant == "Xenia Edge" {
+            warnings.push(
+                "Xenia Edge utiliza diálogos HLE/ImGui para perfil e abre o menu de contexto do próprio emulador no botão Guide (não executa xam.xex/hud.xex LLE). Para o Xbox Guide autêntico dentro do console, utilize um build Xenia Guide LLE."
+                    .to_string(),
+            );
         }
 
         if config_mount_cache == Some(false) {
@@ -821,6 +947,21 @@ impl XeniaCanaryAdapter {
 
     fn find_local_dash_xex(installation: &EmulatorInstallation) -> Option<PathBuf> {
         let layout = Self::resolve_storage_layout(&installation.root_dir);
+        let preferred_build = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES))
+            .and_then(|raw| Self::parse_toml_u32_key(&raw, "guide_system_build"));
+        if let Some(sys_dir) = Self::find_imported_system_dir(
+            &layout.storage_root,
+            &installation.root_dir,
+            preferred_build,
+        ) {
+            let sys_dash = sys_dir.join("dash.xex");
+            if sys_dash.is_file() && Self::is_valid_xex2_file(&sys_dash) {
+                return Some(sys_dash);
+            }
+        }
         let candidates = [
             layout
                 .storage_root
@@ -1140,6 +1281,23 @@ impl EmulatorAdapter for XeniaCanaryAdapter {
         system_file: Option<&Path>,
         fullscreen: bool,
     ) -> Result<LaunchCommand, DomainError> {
+        let layout = Self::resolve_storage_layout(&installation.root_dir);
+        let raw_toml = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
+        let is_guide_lle =
+            Self::is_guide_lle_installation(&installation.root_dir, raw_toml.as_deref());
+        let guide_lle_auto_boot = is_guide_lle
+            && raw_toml
+                .as_deref()
+                .and_then(|r| Self::parse_toml_bool_key(r, "guide_system_updates_folder"))
+                == Some(true)
+            && raw_toml
+                .as_deref()
+                .and_then(|r| Self::parse_toml_bool_key(r, "kernel_boot_via_xam"))
+                == Some(true);
+
         let dash_path = if let Some(explicit) = system_file {
             let valid = SecurityManager::validate_existing_file(explicit)?;
             if !Self::is_valid_xex2_file(&valid) {
@@ -1156,6 +1314,22 @@ impl EmulatorAdapter for XeniaCanaryAdapter {
                 "nenhum dash.xex (XEX2) validado encontrado para iniciar o Dashboard Parcial do Xbox 360 — jogos podem ser iniciados diretamente sem dash.xex".to_string(),
             ));
         };
+
+        // On Xenia Guide LLE (`xam-lle-dashboard`) with `guide_system_updates_folder = true` and
+        // `kernel_boot_via_xam = true`, launching without a positional target lets the emulator's
+        // `SetUpSystemFromUpdatesFolder()` perform the authentic cold boot (`bootanim.xex` ->
+        // `xam.xex` LLE -> `hud.xex` Guide -> `systems/<build>/dash.xex`).
+        if guide_lle_auto_boot {
+            let mut args = Vec::new();
+            if fullscreen {
+                args.push("--fullscreen=true".to_string());
+            }
+            return LaunchCommand::new(
+                installation.executable_path.clone(),
+                args,
+                Some(installation.root_dir.clone()),
+            );
+        }
 
         let mut args = vec![dash_path.to_string_lossy().to_string()];
         if fullscreen {

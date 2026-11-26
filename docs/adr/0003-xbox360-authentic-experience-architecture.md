@@ -64,4 +64,23 @@ Inspeção direta do binário `xenia_canary.exe` (`canary_experimental@2da251989
    - Atualizar `WindowsGamepadMonitor` para usar `XInputGetStateEx` (ordinal 100 em `xinput1_4.dll`/`xinput1_3.dll`) com fallback seguro para `XInputGetState`, detectando o botão físico **Xbox Guide (`0x0400`)**.
    - Preservar o encaminhamento nativo do botão Guide ao Xenia (`guide_button = true`) e disponibilizar a **Ponte de Sessão do Hub** via botão Guide (toque ou segurar, configurável por console para não conflitar com `hud.xex` em forks XAM LLE), permitindo trocar entre **Dashboard (`dash.xex`)**, **Jogos Xbox 360 descobertos**, **Perfil Real** e **Hub** integralmente pelo controle físico, sem mouse ou teclado e **sem imitar o SO da Microsoft**.
 5. **Caminho Técnico Documentado para Modificações no Emulador (C++)**:
-   - Para execução LLE nativa de `hud.xex` (Guide original dentro do frame D3D12 do jogo) e renderização completa de Avatares Metro `17559` sem restrições, o caminho técnico recomendado é apontar o executável do Xbox 360 para um build atualizado do **Xenia Edge (`has207/xenia-edge`)** ou fork XAM LLE (`c373z/xenia-guide-hud`) — já totalmente compatível com o adaptador Xenia do Hub — acompanhado do dump legal completo da flash `17559` do console do usuário.
+   - Para execução LLE nativa de `hud.xex` (Guide original dentro do frame D3D12 do jogo) e renderização completa de Avatares Metro `17559` sem restrições, o caminho técnico recomendado é apontar o executável do Xbox 360 para um build atualizado do **Xenia Guide LLE (`c373z/xenia-guide-hud`, branch `xam-lle-dashboard`)** acompanhado do pacote legal `SystemUpdate_17559_USB.zip` do usuário.
+
+---
+
+## 5. Adendo Empírico (2026-11-26) — Comparativo Verificado em Hardware Real: Xenia Edge vs. Xenia Guide LLE
+
+Testes diretos no código C++ e em execução ao vivo (NVIDIA GeForce GTX 1660 SUPER, Windows 11, com o `SystemUpdate_17559_USB.zip` do usuário e zero arquivos proprietários distribuídos pelo repositório) comprovaram:
+
+| Critério | Xenia Edge (`has207/xenia-edge` `20261126.7`) | Xenia Guide LLE (`c373z/xenia-guide-hud` `build-cddc643a8`) |
+|---|---|---|
+| **Botão físico Xbox Guide (`0x0400`)** | Mapeado em `emulator_window.cc` para `ToggleContextMenu(false)` (menu ImGui do próprio Xenia, **não** abre `hud.xex`). | Encaminhado via `kernel_xinputd = true` (`DrvXenonButtonPressed`) diretamente para **`xam.xex` LLE -> `hud.xex`**, abrindo o **Xbox Guide original da Microsoft** (lâminas *Games & Apps / Home / Media / Settings*, relógio, bateria e anel de luz). |
+| **Botões da Dashboard (Sign In, Perfil, Configurações)** | Interceptados por diálogos HLE/ImGui do Xenia (`xam_ui.cc`: `XamShowSigninUI`, `XamShowAchievementsUI`, stubs para GamerCard/EditProfile). | Executados pelos módulos reais do console (`xam.xex` + `hud.xex` + `signin.xex` + `createprofile.xex` + `dash.xex` `2.0.17559.0`). |
+| **Cold Boot & Desempenho Medido** | `bootanim.xex` + Metro `2.0.17559.0` a 59.99 FPS (Vulkan); D3D12 apresentou `DXGI_STATUS_OCCLUDED` a 0 FPS. | `bootanim.xex` -> `xam.xex` LLE -> `hud.xex` + `signin.xex` + Metro `2.0.17559.0` + Avatares (`SystemAuxPartition`) a **59.8–60.2 FPS em D3D12** com saída limpa (`WM_CLOSE`, código 0). |
+| **Armazenamento de Perfis & Conteúdo** | `<storage>/content/<XUID>/...` (formato desempacotado do Xenia). | HDD virtual gravável em `<storage>/hdd/Partition1/Content/<XUID>/...` (pacotes STFS `CON ` compatíveis com `xam.xex` real). |
+
+### Decisão Final de Roteamento do Botão Xbox Guide no Universal Console Hub
+- O Hub introduz `guide_button_mode` por console (padrão **`native_console`** para `xbox360`, configurável para `hub_overlay` em Configurações do Console).
+- Em `native_console`, o `WindowsGamepadMonitor` **não intercepta** o bit `XINPUT_GAMEPAD_GUIDE` (`0x0400`) enquanto a sessão do Xbox 360 está ativa — o botão Xbox vai **100% intacto para o console real (`hud.xex`)**.
+- O retorno sem mouse/teclado ao Universal Console Hub permanece sempre disponível via **segurar View + Menu (Back + Start) por 1,8s** (ou desligando o console virtual).
+- O adaptador `XeniaCanaryAdapter` e o provedor `XeniaCanaryProfileProvider` passam a detectar automaticamente a variante **`Xenia Guide LLE`** (`systems/<build>/dash.xex`, `guide_system_updates_folder = true`, `kernel_boot_via_xam = true`, `hdd/Partition1/Content`), inicializando com `xenia_canary.exe --fullscreen=true` para preservar o cold-boot completo (`bootanim.xex` -> `xam.xex` LLE -> `dash.xex` + `hud.xex`).

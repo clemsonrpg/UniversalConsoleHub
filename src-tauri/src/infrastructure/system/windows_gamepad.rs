@@ -324,6 +324,7 @@ impl GuideButtonTracker {
 pub struct WindowsGamepadMonitor {
     paused: AtomicBool,
     overlay_active: AtomicBool,
+    intercept_guide_button: AtomicBool,
     drain_until: Mutex<Option<Instant>>,
     connected: Mutex<Vec<ConnectedGamepadInfo>>,
     config: Mutex<GamepadRuntimeConfig>,
@@ -343,6 +344,7 @@ impl WindowsGamepadMonitor {
         Self {
             paused: AtomicBool::new(false),
             overlay_active: AtomicBool::new(false),
+            intercept_guide_button: AtomicBool::new(true),
             drain_until: Mutex::new(None),
             connected: Mutex::new(Vec::new()),
             config: Mutex::new(GamepadRuntimeConfig::default()),
@@ -350,6 +352,18 @@ impl WindowsGamepadMonitor {
             guide_button_callback: Mutex::new(None),
             running: AtomicBool::new(false),
         }
+    }
+
+    /// Configures whether the Hub intercepts the physical Xbox Guide button (`0x0400`) during a
+    /// running emulator session (`true` = toggle Hub Session Overlay; `false` = native passthrough
+    /// directly to the emulated console's own Xbox Guide / system menu).
+    pub fn set_intercept_guide_button(&self, intercept: bool) {
+        self.intercept_guide_button
+            .store(intercept, Ordering::SeqCst);
+    }
+
+    pub fn is_intercepting_guide_button(&self) -> bool {
+        self.intercept_guide_button.load(Ordering::SeqCst)
     }
 
     /// Registers a callback triggered when the player holds `Back/View + Start/Menu` together
@@ -442,6 +456,7 @@ impl WindowsGamepadMonitor {
     /// trailing presses inside the game never trigger accidental Hub confirmations.
     pub fn resume_with_drain(&self, cooldown: Duration) {
         self.overlay_active.store(false, Ordering::SeqCst);
+        self.intercept_guide_button.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.drain_until.lock() {
             *guard = Some(Instant::now() + cooldown);
         }
@@ -526,16 +541,24 @@ impl WindowsGamepadMonitor {
                     let is_overlay = self.overlay_active.load(Ordering::SeqCst);
                     let guide_down = (state.gamepad.buttons & XINPUT_GAMEPAD_GUIDE) != 0;
                     if is_paused {
-                        if guide_trackers[slot as usize].update(guide_down, now) {
-                            let _ = app_handle.emit("session:guide-pressed", slot);
-                            if let Ok(guard) = self.guide_button_callback.lock() {
-                                if let Some(cb) = guard.as_ref() {
-                                    cb();
+                        let should_intercept_guide =
+                            is_overlay || self.intercept_guide_button.load(Ordering::SeqCst);
+                        if should_intercept_guide {
+                            if guide_trackers[slot as usize].update(guide_down, now) {
+                                let _ = app_handle.emit("session:guide-pressed", slot);
+                                if let Ok(guard) = self.guide_button_callback.lock() {
+                                    if let Some(cb) = guard.as_ref() {
+                                        cb();
+                                    }
                                 }
                             }
+                        } else {
+                            // Native console passthrough: let the physical Xbox Guide button
+                            // (`0x0400`) go untouched directly to the emulated console (`hud.xex`).
+                            guide_trackers[slot as usize].reset();
                         }
                         // While an emulator owns the gamepad (and Session Overlay is closed), watch
-                        // strictly for deliberate 1.8s Back+Start hold or Xbox Guide button.
+                        // strictly for deliberate 1.8s Back+Start hold (and Guide only when enabled).
                         if !is_overlay {
                             gates[slot as usize].clear();
                             stick_dirs[slot as usize] = None;
@@ -789,5 +812,20 @@ mod guide_button_tests {
         monitor.resume_with_drain(Duration::from_millis(50));
         assert!(!monitor.paused.load(Ordering::SeqCst));
         assert!(!monitor.is_overlay_active());
+    }
+
+    #[test]
+    fn monitor_respects_native_console_guide_passthrough_flag() {
+        let monitor = WindowsGamepadMonitor::new();
+        assert!(monitor.is_intercepting_guide_button());
+
+        monitor.set_intercept_guide_button(false);
+        monitor.pause();
+        assert!(!monitor.is_intercepting_guide_button());
+        assert!(monitor.is_paused());
+
+        monitor.resume_with_drain(Duration::from_millis(20));
+        assert!(monitor.is_intercepting_guide_button());
+        assert!(!monitor.is_paused());
     }
 }

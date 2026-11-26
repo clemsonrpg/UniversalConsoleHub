@@ -617,5 +617,10 @@ describe('ConsoleEnvironmentPage (independent console experience)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Criar Backup \.bak e Aplicar/i }));
     await waitFor(() => expect(onApply).toHaveBeenCalledWith(true, true));
     expect(screen.getByText(/Backup criado em:/i)).toBeInTheDocument();
+
+    // Settings tab must default Xbox 360 Guide button mode to native_console
+    fireEvent.click(screen.getByRole('tab', { name: /Configurações do Console/i }));
+    const guideSelect = screen.getByLabelText(/Botão Xbox \(Guide\) durante a sessão/i) as HTMLSelectElement;
+    expect(guideSelect.value).toBe('native_console');
   });
 });

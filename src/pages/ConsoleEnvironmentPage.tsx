@@ -156,6 +156,10 @@ export function ConsoleEnvironmentPage({
   const [returnToDashOnGameExit, setReturnToDashOnGameExit] = useState(
     settingMap.get('return_to_dashboard_on_game_exit') ?? 'true'
   );
+  const [guideButtonMode, setGuideButtonMode] = useState(
+    settingMap.get('guide_button_mode') ??
+      (consoleRecord.slug === 'xbox360' ? 'native_console' : 'hub_overlay')
+  );
   const [consoleNotes, setConsoleNotes] = useState(settingMap.get('custom_notes') ?? '');
   const [confirmXeniaConfigOpen, setConfirmXeniaConfigOpen] = useState(false);
   const [applyDisableProtectZero, setApplyDisableProtectZero] = useState(false);
@@ -356,6 +360,7 @@ export function ConsoleEnvironmentPage({
           'return_to_dashboard_on_game_exit',
           returnToDashOnGameExit
         );
+        await onUpdateConsoleSetting(consoleRecord.slug, 'guide_button_mode', guideButtonMode);
       }
       await onUpdateConsoleSetting(consoleRecord.slug, 'custom_notes', consoleNotes);
       setFeedback({ kind: 'ok', text: 'Configurações independentes do console salvas no SQLite.' });
@@ -1271,7 +1276,9 @@ export function ConsoleEnvironmentPage({
                   <div className={envStyles.metricNote}>
                     {xbox360Diagnostics.windowsGamebarInterceptingGuide === true
                       ? 'Desative "Abrir a Barra de Jogos usando este botão" em Configurações do Windows > Jogos'
-                      : 'Botão físico Xbox Guide (XInput 0x0400) pronto para o Painel de Sessão'}
+                      : guideButtonMode === 'native_console'
+                        ? 'Botão físico Xbox Guide (XInput 0x0400) dedicado ao Guide nativo do Xbox 360 (segure View + Menu por 2s para voltar ao Hub)'
+                        : 'Botão físico Xbox Guide (XInput 0x0400) configurado para o Painel de Sessão do Hub'}
                   </div>
                 </div>
               </div>
@@ -1376,20 +1383,41 @@ export function ConsoleEnvironmentPage({
             </div>
 
             {isXbox360 ? (
-              <div className={styles.field}>
-                <label className={styles.label} htmlFor="xbox360-return-to-dash">
-                  Retornar para dash.xex ao sair do jogo para a dashboard
-                </label>
-                <select
-                  id="xbox360-return-to-dash"
-                  className={styles.select}
-                  value={returnToDashOnGameExit}
-                  onChange={(e) => setReturnToDashOnGameExit(e.target.value)}
-                >
-                  <option value="true">Ativado (reabrir dash.xex automaticamente)</option>
-                  <option value="false">Desativado (retornar ao Hub)</option>
-                </select>
-              </div>
+              <>
+                <div className={styles.field}>
+                  <label className={styles.label} htmlFor="xbox360-guide-button-mode">
+                    Botão Xbox (Guide) durante a sessão
+                  </label>
+                  <select
+                    id="xbox360-guide-button-mode"
+                    className={styles.select}
+                    value={guideButtonMode}
+                    onChange={(e) => setGuideButtonMode(e.target.value)}
+                  >
+                    <option value="native_console">
+                      Nativo do console (abre o Xbox Guide real dentro do Xbox 360)
+                    </option>
+                    <option value="hub_overlay">
+                      Painel auxiliar do Hub (abre o overlay de sessão do Universal Console Hub)
+                    </option>
+                  </select>
+                </div>
+
+                <div className={styles.field}>
+                  <label className={styles.label} htmlFor="xbox360-return-to-dash">
+                    Retornar para dash.xex ao sair do jogo para a dashboard
+                  </label>
+                  <select
+                    id="xbox360-return-to-dash"
+                    className={styles.select}
+                    value={returnToDashOnGameExit}
+                    onChange={(e) => setReturnToDashOnGameExit(e.target.value)}
+                  >
+                    <option value="true">Ativado (reabrir dash.xex automaticamente)</option>
+                    <option value="false">Desativado (retornar ao Hub)</option>
+                  </select>
+                </div>
+              </>
             ) : null}
 
             <div className={styles.field} style={{ gridColumn: '1 / -1' }}>

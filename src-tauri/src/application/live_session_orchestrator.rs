@@ -334,6 +334,27 @@ impl LiveSessionOrchestrator {
             .any(|s| s.key == "fullscreen" && s.value.eq_ignore_ascii_case("false"))
     }
 
+    /// Determines whether the Hub intercepts the physical Xbox Guide button (`0x0400`) during an
+    /// active session (`true` = open Hub Session Overlay; `false` = native passthrough so the
+    /// console's own Guide/system menu receives the Xbox button directly).
+    /// Defaults to native passthrough (`false`) for Xbox 360 so pressing the Xbox button opens
+    /// the authentic Xbox 360 Guide (`hud.xex`) inside the console.
+    pub fn should_intercept_guide_button(&self, console_slug: &str) -> bool {
+        let settings = self
+            .env_repo
+            .list_console_settings(console_slug)
+            .unwrap_or_default();
+        if let Some(mode) = settings.iter().find(|s| s.key == "guide_button_mode") {
+            if mode.value.eq_ignore_ascii_case("native_console") {
+                return false;
+            }
+            if mode.value.eq_ignore_ascii_case("hub_overlay") {
+                return true;
+            }
+        }
+        !matches!(console_slug, "xbox360")
+    }
+
     fn spawn_window_handoff_watcher(&self, pid: Option<u32>, promote_fullscreen: bool) {
         let Some(target_pid) = pid else {
             return;
@@ -554,12 +575,14 @@ impl LiveSessionOrchestrator {
         )?;
         let boot_title = adapter.system_boot_display_title().to_string();
 
+        let intercept_guide = self.should_intercept_guide_button(console_slug);
         let RuntimeHooks {
             window_hook,
             event_sink,
             gamepad_monitor,
         } = self.current_hooks();
         if let Some(gp) = gamepad_monitor.as_ref() {
+            gp.set_intercept_guide_button(intercept_guide);
             gp.pause();
         }
         let _ = window_hook.on_emulator_launched();
@@ -748,12 +771,14 @@ impl LiveSessionOrchestrator {
             Some(&started_at),
         )?;
 
+        let intercept_guide = self.should_intercept_guide_button(console_slug);
         let RuntimeHooks {
             window_hook,
             event_sink,
             gamepad_monitor,
         } = self.current_hooks();
         if let Some(gp) = gamepad_monitor.as_ref() {
+            gp.set_intercept_guide_button(intercept_guide);
             gp.pause();
         }
         let _ = window_hook.on_emulator_launched();

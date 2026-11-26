@@ -27,11 +27,13 @@ impl XeniaCanaryProfileProvider {
     }
 
     /// Extracts an uppercase 16-hex-char Xbox 360 profile XUID (`E000...` or valid 16-hex key)
-    /// from a profile file or `.dir` folder name.
+    /// from a profile file or `.dir`/`.stfs` folder name.
     fn extract_profile_xuid(name: &str) -> Option<String> {
         let stripped = name
             .strip_suffix(".dir")
             .or_else(|| name.strip_suffix(".DIR"))
+            .or_else(|| name.strip_suffix(".stfs"))
+            .or_else(|| name.strip_suffix(".STFS"))
             .unwrap_or(name);
         if Self::is_hex_of_len(stripped, 16) && !stripped.eq_ignore_ascii_case("0000000000000000") {
             Some(stripped.to_ascii_uppercase())
@@ -75,7 +77,11 @@ impl XeniaCanaryProfileProvider {
                 continue;
             };
             let matched_xuid = Self::extract_profile_xuid(name);
-            if is_dir && (name.to_ascii_lowercase().ends_with(".dir") || matched_xuid.is_some()) {
+            if is_dir
+                && (name.to_ascii_lowercase().ends_with(".dir")
+                    || name.to_ascii_lowercase().ends_with(".stfs")
+                    || matched_xuid.is_some())
+            {
                 *gpd_count += Self::count_gpd_files(&path);
             }
             let Some(xuid) = matched_xuid else {
@@ -84,6 +90,7 @@ impl XeniaCanaryProfileProvider {
 
             let readable_name = if is_file {
                 Self::read_unencrypted_profile_display_name(&path)
+                    .filter(|n| !n.eq_ignore_ascii_case(&xuid))
             } else {
                 None
             }
@@ -333,55 +340,67 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
         let mut gpd_files_detected = 0usize;
         let mut native_game_scan_dirs = Vec::new();
 
+        let mut content_roots: Vec<PathBuf> = Vec::new();
         if layout.content_dir.is_dir() {
-            native_game_scan_dirs.push(layout.content_dir.clone());
-
-            // 1. Flat upstream profile paths:
-            //    <content>/FFFE07D1/00010000/ (kProfile) and <content>/FFFE07D1/00000001/
-            let sys_dir = layout.content_dir.join("FFFE07D1");
-            for sub in ["00010000", "00000001"] {
-                let p = sys_dir.join(sub);
-                if p.is_dir() {
-                    Self::scan_profile_folder(
-                        &p,
-                        &mut profiles_map,
-                        &mut gpd_files_detected,
-                        &log_analysis.detected_gamertags,
-                    );
-                }
+            content_roots.push(layout.content_dir.clone());
+        }
+        if let Some(hdd_content) = layout.virtual_hdd_content_dir.as_ref() {
+            if hdd_content.is_dir() && !content_roots.iter().any(|p| p == hdd_content) {
+                content_roots.push(hdd_content.clone());
             }
+        }
 
-            // 2. Flat title saves: <content>/<8-hex-TitleID>/00000001/
-            native_save_count += Self::count_title_saves_under_parent(&layout.content_dir);
+        if !content_roots.is_empty() {
+            for content_root in &content_roots {
+                native_game_scan_dirs.push(content_root.clone());
 
-            // 3. Per-XUID nested layout:
-            //    <content>/<16-hex-XUID>/FFFE07D1/00010000/ (profiles)
-            //    <content>/<16-hex-XUID>/<8-hex-TitleID>/00000001/ (saves, including 0000000000000000)
-            if let Ok(entries) = fs::read_dir(&layout.content_dir) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || !ft.is_dir() {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    if !Self::is_hex_of_len(&name, 16) {
-                        continue;
-                    }
-                    let xuid_dir = entry.path();
-                    let nested_kprofile = xuid_dir.join("FFFE07D1").join("00010000");
-                    if nested_kprofile.is_dir() {
+                // 1. Flat upstream profile paths:
+                //    <content>/FFFE07D1/00010000/ (kProfile) and <content>/FFFE07D1/00000001/
+                let sys_dir = content_root.join("FFFE07D1");
+                for sub in ["00010000", "00000001"] {
+                    let p = sys_dir.join(sub);
+                    if p.is_dir() {
                         Self::scan_profile_folder(
-                            &nested_kprofile,
+                            &p,
                             &mut profiles_map,
                             &mut gpd_files_detected,
                             &log_analysis.detected_gamertags,
                         );
                     }
-                    native_save_count += Self::count_title_saves_under_parent(&xuid_dir);
+                }
+
+                // 2. Flat title saves: <content>/<8-hex-TitleID>/00000001/
+                native_save_count += Self::count_title_saves_under_parent(content_root);
+
+                // 3. Per-XUID nested layout:
+                //    <content>/<16-hex-XUID>/FFFE07D1/00010000/ (profiles)
+                //    <content>/<16-hex-XUID>/<8-hex-TitleID>/00000001/ (saves, including 0000000000000000)
+                if let Ok(entries) = fs::read_dir(content_root) {
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() || !ft.is_dir() {
+                            continue;
+                        }
+                        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                            continue;
+                        };
+                        if !Self::is_hex_of_len(&name, 16) {
+                            continue;
+                        }
+                        let xuid_dir = entry.path();
+                        let nested_kprofile = xuid_dir.join("FFFE07D1").join("00010000");
+                        if nested_kprofile.is_dir() {
+                            Self::scan_profile_folder(
+                                &nested_kprofile,
+                                &mut profiles_map,
+                                &mut gpd_files_detected,
+                                &log_analysis.detected_gamertags,
+                            );
+                        }
+                        native_save_count += Self::count_title_saves_under_parent(&xuid_dir);
+                    }
                 }
             }
         } else {
@@ -400,18 +419,21 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
                 XeniaCanaryAdapter::parse_toml_string_key(&raw, "logged_profile_slot_0_xuid")
             });
 
-        let dash_present = [
-            layout
-                .storage_root
-                .join("system")
-                .join("flash")
-                .join("dash.xex"),
-            root_dir.join("system").join("flash").join("dash.xex"),
-            root_dir.join("dash.xex"),
-            layout.storage_root.join("dash.xex"),
-        ]
-        .iter()
-        .any(|p| p.is_file() && XeniaCanaryAdapter::is_valid_xex2_file(p));
+        let dash_present =
+            XeniaCanaryAdapter::find_imported_system_dir(&layout.storage_root, &root_dir, None)
+                .is_some()
+                || [
+                    layout
+                        .storage_root
+                        .join("system")
+                        .join("flash")
+                        .join("dash.xex"),
+                    root_dir.join("system").join("flash").join("dash.xex"),
+                    root_dir.join("dash.xex"),
+                    layout.storage_root.join("dash.xex"),
+                ]
+                .iter()
+                .any(|p| p.is_file() && XeniaCanaryAdapter::is_valid_xex2_file(p));
 
         let metadata = json!({
             "portableMode": layout.portable_mode,

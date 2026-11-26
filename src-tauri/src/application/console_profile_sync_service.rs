@@ -123,15 +123,25 @@ impl ConsoleProfileSyncService {
         if console_slug == "xbox360" {
             if let Some(root_dir) = snapshot.emulator_root_dir.as_deref() {
                 let layout = XeniaCanaryAdapter::resolve_storage_layout(root_dir);
-                if layout.content_dir.is_dir() && !snapshot.local_users.is_empty() {
+                let mut content_dirs: Vec<PathBuf> = Vec::new();
+                if layout.content_dir.is_dir() {
+                    content_dirs.push(layout.content_dir.clone());
+                }
+                if let Some(hdd_content) = layout.virtual_hdd_content_dir {
+                    if hdd_content.is_dir() && !content_dirs.iter().any(|p| p == &hdd_content) {
+                        content_dirs.push(hdd_content);
+                    }
+                }
+                if !content_dirs.is_empty() && !snapshot.local_users.is_empty() {
                     let mut gamerpic_map = serde_json::Map::new();
                     for user in &snapshot.local_users {
-                        if let Some(png_bytes) =
+                        let png_opt = content_dirs.iter().find_map(|dir| {
                             XeniaCanaryProfileProvider::extract_profile_gamerpic_png(
-                                &layout.content_dir,
+                                dir,
                                 &user.native_user_key,
                             )
-                        {
+                        });
+                        if let Some(png_bytes) = png_opt {
                             if let Ok(cached) =
                                 CoverCache::import_image_bytes(&png_bytes, &self.cover_cache_dir)
                             {

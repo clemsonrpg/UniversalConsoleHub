@@ -460,3 +460,151 @@ allow_avatar_initialization = false\n";
     assert!(edge_diag.has_hud_module);
     assert!(edge_diag.missing_recommended_files.is_empty());
 }
+
+#[test]
+fn detects_xenia_guide_lle_systems_folder_auto_cold_boot_and_virtual_hdd_profiles() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("XENIA_GUIDE_HUD");
+    let sys_17559 = root.join("systems").join("17559");
+    let fonts_dir = root.join("support").join("fonts");
+    let hdd_profile_dir = root
+        .join("hdd")
+        .join("Partition1")
+        .join("Content")
+        .join("E030000077AD8650")
+        .join("FFFE07D1")
+        .join("00010000");
+    let stfs_dir = hdd_profile_dir.join("E030000077AD8650.stfs");
+    for d in [&sys_17559, &fonts_dir, &stfs_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let exe_path = root.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-guide-lle").unwrap();
+    fs::write(root.join("portable.txt"), b"").unwrap();
+    fs::write(
+        root.join("xenia-canary.config.toml"),
+        "[Guide]\n\
+         guide_system_updates_folder = true\n\
+         guide_cold_boot = true\n\
+         [HID]\n\
+         guide_button = true\n\
+         [Kernel]\n\
+         kernel_boot_via_xam = true\n\
+         kernel_xinputd = true\n\
+         [Memory]\n\
+         protect_zero = true\n\
+         [Storage]\n\
+         mount_cache = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("xenia.log"),
+        "i> 00000001 Build: canary_experimental@9090088 on Sep 16 2026\n\
+         i> 00000002 Loaded clemson rpg (GUID: E030000077AD8650) to slot 0\n",
+    )
+    .unwrap();
+
+    // Synthetic XEX2 header carrying ExecutionId version 2.0.17559.0
+    let mut metro_bytes = vec![0u8; 64];
+    metro_bytes[0..4].copy_from_slice(b"XEX2");
+    metro_bytes[20..24].copy_from_slice(&1u32.to_be_bytes());
+    metro_bytes[24..28].copy_from_slice(&0x0004_0006u32.to_be_bytes());
+    metro_bytes[28..32].copy_from_slice(&40u32.to_be_bytes());
+    metro_bytes[44..48].copy_from_slice(&0x2044_9700u32.to_be_bytes());
+    metro_bytes[52..56].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+    fs::write(sys_17559.join("dash.xex"), &metro_bytes).unwrap();
+    fs::write(sys_17559.join("xam.xex"), b"XEX2").unwrap();
+    fs::write(sys_17559.join("hud.xex"), b"XEX2").unwrap();
+    fs::write(fonts_dir.join("xenonjklatin.xtt"), b"xttf").unwrap();
+
+    // Synthetic CON STFS profile file whose display name echoes XUID (must resolve to log gamertag!)
+    let mut stfs = vec![0u8; 0x2000];
+    stfs[0..4].copy_from_slice(b"CON ");
+    stfs[0x344..0x348].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    stfs[0x360..0x364].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+    let mut pos = 0x411usize;
+    for unit in "E030000077AD8650".encode_utf16() {
+        stfs[pos..pos + 2].copy_from_slice(&unit.to_be_bytes());
+        pos += 2;
+    }
+    fs::write(hdd_profile_dir.join("E030000077AD8650"), &stfs).unwrap();
+    fs::write(stfs_dir.join("FFFE07D1.gpd"), b"XDBF").unwrap();
+
+    let adapter = XeniaCanaryAdapter::new();
+    let inst = adapter.detect_installation(Some(&exe_path)).unwrap();
+
+    let diag = XeniaCanaryAdapter::inspect_dashboard_diagnostics(&inst, None);
+    assert_eq!(diag.emulator_build_variant, "Xenia Guide LLE");
+    assert_eq!(diag.dash_build_number, Some(17559));
+    assert_eq!(diag.dash_generation.as_deref(), Some("Metro"));
+    assert!(diag.has_xam_module);
+    assert!(diag.has_hud_module);
+    assert!(!diag.found_font_files.is_empty());
+    assert!(
+        !diag
+            .recommended_config_changes
+            .iter()
+            .any(|c| c.contains("protect_zero")),
+        "Guide LLE 17559 runs cleanly with protect_zero=true and must not recommend disabling it"
+    );
+
+    // System boot on Xenia Guide LLE with guide_system_updates_folder+kernel_boot_via_xam
+    // omits positional dash.xex so SetUpSystemFromUpdatesFolder performs full cold boot
+    let cmd_fs = adapter
+        .build_system_boot_command_with_options(&inst, None, true)
+        .expect("guide lle auto cold boot command");
+    assert_eq!(cmd_fs.args, vec!["--fullscreen=true".to_string()]);
+    let cmd_win = adapter
+        .build_system_boot_command_with_options(&inst, None, false)
+        .expect("guide lle windowed command");
+    assert!(cmd_win.args.is_empty());
+
+    // Virtual HDD profile + .stfs GPD detection via ConsoleProfileSyncService
+    let db = DatabaseManager::open(&tmp.path().join("guide_lle.db")).unwrap();
+    let services = universal_console_hub_lib::application::services::AppServices::with_dirs(
+        db.clone(),
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .unwrap();
+    let overview = services
+        .console_profile_sync_service()
+        .get_console_profile_overview("xbox360")
+        .unwrap();
+    assert_eq!(overview.local_users.len(), 1);
+    assert_eq!(overview.local_users[0].native_user_key, "E030000077AD8650");
+    assert_eq!(overview.local_users[0].display_name, "clemson rpg");
+
+    // Guide button routing: defaults to native console passthrough (false) for Xbox 360,
+    // respects explicit override to "hub_overlay" (true) and back to "native_console" (false).
+    assert!(
+        !services
+            .live_session_orchestrator()
+            .should_intercept_guide_button("xbox360"),
+        "xbox360 must default to native console Guide passthrough"
+    );
+    assert!(
+        services
+            .live_session_orchestrator()
+            .should_intercept_guide_button("ps2"),
+        "consoles without native Guide default to Hub Session Overlay"
+    );
+    services
+        .environment_service()
+        .update_console_setting("xbox360", "guide_button_mode", "hub_overlay")
+        .unwrap();
+    assert!(services
+        .live_session_orchestrator()
+        .should_intercept_guide_button("xbox360"));
+    services
+        .environment_service()
+        .update_console_setting("xbox360", "guide_button_mode", "native_console")
+        .unwrap();
+    assert!(!services
+        .live_session_orchestrator()
+        .should_intercept_guide_button("xbox360"));
+}
