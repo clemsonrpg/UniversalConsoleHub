@@ -494,3 +494,10 @@ pub fn remove_installed_theme(
 pub fn list_connected_gamepads(services: State<'_, AppServices>) -> Vec<ConnectedGamepadInfo> {
     services.gamepad_monitor().list_connected_gamepads()
 }
+
+#[tauri::command]
+pub fn focus_active_session_window(services: State<'_, AppServices>) -> bool {
+    services
+        .live_session_orchestrator()
+        .focus_active_session_window()
+}

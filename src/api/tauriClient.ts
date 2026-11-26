@@ -308,10 +308,16 @@ export class HubApiClient {
   listConnectedGamepads(): Promise<ConnectedGamepadInfo[]> {
     return this.transport.invoke('list_connected_gamepads');
   }
+
+  focusActiveSessionWindow(): Promise<boolean> {
+    return this.transport.invoke('focus_active_session_window');
+  }
 }
 
 export interface HubRuntimeEventHandlers {
   onSessionStarted?: (snapshot: ActiveSessionSnapshot) => void;
+  onSessionHandoffComplete?: (pid: number) => void;
+  onSessionExiting?: (snapshot: ActiveSessionSnapshot) => void;
   onSessionHeartbeat?: (snapshot: ActiveSessionSnapshot) => void;
   onSessionExited?: (payload: SessionExitedPayload) => void;
   onProfileSynced?: (report: ConsoleSyncReport) => void;
@@ -334,6 +340,20 @@ export async function subscribeHubRuntimeEvents(
     unlisteners.push(
       await listen<ActiveSessionSnapshot>('session:started', (evt) =>
         handlers.onSessionStarted?.(evt.payload)
+      )
+    );
+  }
+  if (handlers.onSessionHandoffComplete) {
+    unlisteners.push(
+      await listen<number>('session:handoff-complete', (evt) =>
+        handlers.onSessionHandoffComplete?.(evt.payload)
+      )
+    );
+  }
+  if (handlers.onSessionExiting) {
+    unlisteners.push(
+      await listen<ActiveSessionSnapshot>('session:exiting', (evt) =>
+        handlers.onSessionExiting?.(evt.payload)
       )
     );
   }

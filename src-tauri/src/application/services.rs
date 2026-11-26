@@ -147,6 +147,12 @@ impl AppServices {
         let live_sessions =
             LiveSessionOrchestrator::new(db.clone(), adapters.clone(), cover_cache_dir.clone());
         live_sessions.attach_gamepad_monitor(Arc::clone(&gamepad_monitor));
+        {
+            let sessions_for_chord = live_sessions.clone();
+            gamepad_monitor.set_exit_chord_callback(Arc::new(move || {
+                let _ = sessions_for_chord.stop_active_session();
+            }));
+        }
         let scanner = ScannerService::new(db.clone());
         let sessions = SessionService::new(db.clone());
         let statistics = StatisticsService::new(db.clone());

@@ -233,13 +233,56 @@ impl RepeatGate {
     }
 }
 
+/// Tracks a deliberate simultaneous hold of `Back/View + Start/Menu` (1.8s) while a console
+/// session is active, enabling mouse-free couch return to Universal Console Hub without
+/// interfering with normal single-button presses in gameplay.
+#[derive(Debug, Clone)]
+pub struct ExitChordTracker {
+    hold_duration: Duration,
+    held_since: Option<Instant>,
+    fired: bool,
+}
+
+impl ExitChordTracker {
+    pub fn new(hold_duration: Duration) -> Self {
+        Self {
+            hold_duration,
+            held_since: None,
+            fired: false,
+        }
+    }
+
+    pub fn update(&mut self, chord_pressed: bool, now: Instant) -> bool {
+        if !chord_pressed {
+            self.held_since = None;
+            self.fired = false;
+            return false;
+        }
+        let start = *self.held_since.get_or_insert(now);
+        if !self.fired && now.duration_since(start) >= self.hold_duration {
+            self.fired = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn reset(&mut self) {
+        self.held_since = None;
+        self.fired = false;
+    }
+}
+
+type ExitChordCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Non-exclusive Windows XInput poller with graceful emulator handoff (`pause` / `resume_with_drain`),
-/// foreground window guard, dominant cardinal stick lock, live user config, and right-stick scroll.
+/// foreground window guard, dominant cardinal stick lock, live user config, right-stick scroll,
+/// and couch-friendly Back+Start hold exit chord.
 pub struct WindowsGamepadMonitor {
     paused: AtomicBool,
     drain_until: Mutex<Option<Instant>>,
     connected: Mutex<Vec<ConnectedGamepadInfo>>,
     config: Mutex<GamepadRuntimeConfig>,
+    exit_chord_callback: Mutex<Option<ExitChordCallback>>,
     running: AtomicBool,
 }
 
@@ -256,7 +299,16 @@ impl WindowsGamepadMonitor {
             drain_until: Mutex::new(None),
             connected: Mutex::new(Vec::new()),
             config: Mutex::new(GamepadRuntimeConfig::default()),
+            exit_chord_callback: Mutex::new(None),
             running: AtomicBool::new(false),
+        }
+    }
+
+    /// Registers a callback triggered when the player holds `Back/View + Start/Menu` together
+    /// for 1.8s during an active emulator session to gracefully return to the Hub.
+    pub fn set_exit_chord_callback(&self, cb: ExitChordCallback) {
+        if let Ok(mut guard) = self.exit_chord_callback.lock() {
+            *guard = Some(cb);
         }
     }
 
@@ -354,6 +406,8 @@ impl WindowsGamepadMonitor {
         let mut gates: [RepeatGate; 4] = std::array::from_fn(|_| {
             RepeatGate::new(Duration::from_millis(320), Duration::from_millis(105))
         });
+        let mut exit_chords: [ExitChordTracker; 4] =
+            std::array::from_fn(|_| ExitChordTracker::new(Duration::from_millis(1800)));
         let mut stick_dirs: [Option<GamepadNavAction>; 4] = [None; 4];
         let mut last_devices: Vec<ConnectedGamepadInfo> = Vec::new();
         let mut focus_check_tick: u8 = 0;
@@ -395,7 +449,26 @@ impl WindowsGamepadMonitor {
                         connected: true,
                     });
 
-                    if self.paused.load(Ordering::SeqCst) || draining || !window_focused {
+                    let is_paused = self.paused.load(Ordering::SeqCst);
+                    if is_paused {
+                        gates[slot as usize].clear();
+                        stick_dirs[slot as usize] = None;
+                        // While an emulator owns the gamepad, watch strictly for deliberate 1.8s
+                        // simultaneous Back (0x0020) + Start (0x0010) hold to return cleanly to Hub.
+                        let chord_down = (state.gamepad.buttons & 0x0030) == 0x0030;
+                        if exit_chords[slot as usize].update(chord_down, now) {
+                            let _ = app_handle.emit("session:exit-chord", slot);
+                            if let Ok(guard) = self.exit_chord_callback.lock() {
+                                if let Some(cb) = guard.as_ref() {
+                                    cb();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    exit_chords[slot as usize].reset();
+
+                    if draining || !window_focused {
                         gates[slot as usize].clear();
                         stick_dirs[slot as usize] = None;
                         continue;
@@ -498,6 +571,7 @@ impl WindowsGamepadMonitor {
                     }
                 } else {
                     gates[slot as usize].clear();
+                    exit_chords[slot as usize].reset();
                     stick_dirs[slot as usize] = None;
                 }
             }

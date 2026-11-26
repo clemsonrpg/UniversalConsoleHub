@@ -110,11 +110,12 @@ pub fn run() {
             ipc::commands::sync_console_trophies,
             ipc::commands::get_trophy_center_overview,
             ipc::commands::list_game_trophies,
-            // Theme Packages & Windows Gamepad commands (4 — total 45)
+            // Theme Packages & Windows Gamepad commands (5 — total 46)
             ipc::commands::list_installed_themes,
             ipc::commands::import_theme_package,
             ipc::commands::remove_installed_theme,
             ipc::commands::list_connected_gamepads,
+            ipc::commands::focus_active_session_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

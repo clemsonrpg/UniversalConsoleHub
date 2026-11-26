@@ -49,6 +49,8 @@ pub struct SessionExitedPayload {
 
 pub trait SessionEventSink: Send + Sync {
     fn on_session_started(&self, snapshot: &ActiveSessionSnapshot);
+    fn on_session_window_ready(&self, _pid: u32) {}
+    fn on_session_exiting(&self, _snapshot: &ActiveSessionSnapshot) {}
     fn on_session_heartbeat(&self, snapshot: &ActiveSessionSnapshot);
     fn on_session_exited(&self, payload: &SessionExitedPayload);
     fn on_profile_synced(&self, report: &ConsoleSyncReport);
@@ -80,6 +82,14 @@ impl TauriSessionEventSink {
 impl SessionEventSink for TauriSessionEventSink {
     fn on_session_started(&self, snapshot: &ActiveSessionSnapshot) {
         let _ = self.app_handle.emit("session:started", snapshot);
+    }
+
+    fn on_session_window_ready(&self, pid: u32) {
+        let _ = self.app_handle.emit("session:handoff-complete", pid);
+    }
+
+    fn on_session_exiting(&self, snapshot: &ActiveSessionSnapshot) {
+        let _ = self.app_handle.emit("session:exiting", snapshot);
     }
 
     fn on_session_heartbeat(&self, snapshot: &ActiveSessionSnapshot) {
@@ -231,6 +241,69 @@ impl LiveSessionOrchestrator {
             .stop_handle
             .clone();
         Ok(handle.is_some_and(|h| h.request_stop(Duration::from_secs(3))))
+    }
+
+    /// Re-focuses the running emulator's window (e.g., when user clicks "Retomar Console" after Alt+Tab).
+    pub fn focus_active_session_window(&self) -> bool {
+        let pid = self
+            .runtime
+            .lock()
+            .ok()
+            .filter(|r| r.snapshot.phase == ActiveSessionPhase::Running)
+            .and_then(|r| r.snapshot.pid);
+        let Some(pid) = pid else {
+            return false;
+        };
+        let hooks = self.current_hooks();
+        hooks.window_hook.focus_emulator_window(pid)
+    }
+
+    fn wants_fullscreen_promotion(&self, console_slug: &str) -> bool {
+        let settings = self
+            .env_repo
+            .list_console_settings(console_slug)
+            .unwrap_or_default();
+        !settings
+            .iter()
+            .any(|s| s.key == "fullscreen" && s.value.eq_ignore_ascii_case("false"))
+    }
+
+    fn spawn_window_handoff_watcher(&self, pid: Option<u32>, promote_fullscreen: bool) {
+        let Some(target_pid) = pid else {
+            return;
+        };
+        let orchestrator = self.clone();
+        tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            // Keep watching long enough for first-time PPU/SPU shader compilation without
+            // prematurely promoting a transient Qt progress dialog.
+            let max_wait = Duration::from_secs(90);
+            let fallback_after = Duration::from_secs(30);
+            loop {
+                let still_running = orchestrator
+                    .runtime
+                    .lock()
+                    .map(|r| {
+                        r.snapshot.phase == ActiveSessionPhase::Running
+                            && r.snapshot.pid == Some(target_pid)
+                    })
+                    .unwrap_or(false);
+                if !still_running || started.elapsed() >= max_wait {
+                    break;
+                }
+                let allow_fallback = started.elapsed() >= fallback_after;
+                let hooks = orchestrator.current_hooks();
+                if hooks.window_hook.on_emulator_window_ready(
+                    target_pid,
+                    promote_fullscreen,
+                    allow_fallback,
+                ) {
+                    hooks.event_sink.on_session_window_ready(target_pid);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        });
     }
 
     pub async fn wait_until_idle(&self, timeout: Duration) -> Result<(), DomainError> {
@@ -446,6 +519,7 @@ impl LiveSessionOrchestrator {
         }
 
         event_sink.on_session_started(&snapshot);
+        self.spawn_window_handoff_watcher(pid, self.wants_fullscreen_promotion(console_slug));
 
         // Spawn background Tokio watcher
         let orchestrator = self.clone();
@@ -652,6 +726,7 @@ impl LiveSessionOrchestrator {
         }
 
         event_sink.on_session_started(&snapshot);
+        self.spawn_window_handoff_watcher(pid, self.wants_fullscreen_promotion(console_slug));
 
         let orchestrator = self.clone();
         let console_slug_owned = console_slug.to_string();
@@ -720,10 +795,16 @@ impl LiveSessionOrchestrator {
             }
         };
 
-        // Transition Running -> Exiting
-        if let Ok(mut guard) = self.runtime.lock() {
+        // Transition Running -> Exiting and immediately notify Hub to show the dark Return Curtain
+        let exiting_snap = if let Ok(mut guard) = self.runtime.lock() {
             guard.snapshot.phase = ActiveSessionPhase::Exiting;
             guard.stop_handle = None;
+            Some(guard.snapshot.clone())
+        } else {
+            None
+        };
+        if let Some(snap) = exiting_snap.as_ref() {
+            self.current_hooks().event_sink.on_session_exiting(snap);
         }
 
         let ended_at = now_utc_rfc3339();

@@ -1,5 +1,5 @@
 import { useMemo, useState, type CSSProperties } from 'react';
-import { ChevronRight, Layers, Play, Sliders, Star } from 'lucide-react';
+import { ChevronRight, Layers, Play, Power, Sliders, Star } from 'lucide-react';
 import { resolveCoverAssetUrl } from '../api/tauriClient';
 import { CapabilityBadge } from '../components/CapabilityBadge';
 import { ConsoleArtwork, getPlatformVisualMeta } from '../components/ConsoleArtwork';
@@ -17,9 +17,11 @@ import homeStyles from './HomePage.module.css';
 export interface HomePageProps {
   data: HubBootstrapDto;
   rpcs3Ready?: boolean;
+  ps3XmbReady?: boolean;
   activeSession?: ActiveSessionSnapshot | null;
   onNavigate: (section: HubSectionId) => void;
   onSelectConsole: (slug: string) => void;
+  onLaunchConsoleSystem?: (consoleSlug: string) => Promise<void>;
   onOpenGame?: (gameId: string) => void;
   onLaunchGame?: (gameId: string) => Promise<void>;
 }
@@ -27,9 +29,11 @@ export interface HomePageProps {
 export function HomePage({
   data,
   rpcs3Ready = false,
+  ps3XmbReady = false,
   activeSession,
   onNavigate,
   onSelectConsole,
+  onLaunchConsoleSystem,
   onOpenGame,
   onLaunchGame,
 }: HomePageProps) {
@@ -294,20 +298,43 @@ export function HomePage({
                 </p>
 
                 <div className={homeStyles.heroActions}>
-                  <button
-                    type="button"
-                    className={homeStyles.ctaPlay}
-                    data-focus-default="true"
-                    data-focus-id="home-hero-primary"
-                    onClick={() => onSelectConsole(focusedConsole.slug)}
-                  >
-                    <Play size={16} fill="currentColor" aria-hidden="true" />
-                    <span>
-                      {focusedConsole.slug === 'ps3'
-                        ? 'Entrar no PlayStation 3'
-                        : `Entrar em ${focusedConsole.name}`}
-                    </span>
-                  </button>
+                  {focusedConsole.slug === 'ps3' && ps3XmbReady && onLaunchConsoleSystem ? (
+                    <>
+                      <button
+                        type="button"
+                        className={homeStyles.ctaPlay}
+                        data-focus-default="true"
+                        data-focus-id="home-hero-primary"
+                        disabled={sessionBusy}
+                        onClick={() => void onLaunchConsoleSystem('ps3')}
+                      >
+                        <Power size={15} aria-hidden="true" />
+                        <span>Ligar PlayStation 3</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={homeStyles.ctaGhost}
+                        onClick={() => onSelectConsole('ps3')}
+                      >
+                        <span>Entrar no PlayStation 3</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className={homeStyles.ctaPlay}
+                      data-focus-default="true"
+                      data-focus-id="home-hero-primary"
+                      onClick={() => onSelectConsole(focusedConsole.slug)}
+                    >
+                      <Play size={16} fill="currentColor" aria-hidden="true" />
+                      <span>
+                        {focusedConsole.slug === 'ps3'
+                          ? 'Entrar no PlayStation 3'
+                          : `Entrar em ${focusedConsole.name}`}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -425,20 +452,44 @@ export function HomePage({
                 </p>
 
                 <div className={homeStyles.heroActions}>
-                  <button
-                    type="button"
-                    className={homeStyles.ctaPlay}
-                    data-focus-default="true"
-                    data-focus-id="home-hero-primary"
-                    onClick={() => onSelectConsole(priorityConsole.slug)}
-                  >
-                    <Play size={15} fill="currentColor" aria-hidden="true" />
-                    <span>
-                      {priorityConsole.slug === 'ps3'
-                        ? 'Entrar no PlayStation 3'
-                        : `Entrar em ${priorityConsole.name}`}
-                    </span>
-                  </button>
+                  {priorityConsole.slug === 'ps3' && ps3XmbReady && onLaunchConsoleSystem ? (
+                    <>
+                      <button
+                        type="button"
+                        className={homeStyles.ctaPlay}
+                        data-focus-default="true"
+                        data-focus-id="home-hero-primary"
+                        disabled={sessionBusy}
+                        onClick={() => void onLaunchConsoleSystem('ps3')}
+                      >
+                        <Power size={15} aria-hidden="true" />
+                        <span>Ligar PlayStation 3</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={homeStyles.ctaGhost}
+                        onClick={() => onSelectConsole('ps3')}
+                      >
+                        <span>Entrar no PlayStation 3</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className={homeStyles.ctaPlay}
+                      data-focus-default="true"
+                      data-focus-id="home-hero-primary"
+                      onClick={() => onSelectConsole(priorityConsole.slug)}
+                    >
+                      <Play size={15} fill="currentColor" aria-hidden="true" />
+                      <span>
+                        {priorityConsole.slug === 'ps3'
+                          ? 'Entrar no PlayStation 3'
+                          : `Entrar em ${priorityConsole.name}`}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -770,11 +821,21 @@ export function HomePage({
               const lastPlayed = lastPlayedPerConsole.get(c.slug);
               const meta = getPlatformVisualMeta(c.slug);
               const isSelected = focusedConsoleSlug === c.slug;
+              const canBootSeamless =
+                c.slug === 'ps3' && ps3XmbReady && Boolean(onLaunchConsoleSystem);
+
+              const handlePrimaryCardAction = () => {
+                if (canBootSeamless && onLaunchConsoleSystem && !sessionBusy) {
+                  void onLaunchConsoleSystem(c.slug);
+                } else {
+                  onSelectConsole(c.slug);
+                }
+              };
 
               return (
-                <button
+                <article
                   key={c.id}
-                  type="button"
+                  tabIndex={0}
                   className={`${homeStyles.consoleBanner} ${
                     isSelected ? homeStyles.consoleBannerActive : ''
                   }`}
@@ -786,7 +847,13 @@ export function HomePage({
                   onFocus={() => {
                     if (data.games.length === 0) setFocusedConsoleSlug(c.slug);
                   }}
-                  onClick={() => onSelectConsole(c.slug)}
+                  onClick={handlePrimaryCardAction}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handlePrimaryCardAction();
+                    }
+                  }}
                 >
                   <div className={homeStyles.consoleBannerArt}>
                     <ConsoleArtwork slug={c.slug} variant="compact" />
@@ -800,9 +867,11 @@ export function HomePage({
                         configured ? homeStyles.consoleStatusReady : ''
                       }`}
                     >
-                      {configured
-                        ? `${emu?.name ?? 'Emulador'} pronto`
-                        : formatIntegrationStage(c.phaseStatus)}
+                      {canBootSeamless
+                        ? 'Pronto para ligar'
+                        : configured
+                          ? `${emu?.name ?? 'Emulador'} pronto`
+                          : formatIntegrationStage(c.phaseStatus)}
                     </span>
                     <span className={homeStyles.consoleCountBadge}>
                       {count} {count === 1 ? 'jogo' : 'jogos'}
@@ -817,12 +886,52 @@ export function HomePage({
                         {lastPlayed ? ` · ${lastPlayed.slice(0, 10)}` : ` · ${c.releaseYear}`}
                       </div>
                     </div>
-                    <span className={homeStyles.consoleEnterCue} aria-hidden="true">
-                      <span>{configured ? 'Abrir' : 'Perfil'}</span>
-                      <ChevronRight size={13} />
-                    </span>
+                    <div
+                      className={homeStyles.consoleCardCues}
+                      data-focus-ignore="true"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {canBootSeamless ? (
+                        <>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            data-focus-ignore="true"
+                            data-gamepad-secondary="true"
+                            className={homeStyles.consoleProfilePill}
+                            onClick={() => onSelectConsole(c.slug)}
+                          >
+                            Perfil
+                          </button>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            data-focus-ignore="true"
+                            data-gamepad-primary="true"
+                            className={`${homeStyles.consoleEnterCue} ${homeStyles.consoleEnterCueReady}`}
+                            disabled={sessionBusy}
+                            onClick={handlePrimaryCardAction}
+                          >
+                            <Power size={11} aria-hidden="true" />
+                            <span>Ligar</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          data-focus-ignore="true"
+                          data-gamepad-primary="true"
+                          className={homeStyles.consoleEnterCue}
+                          onClick={handlePrimaryCardAction}
+                        >
+                          <span>{configured ? 'Abrir' : 'Perfil'}</span>
+                          <ChevronRight size={13} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </button>
+                </article>
               );
             })}
           </div>

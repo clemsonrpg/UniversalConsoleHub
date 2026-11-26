@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use universal_console_hub_lib::application::theme_service::ThemePackageService;
+use universal_console_hub_lib::infrastructure::system::window_manager::is_transient_progress_title;
 use universal_console_hub_lib::infrastructure::system::windows_gamepad::{
-    apply_scaled_radial_deadzone, resolve_cardinal_stick_xinput, GamepadNavAction, RepeatGate,
-    WindowsGamepadMonitor,
+    apply_scaled_radial_deadzone, resolve_cardinal_stick_xinput, ExitChordTracker,
+    GamepadNavAction, RepeatGate, WindowsGamepadMonitor,
 };
 
 const MINIMAL_PNG: &[u8] = &[
@@ -237,4 +238,20 @@ fn gamepad_deadzone_repeat_gate_and_emulator_handoff_pause_work_deterministicall
     assert!(monitor.is_paused());
     monitor.resume_with_drain(Duration::from_millis(350));
     assert!(!monitor.is_paused());
+
+    // Seamless return-to-Hub exit chord requires continuous 1.8s simultaneous hold (never triggers early)
+    let mut chord = ExitChordTracker::new(Duration::from_millis(1800));
+    assert!(!chord.update(true, t0));
+    assert!(!chord.update(true, t0 + Duration::from_millis(1200)));
+    assert!(chord.update(true, t0 + Duration::from_millis(1850)));
+    // Must fire strictly once per hold until released
+    assert!(!chord.update(true, t0 + Duration::from_millis(2500)));
+    assert!(!chord.update(false, t0 + Duration::from_millis(2600)));
+    assert!(!chord.update(true, t0 + Duration::from_millis(3000)));
+    assert!(chord.update(true, t0 + Duration::from_millis(4850)));
+
+    // Transient emulator shader/PPU progress dialog filter
+    assert!(is_transient_progress_title("Compiling PPU modules..."));
+    assert!(is_transient_progress_title("Building SPU cache"));
+    assert!(!is_transient_progress_title("Vulkan | 60.00 FPS | PS3 VSH"));
 }

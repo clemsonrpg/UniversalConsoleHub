@@ -1,13 +1,26 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 
 use crate::domain::error::DomainError;
 
-/// Coordinates Hub desktop window focus transitions when launching and exiting real emulators.
+/// Coordinates Hub desktop window focus and seamless full-screen handoff transitions
+/// when launching and exiting real emulators.
 pub trait WindowLifecycleHook: Send + Sync {
     fn on_emulator_launched(&self) -> Result<(), DomainError>;
+    fn on_emulator_window_ready(
+        &self,
+        _pid: u32,
+        _promote_fullscreen: bool,
+        _allow_small_fallback: bool,
+    ) -> bool {
+        false
+    }
+    fn focus_emulator_window(&self, _pid: u32) -> bool {
+        false
+    }
     fn on_emulator_exited(&self) -> Result<(), DomainError>;
 }
 
@@ -27,6 +40,7 @@ impl WindowLifecycleHook for NoopWindowHook {
 #[derive(Debug, Default, Clone)]
 pub struct RecordingWindowHook {
     launched: Arc<AtomicUsize>,
+    window_ready: Arc<AtomicUsize>,
     exited: Arc<AtomicUsize>,
 }
 
@@ -37,6 +51,10 @@ impl RecordingWindowHook {
 
     pub fn launched_count(&self) -> usize {
         self.launched.load(Ordering::SeqCst)
+    }
+
+    pub fn window_ready_count(&self) -> usize {
+        self.window_ready.load(Ordering::SeqCst)
     }
 
     pub fn exited_count(&self) -> usize {
@@ -50,18 +68,45 @@ impl WindowLifecycleHook for RecordingWindowHook {
         Ok(())
     }
 
+    fn on_emulator_window_ready(
+        &self,
+        _pid: u32,
+        _promote_fullscreen: bool,
+        _allow_small_fallback: bool,
+    ) -> bool {
+        self.window_ready.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
     fn on_emulator_exited(&self) -> Result<(), DomainError> {
         self.exited.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
-/// Real Windows Tauri 2 window manager: minimizes the Hub cleanly before an emulator
-/// takes fullscreen GPU ownership, and restores + focuses the Hub window on exit.
+/// Filters out transient emulator progress popups (such as RPCS3's "Compiling PPU modules..."
+/// Qt dialog) so the Hub's seamless boot curtain stays up until the actual render viewport is ready.
+pub fn is_transient_progress_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("compiling")
+        || lower.contains("building")
+        || lower.contains("loading modules")
+        || lower.contains("ppu modules")
+        || lower.contains("spu cache")
+}
+
+/// Real Windows Tauri 2 seamless console window manager:
+/// - Keeps the Hub full-screen with its dark Boot Curtain covering the Windows desktop while the
+///   emulator initializes (zero desktop/taskbar flash).
+/// - Once the emulator's primary render window appears, promotes it cleanly to borderless
+///   fullscreen (when enabled) and transfers foreground focus straight onto the console.
+/// - On exit, the dark Hub return curtain is already covering the display underneath, restores
+///   foreground focus immediately, and returns smoothly to the user's prior window state.
 #[derive(Clone)]
 pub struct TauriWindowManager {
     app_handle: AppHandle,
     window_label: String,
+    was_fullscreen: Arc<AtomicBool>,
 }
 
 impl TauriWindowManager {
@@ -69,6 +114,7 @@ impl TauriWindowManager {
         Self {
             app_handle,
             window_label: "main".to_string(),
+            was_fullscreen: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -76,21 +122,361 @@ impl TauriWindowManager {
 impl WindowLifecycleHook for TauriWindowManager {
     fn on_emulator_launched(&self) -> Result<(), DomainError> {
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
-            window.minimize().map_err(|e| {
-                DomainError::Process(format!("failed to minimize Hub window on launch: {e}"))
-            })?;
+            let currently_fs = window.is_fullscreen().unwrap_or(false);
+            self.was_fullscreen.store(currently_fs, Ordering::SeqCst);
+            // Keep Hub covering the entire monitor with our dark Console Boot Curtain instead of
+            // minimizing to the Windows Desktop — zero desktop or taskbar flash!
+            if !currently_fs {
+                let _ = window.set_fullscreen(true);
+            }
+            let _ = window.unminimize();
+            let _ = window.show();
         }
         Ok(())
     }
 
+    fn on_emulator_window_ready(
+        &self,
+        pid: u32,
+        promote_fullscreen: bool,
+        allow_small_fallback: bool,
+    ) -> bool {
+        let Some(hwnd) = find_primary_render_window(pid, allow_small_fallback, false) else {
+            return false;
+        };
+        promote_window_seamless(hwnd, pid, promote_fullscreen)
+    }
+
+    fn focus_emulator_window(&self, pid: u32) -> bool {
+        let Some(hwnd) = find_primary_render_window(pid, true, true) else {
+            return false;
+        };
+        promote_window_seamless(hwnd, pid, false)
+    }
+
     fn on_emulator_exited(&self) -> Result<(), DomainError> {
+        let restore_desktop = !self.was_fullscreen.load(Ordering::SeqCst);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
             let _ = window.unminimize();
             let _ = window.show();
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                force_focus_hwnd(hwnd.0 as isize);
+            }
             window.set_focus().map_err(|e| {
                 DomainError::Process(format!("failed to restore Hub window focus on exit: {e}"))
             })?;
+
+            // If user started in Desktop windowed mode, keep the dark return curtain full-screen
+            // briefly while the UI settles, then cleanly restore windowed Desktop mode.
+            if restore_desktop {
+                let app_handle = self.app_handle.clone();
+                let label = self.window_label.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(420));
+                    if let Some(win) = app_handle.get_webview_window(&label) {
+                        let _ = win.set_fullscreen(false);
+                        let _ = win.set_focus();
+                    }
+                });
+            }
         }
         Ok(())
     }
 }
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinMonitorInfo {
+    cb_size: u32,
+    rc_monitor: WinRect,
+    rc_work: WinRect,
+    dw_flags: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(lp_enum_func: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut WinMonitorInfo) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    fn GetForegroundWindow() -> isize;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[cfg(windows)]
+struct EnumSearchContext {
+    target_pid: u32,
+    allow_small_fallback: bool,
+    include_transient_dialogs: bool,
+    best_hwnd: isize,
+    best_area: i64,
+}
+
+#[cfg(windows)]
+extern "system" fn find_render_window_cb(hwnd: isize, lparam: isize) -> i32 {
+    const GW_OWNER: u32 = 4;
+    // SAFETY: `lparam` points to stack-allocated `EnumSearchContext` alive for the entire `EnumWindows` call.
+    let ctx = unsafe { &mut *(lparam as *mut EnumSearchContext) };
+
+    let mut pid: u32 = 0;
+    // SAFETY: Standard Win32 window queries on `hwnd` provided by `EnumWindows`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.target_pid {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        // Ignore child/owned modal dialogs when looking for the main rendering frame
+        if !ctx.allow_small_fallback && GetWindow(hwnd, GW_OWNER) != 0 {
+            return 1;
+        }
+
+        let mut rect = WinRect::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let (min_w, min_h) = if ctx.allow_small_fallback {
+            (280, 160)
+        } else {
+            (480, 280)
+        };
+        if width < min_w || height < min_h {
+            return 1;
+        }
+
+        if !ctx.include_transient_dialogs {
+            let mut title_buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+                if is_transient_progress_title(&title) {
+                    return 1;
+                }
+            }
+        }
+
+        let area = i64::from(width) * i64::from(height);
+        if area > ctx.best_area {
+            ctx.best_area = area;
+            ctx.best_hwnd = hwnd;
+        }
+    }
+    1
+}
+
+/// Locates the primary visible rendering viewport window belonging to `target_pid`.
+#[cfg(windows)]
+pub fn find_primary_render_window(
+    target_pid: u32,
+    allow_small_fallback: bool,
+    include_transient_dialogs: bool,
+) -> Option<isize> {
+    let mut ctx = EnumSearchContext {
+        target_pid,
+        allow_small_fallback,
+        include_transient_dialogs,
+        best_hwnd: 0,
+        best_area: 0,
+    };
+    // SAFETY: Passing valid pointer to stack `ctx` for synchronous `EnumWindows` callback.
+    unsafe {
+        let _ = EnumWindows(
+            find_render_window_cb,
+            (&mut ctx as *mut EnumSearchContext) as isize,
+        );
+    }
+    if ctx.best_hwnd != 0 {
+        Some(ctx.best_hwnd)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn find_primary_render_window(
+    _target_pid: u32,
+    _allow_small_fallback: bool,
+    _include_transient_dialogs: bool,
+) -> Option<isize> {
+    None
+}
+
+/// Strips emulator window chrome into borderless fullscreen (if requested and not already
+/// covering the display) and transfers foreground focus cleanly to `hwnd`.
+#[cfg(windows)]
+pub fn promote_window_seamless(hwnd: isize, target_pid: u32, borderless_fullscreen: bool) -> bool {
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+    const WS_SYSMENU: isize = 0x0008_0000;
+    const WS_EX_DLGMODALFRAME: isize = 0x0000_0001;
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const HWND_TOP: isize = 0;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+
+    if hwnd == 0 {
+        return false;
+    }
+
+    // SAFETY: Standard Win32 window styling and focus promotion calls on verified visible `hwnd`.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        if borderless_fullscreen {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = WinMonitorInfo {
+                cb_size: std::mem::size_of::<WinMonitorInfo>() as u32,
+                rc_monitor: WinRect::default(),
+                rc_work: WinRect::default(),
+                dw_flags: 0,
+            };
+            let mut win_rect = WinRect::default();
+            if hmon != 0
+                && GetMonitorInfoW(hmon, &mut mi) != 0
+                && GetWindowRect(hwnd, &mut win_rect) != 0
+            {
+                let mon_w = mi.rc_monitor.right - mi.rc_monitor.left;
+                let mon_h = mi.rc_monitor.bottom - mi.rc_monitor.top;
+                let cur_w = win_rect.right - win_rect.left;
+                let cur_h = win_rect.bottom - win_rect.top;
+                // Only strip borders if the emulator is NOT already running exclusive/native fullscreen
+                let already_fullscreen = cur_w >= mon_w - 4 && cur_h >= mon_h - 4;
+                if !already_fullscreen && mon_w > 0 && mon_h > 0 {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let borderless_style = style
+                        & !(WS_CAPTION
+                            | WS_THICKFRAME
+                            | WS_MINIMIZEBOX
+                            | WS_MAXIMIZEBOX
+                            | WS_SYSMENU);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style);
+
+                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    let clean_ex =
+                        ex_style & !(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, clean_ex);
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        mi.rc_monitor.left,
+                        mi.rc_monitor.top,
+                        mon_w,
+                        mon_h,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+        }
+
+        let _ = AllowSetForegroundWindow(target_pid);
+        force_focus_hwnd(hwnd);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn promote_window_seamless(
+    _hwnd: isize,
+    _target_pid: u32,
+    _borderless_fullscreen: bool,
+) -> bool {
+    false
+}
+
+/// Transfers Win32 foreground focus reliably to `hwnd` using `AttachThreadInput` fallback
+/// when another process owns the foreground thread.
+#[cfg(windows)]
+pub fn force_focus_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: Standard Win32 foreground transfer on a valid `hwnd`.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let current_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+        let attached_fg = fg_tid != 0 && fg_tid != current_tid;
+        let attached_target = target_tid != 0 && target_tid != current_tid;
+        if attached_fg {
+            let _ = AttachThreadInput(current_tid, fg_tid, 1);
+        }
+        if attached_target {
+            let _ = AttachThreadInput(current_tid, target_tid, 1);
+        }
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(current_tid, target_tid, 0);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(current_tid, fg_tid, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn force_focus_hwnd(_hwnd: isize) {}

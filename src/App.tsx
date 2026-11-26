@@ -5,8 +5,8 @@ import {
   resolveHubTransport,
   subscribeHubRuntimeEvents,
 } from './api/tauriClient';
-import { ActiveSessionBanner } from './components/ActiveSessionBanner';
 import { AppShell } from './components/AppShell';
+import { ConsoleBootCurtain } from './components/ConsoleBootCurtain';
 import { QuickMenuModal } from './components/QuickMenuModal';
 import { HUB_SECTIONS, type HubSectionId } from './hooks/useHubNavigation';
 import { globalFocusManager } from './input/focusManager';
@@ -84,6 +84,7 @@ export function App() {
   const [selectedGameDetails, setSelectedGameDetails] = useState<GameDetailsDto | null>(null);
   const [selectedGameTrophies, setSelectedGameTrophies] = useState<DetailedTrophyRow[]>([]);
   const [activeSession, setActiveSession] = useState<ActiveSessionSnapshot>(IDLE_SESSION);
+  const [sessionHandoffComplete, setSessionHandoffComplete] = useState(false);
   const [statsOverview, setStatsOverview] = useState<StatisticsOverview | null>(null);
   const [activityItems, setActivityItems] = useState<ActivityEntryDto[]>([]);
   const [backups, setBackups] = useState<BackupFileEntry[]>([]);
@@ -243,9 +244,18 @@ export function App() {
   useEffect(() => {
     let cleanup: (() => void) | null = null;
     void subscribeHubRuntimeEvents({
-      onSessionStarted: (snap) => setActiveSession(snap),
+      onSessionStarted: (snap) => {
+        setSessionHandoffComplete(false);
+        setActiveSession(snap);
+      },
+      onSessionHandoffComplete: () => setSessionHandoffComplete(true),
+      onSessionExiting: (snap) => {
+        setSessionHandoffComplete(false);
+        setActiveSession(snap);
+      },
       onSessionHeartbeat: (snap) => setActiveSession(snap),
       onSessionExited: () => {
+        setSessionHandoffComplete(false);
         setActiveSession(IDLE_SESSION);
         void refreshBootstrap();
         void refreshActiveConsoleEnv();
@@ -386,6 +396,11 @@ export function App() {
   const rpcs3Ready = Boolean(
     bootstrap.rpcs3Inspection.configured && bootstrap.rpcs3Inspection.installation?.isValid
   );
+  const ps3XmbReady = Boolean(
+    rpcs3Ready &&
+      bootstrap.rpcs3Inspection.readiness?.systemFilesPresent &&
+      bootstrap.rpcs3Inspection.readiness?.commandBuildable
+  );
 
   const handleUpdateProfile = async (request: UpdateProfileRequest) => {
     await client.updateActiveProfile(request);
@@ -475,20 +490,68 @@ export function App() {
   };
 
   const handleLaunchConsoleSystem = async (consoleSlug: string) => {
-    const snap = await client.launchConsoleSystem(consoleSlug);
-    setActiveSession(snap);
-    await refreshActiveConsoleEnv();
+    const consoleName =
+      bootstrap.consoles.find((c) => c.slug === consoleSlug)?.name ?? consoleSlug.toUpperCase();
+    setSessionHandoffComplete(false);
+    setActiveSession({
+      ...IDLE_SESSION,
+      phase: 'launching',
+      target: { kind: 'system_boot', consoleSlug },
+      consoleSlug,
+      gameTitle: consoleName,
+      emulatorSlug: consoleSlug === 'ps3' ? 'rpcs3' : null,
+    });
+    try {
+      const snap = await client.launchConsoleSystem(consoleSlug);
+      setActiveSession(snap);
+      await refreshActiveConsoleEnv();
+    } catch (err) {
+      setActiveSession(IDLE_SESSION);
+      throw err;
+    }
   };
 
   const handleLaunchGame = async (gameId: string, versionId?: string | null) => {
-    const snap = await client.launchGame(gameId, versionId ?? null);
-    setActiveSession(snap);
-    await refreshActiveConsoleEnv();
+    const game = bootstrap.games.find((g) => g.id === gameId) ?? null;
+    setSessionHandoffComplete(false);
+    setActiveSession({
+      ...IDLE_SESSION,
+      phase: 'launching',
+      target: {
+        kind: 'direct_game_boot',
+        consoleSlug: game?.consoleSlug ?? 'ps3',
+        gameId,
+        gameVersionId: versionId ?? null,
+      },
+      consoleSlug: game?.consoleSlug ?? 'ps3',
+      gameId,
+      gameTitle: game?.title ?? 'Iniciando título...',
+      emulatorSlug: game?.consoleSlug === 'ps3' ? 'rpcs3' : null,
+    });
+    try {
+      const snap = await client.launchGame(gameId, versionId ?? null);
+      setActiveSession(snap);
+      await refreshActiveConsoleEnv();
+    } catch (err) {
+      setActiveSession(IDLE_SESSION);
+      throw err;
+    }
+  };
+
+  const handleResumeConsoleWindow = async () => {
+    try {
+      await client.focusActiveSessionWindow();
+    } catch {
+      // ignore in test transports that do not register Win32 focus command
+    }
   };
 
   const handleStopActiveSession = async () => {
     await client.stopActiveSession();
     const snap = await client.getActiveSession();
+    if (snap.phase === 'idle') {
+      setSessionHandoffComplete(false);
+    }
     setActiveSession(snap);
     await refreshBootstrap();
     await refreshActiveConsoleEnv();
@@ -593,11 +656,13 @@ export function App() {
         selectedGameTrophies={selectedGameTrophies}
         setSelectedGameTrophies={setSelectedGameTrophies}
         activeSession={activeSession}
+        sessionHandoffComplete={sessionHandoffComplete}
         statsOverview={statsOverview}
         activityItems={activityItems}
         backups={backups}
         installedThemes={installedThemes}
         rpcs3Ready={rpcs3Ready}
+        ps3XmbReady={ps3XmbReady}
         onSelectSection={handleSelectSection}
         onOpenConsoleEnvironment={(slug) => void openConsoleEnvironment(slug)}
         onCloseConsoleEnvironment={() => {
@@ -618,6 +683,7 @@ export function App() {
         onSyncConsoleTrophies={handleSyncConsoleTrophies}
         onLaunchConsoleSystem={handleLaunchConsoleSystem}
         onLaunchGame={handleLaunchGame}
+        onResumeConsoleWindow={handleResumeConsoleWindow}
         onStopActiveSession={handleStopActiveSession}
         onRecordRuntimeVerification={handleRecordRuntimeVerification}
         onUpdateProfile={handleUpdateProfile}
@@ -650,11 +716,13 @@ interface AppThemedWorkspaceProps {
   selectedGameTrophies: DetailedTrophyRow[];
   setSelectedGameTrophies: (next: DetailedTrophyRow[]) => void;
   activeSession: ActiveSessionSnapshot;
+  sessionHandoffComplete: boolean;
   statsOverview: StatisticsOverview | null;
   activityItems: ActivityEntryDto[];
   backups: BackupFileEntry[];
   installedThemes: InstalledThemePackage[];
   rpcs3Ready: boolean;
+  ps3XmbReady: boolean;
   onSelectSection: (section: HubSectionId) => void;
   onOpenConsoleEnvironment: (slug: string) => void;
   onCloseConsoleEnvironment: () => void;
@@ -673,6 +741,7 @@ interface AppThemedWorkspaceProps {
   onSyncConsoleTrophies: (slug: string) => Promise<import('./types/domain').TrophySyncReport>;
   onLaunchConsoleSystem: (slug: string) => Promise<void>;
   onLaunchGame: (gameId: string, versionId?: string | null) => Promise<void>;
+  onResumeConsoleWindow: () => Promise<void>;
   onStopActiveSession: () => Promise<void>;
   onRecordRuntimeVerification: (req: RecordRuntimeVerificationRequest) => Promise<void>;
   onUpdateProfile: (req: UpdateProfileRequest) => Promise<void>;
@@ -704,11 +773,13 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     selectedGameTrophies,
     setSelectedGameTrophies,
     activeSession,
+    sessionHandoffComplete,
     statsOverview,
     activityItems,
     backups,
     installedThemes,
     rpcs3Ready,
+    ps3XmbReady,
     onSelectSection,
     onOpenConsoleEnvironment,
     onCloseConsoleEnvironment,
@@ -724,6 +795,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     onSyncConsoleTrophies,
     onLaunchConsoleSystem,
     onLaunchGame,
+    onResumeConsoleWindow,
     onStopActiveSession,
     onRecordRuntimeVerification,
     onUpdateProfile,
@@ -759,9 +831,19 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
         showActionBar={bootstrap.settings['ui.show_action_bar'] !== 'false'}
         fullBleed={!selectedGameDetails && (section === 'home' || section === 'library')}
       >
-        <ActiveSessionBanner
+        <ConsoleBootCurtain
           session={activeSession}
+          consoleName={
+            bootstrap.consoles.find((c) => c.slug === activeSession.consoleSlug)?.name
+          }
+          gameCoverPath={
+            activeSession.gameId
+              ? bootstrap.games.find((g) => g.id === activeSession.gameId)?.coverPath ?? null
+              : null
+          }
           playerName={bootstrap.profile.displayName}
+          handoffComplete={sessionHandoffComplete}
+          onResumeConsole={onResumeConsoleWindow}
           onStopSession={onStopActiveSession}
         />
 
@@ -825,9 +907,11 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
           <HomePage
             data={bootstrap}
             rpcs3Ready={rpcs3Ready}
+            ps3XmbReady={ps3XmbReady}
             activeSession={activeSession}
             onNavigate={onSelectSection}
             onSelectConsole={onOpenConsoleEnvironment}
+            onLaunchConsoleSystem={onLaunchConsoleSystem}
             onOpenGame={onOpenGame}
             onLaunchGame={(gameId) => onLaunchGame(gameId, null)}
           />
