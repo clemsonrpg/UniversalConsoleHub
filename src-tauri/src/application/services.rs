@@ -55,6 +55,17 @@ pub struct Rpcs3InspectionDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EmulatorInspectionDto {
+    pub emulator_slug: String,
+    pub console_slug: String,
+    pub configured: bool,
+    pub installation: Option<EmulatorInstallation>,
+    pub readiness: Option<SystemBootReadiness>,
+    pub diagnostic: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConsoleDetailsDto {
     pub console: ConsoleRecord,
     pub emulator: Option<EmulatorRecord>,
@@ -79,6 +90,7 @@ pub struct HubBootstrapDto {
     pub recent_activity: Vec<ActivityEntryDto>,
     pub settings: BTreeMap<String, String>,
     pub rpcs3_inspection: Rpcs3InspectionDto,
+    pub emulator_inspections: BTreeMap<String, EmulatorInspectionDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,8 +238,14 @@ impl AppServices {
         } else {
             None
         };
+        let emulator_inspection = self
+            .repos
+            .list_emulators()?
+            .into_iter()
+            .find(|e| e.console_slug == slug)
+            .and_then(|e| self.inspect_emulator(&e.slug).ok());
         self.environment
-            .get_console_environment(slug, rpcs3_inspection)
+            .get_console_environment(slug, rpcs3_inspection, emulator_inspection)
     }
 
     pub fn list_games_sanitized(&self) -> Result<Vec<GameRecord>, DomainError> {
@@ -291,6 +309,12 @@ impl AppServices {
         let recent_activity = self.list_recent_activity(&profile.id, 15)?;
         let settings = self.repos.get_all_settings()?;
         let rpcs3_inspection = self.inspect_rpcs3()?;
+        let mut emulator_inspections = BTreeMap::new();
+        for slug in self.adapters.list_slugs() {
+            if let Ok(insp) = self.inspect_emulator(slug) {
+                emulator_inspections.insert(slug.to_string(), insp);
+            }
+        }
 
         Ok(HubBootstrapDto {
             app_name: "Universal Console Hub".to_string(),
@@ -307,6 +331,7 @@ impl AppServices {
             recent_activity,
             settings,
             rpcs3_inspection,
+            emulator_inspections,
         })
     }
 
@@ -369,30 +394,74 @@ impl AppServices {
     }
 
     pub fn inspect_rpcs3(&self) -> Result<Rpcs3InspectionDto, DomainError> {
-        let adapter = self
-            .adapters
-            .get("rpcs3")
-            .ok_or_else(|| DomainError::NotFound("adaptador RPCS3 não registrado".to_string()))?;
+        let insp = self.inspect_emulator("rpcs3")?;
+        Ok(Rpcs3InspectionDto {
+            configured: insp.configured,
+            installation: insp.installation,
+            readiness: insp.readiness,
+            diagnostic: insp.diagnostic,
+        })
+    }
 
+    pub fn inspect_emulator(
+        &self,
+        emulator_slug: &str,
+    ) -> Result<EmulatorInspectionDto, DomainError> {
         let emu = self
             .repos
             .list_emulators()?
             .into_iter()
-            .find(|e| e.slug == "rpcs3");
+            .find(|e| e.slug == emulator_slug);
 
+        let Some(adapter) = self.adapters.get(emulator_slug) else {
+            let console_slug = emu
+                .as_ref()
+                .map(|e| e.console_slug.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            let configured = emu
+                .as_ref()
+                .and_then(|e| e.executable_path.as_ref())
+                .is_some();
+            return Ok(EmulatorInspectionDto {
+                emulator_slug: emulator_slug.to_string(),
+                console_slug,
+                configured,
+                installation: None,
+                readiness: None,
+                diagnostic: format!(
+                    "Adaptador nativo de '{emulator_slug}' ainda planejado para etapas seguintes da Fase 5."
+                ),
+            });
+        };
+
+        let console_slug = adapter.console_slug().to_string();
         let Some(exe_str) = emu.and_then(|e| e.executable_path) else {
-            return Ok(Rpcs3InspectionDto {
+            let diagnostic = if emulator_slug == "rpcs3" {
+                "RPCS3 ainda não configurado. Informe o caminho local do rpcs3.exe para inspecionar arquivos de sistema e firmware.".to_string()
+            } else if emulator_slug == "xenia-canary" {
+                "Xenia Canary ainda não configurado. Informe o caminho local do xenia_canary.exe para jogar títulos Xbox 360 (.xex, .iso, .zar e GOD/XBLA) diretamente.".to_string()
+            } else {
+                format!(
+                    "{} ainda não configurado. Informe o caminho local do executável para inspecionar a instalação.",
+                    adapter.display_name()
+                )
+            };
+            return Ok(EmulatorInspectionDto {
+                emulator_slug: emulator_slug.to_string(),
+                console_slug,
                 configured: false,
                 installation: None,
                 readiness: None,
-                diagnostic: "RPCS3 ainda não configurado. Informe o caminho local do rpcs3.exe para inspecionar arquivos de sistema e firmware.".to_string(),
+                diagnostic,
             });
         };
 
         let install = match adapter.detect_installation(Some(Path::new(&exe_str))) {
             Ok(inst) => inst,
             Err(err) => {
-                return Ok(Rpcs3InspectionDto {
+                return Ok(EmulatorInspectionDto {
+                    emulator_slug: emulator_slug.to_string(),
+                    console_slug,
                     configured: true,
                     installation: None,
                     readiness: None,
@@ -403,42 +472,59 @@ impl AppServices {
             }
         };
 
-        // Check whether a validated PS3 firmware package record exists in SQLite
         let latest_fw = self
             .repos
             .list_firmware_records()?
             .into_iter()
-            .find(|f| f.console_slug == "ps3" && f.emulator_slug == "rpcs3");
+            .find(|f| f.console_slug == console_slug && f.emulator_slug == emulator_slug);
 
         let fw_report = latest_fw.map(|rec| FirmwarePackageReport {
             file_path: PathBuf::from(&rec.file_path),
             file_size_bytes: u64::try_from(rec.file_size_bytes).unwrap_or(0),
             sha256: rec.sha256,
-            header_valid: rec.validation_status == "package_header_and_hash_validated",
+            header_valid: matches!(
+                rec.validation_status.as_str(),
+                "package_header_and_hash_validated" | "xex2_header_and_hash_validated"
+            ),
             validation_status: rec.validation_status,
             notes: vec![rec.notes],
         });
 
         let mut readiness = adapter.evaluate_boot_readiness(&install, fw_report.as_ref());
-        // Reflect real runtime XMB confirmation ONLY when recorded in console_runtime_verifications
         let env_repo = ConsoleEnvRepository::new(self.repos.db().clone());
-        if let Ok(verifications) = env_repo.list_runtime_verifications("ps3") {
+        if let Ok(verifications) = env_repo.list_runtime_verifications(&console_slug) {
             let confirmed = verifications.iter().any(|v| {
-                v.emulator_slug == "rpcs3"
+                v.emulator_slug == emulator_slug
                     && v.feature_key == RuntimeVerificationFeature::OriginalDashboard
                     && v.status == RuntimeVerificationStatus::RuntimeConfirmed
             });
             readiness.xmb_runtime_confirmed = confirmed;
         }
-        let diagnostic = if readiness.xmb_runtime_confirmed {
-            "RPCS3 configurado com arquivos de sistema presentes e execução real do XMB confirmada em runtime.".to_string()
-        } else if readiness.system_files_present && readiness.command_buildable {
-            "RPCS3 detectado com arquivos de sistema presentes e comando seguro pronto para iniciar o PS3 XMB; confirme a execução real após testar.".to_string()
+
+        let diagnostic = if emulator_slug == "rpcs3" {
+            if readiness.xmb_runtime_confirmed {
+                "RPCS3 configurado com arquivos de sistema presentes e execução real do XMB confirmada em runtime.".to_string()
+            } else if readiness.system_files_present && readiness.command_buildable {
+                "RPCS3 detectado com arquivos de sistema presentes e comando seguro pronto para iniciar o PS3 XMB; confirme a execução real após testar.".to_string()
+            } else {
+                "RPCS3 detectado, porém arquivos de sistema (dev_flash/vsh/module/vsh.self e dev_hdd0) ainda estão ausentes.".to_string()
+            }
+        } else if emulator_slug == "xenia-canary" {
+            if readiness.system_files_present && readiness.command_buildable {
+                "Xenia Canary configurado e pronto para execução direta de jogos Xbox 360 (.xex, .iso, .zar, GOD/XBLA) e Dashboard Parcial opcional (dash.xex).".to_string()
+            } else {
+                "Xenia Canary configurado e pronto para execução direta de jogos Xbox 360 (.xex, .iso, .zar e GOD/XBLA). O arquivo dash.xex é opcional (apenas para Dashboard Parcial).".to_string()
+            }
         } else {
-            "RPCS3 detectado, porém arquivos de sistema (dev_flash/vsh/module/vsh.self e dev_hdd0) ainda estão ausentes.".to_string()
+            format!(
+                "{} configurado e validado localmente.",
+                adapter.display_name()
+            )
         };
 
-        Ok(Rpcs3InspectionDto {
+        Ok(EmulatorInspectionDto {
+            emulator_slug: emulator_slug.to_string(),
+            console_slug,
             configured: true,
             installation: Some(install),
             readiness: Some(readiness),

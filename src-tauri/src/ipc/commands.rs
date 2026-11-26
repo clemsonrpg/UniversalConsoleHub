@@ -9,8 +9,8 @@ use crate::application::backup_service::BackupFileEntry;
 use crate::application::console_profile_sync_service::ConsoleProfileOverviewDto;
 use crate::application::environment_service::ConsoleEnvironmentDto;
 use crate::application::services::{
-    ActivityEntryDto, AppServices, ConsoleDetailsDto, HubBootstrapDto, RegisterGameRequest,
-    Rpcs3InspectionDto, UpdateProfileRequest,
+    ActivityEntryDto, AppServices, ConsoleDetailsDto, EmulatorInspectionDto, HubBootstrapDto,
+    RegisterGameRequest, Rpcs3InspectionDto, UpdateProfileRequest,
 };
 use crate::application::trophy_sync_service::TrophyCenterOverviewDto;
 use crate::domain::console::ConsoleRecord;
@@ -90,6 +90,14 @@ pub fn configure_emulator_path(
 #[tauri::command]
 pub fn inspect_rpcs3(services: State<'_, AppServices>) -> Result<Rpcs3InspectionDto, DomainError> {
     services.inspect_rpcs3()
+}
+
+#[tauri::command]
+pub fn inspect_emulator(
+    slug: String,
+    services: State<'_, AppServices>,
+) -> Result<EmulatorInspectionDto, DomainError> {
+    services.inspect_emulator(&slug)
 }
 
 #[tauri::command]

@@ -1,13 +1,22 @@
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use universal_console_hub_lib::adapters::discovery::xex_stfs::{
     is_launchable_stfs_content_type, parse_stfs_metadata, parse_xex2_metadata,
 };
 use universal_console_hub_lib::adapters::registry::AdapterRegistry;
+use universal_console_hub_lib::application::live_session_orchestrator::NoopSessionEventSink;
 use universal_console_hub_lib::application::services::AppServices;
 use universal_console_hub_lib::domain::console_profile::{DataOrigin, EmulatorStatus, SyncTrigger};
+use universal_console_hub_lib::domain::environment::{
+    RuntimeVerificationFeature, RuntimeVerificationStatus,
+};
+use universal_console_hub_lib::infrastructure::db::console_env_repo::ConsoleEnvRepository;
 use universal_console_hub_lib::infrastructure::db::manager::DatabaseManager;
+use universal_console_hub_lib::infrastructure::system::window_manager::RecordingWindowHook;
 
 /// Builds a strictly synthetic XEX2 header carrying only Execution Info (0x00040006) with a Title ID.
 /// Contains ZERO copyrighted binaries or firmware.
@@ -437,4 +446,196 @@ fn xenia_profile_provider_never_fabricates_users_when_content_dir_is_empty() {
         "must NEVER invent Xbox 360 users when content/ has no real profiles"
     );
     assert_eq!(overview.native_save_count.value, Some(0));
+}
+
+fn copy_windows_hostname_as_xenia(target_exe: &std::path::Path) {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let hostname = PathBuf::from(root).join("System32").join("hostname.exe");
+    fs::copy(&hostname, target_exe)
+        .expect("copy real Windows hostname.exe as test xenia_canary.exe");
+}
+
+#[test]
+fn inspect_emulator_and_bootstrap_expose_xenia_canary_and_preserve_rpcs3_inspection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("inspect_multi.db");
+    let db = DatabaseManager::open(&db_path).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    // Unconfigured state
+    let before = services
+        .inspect_emulator("xenia-canary")
+        .expect("inspect unconfigured xenia");
+    assert_eq!(before.emulator_slug, "xenia-canary");
+    assert_eq!(before.console_slug, "xbox360");
+    assert!(!before.configured);
+
+    let xenia_dir = tmp.path().join("Xenia Canary");
+    fs::create_dir_all(&xenia_dir).unwrap();
+    let exe_path = xenia_dir.join("xenia_canary.exe");
+    fs::write(&exe_path, b"synthetic-exe").unwrap();
+    fs::write(xenia_dir.join("portable.txt"), b"").unwrap();
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia");
+
+    // Configured without dash.xex
+    let configured = services
+        .inspect_emulator("xenia-canary")
+        .expect("inspect configured xenia");
+    assert!(configured.configured);
+    assert!(configured.installation.as_ref().is_some_and(|i| i.is_valid));
+    let readiness_no_dash = configured.readiness.expect("readiness");
+    assert!(!readiness_no_dash.system_files_present);
+    assert!(!readiness_no_dash.command_buildable);
+    assert!(!readiness_no_dash.xmb_runtime_confirmed);
+
+    // Register optional validated dash.xex
+    let dash_path = tmp.path().join("dash.xex");
+    fs::write(&dash_path, build_synthetic_xex2(0xFFFE_07D1)).unwrap();
+    services
+        .register_firmware_file("xbox360", "xenia-canary", &dash_path.to_string_lossy())
+        .expect("register synthetic dash.xex");
+
+    let with_dash = services
+        .inspect_emulator("xenia-canary")
+        .expect("inspect xenia with dash");
+    let readiness_dash = with_dash.readiness.expect("readiness with dash");
+    assert!(readiness_dash.firmware_package_validated);
+    assert!(readiness_dash.system_files_present);
+    assert!(readiness_dash.command_buildable);
+    assert!(!readiness_dash.xmb_runtime_confirmed);
+
+    // Bootstrap exposes both `emulator_inspections` and preserved `rpcs3_inspection`
+    let boot = services.get_bootstrap().expect("bootstrap");
+    assert!(!boot.rpcs3_inspection.configured);
+    assert!(boot.emulator_inspections.contains_key("rpcs3"));
+    let xenia_boot = boot
+        .emulator_inspections
+        .get("xenia-canary")
+        .expect("xenia-canary in bootstrap emulator_inspections");
+    assert!(xenia_boot.configured);
+
+    let env = services
+        .get_console_environment("xbox360")
+        .expect("xbox360 environment");
+    assert!(env.rpcs3_inspection.is_none());
+    let env_insp = env
+        .emulator_inspection
+        .expect("xbox360 emulator_inspection");
+    assert_eq!(env_insp.emulator_slug, "xenia-canary");
+    assert!(env_insp.configured);
+}
+
+#[tokio::test]
+async fn live_session_orchestrator_launches_real_xbox360_game_and_optional_dash_xex() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("xenia_live.db")).expect("open db");
+    let services = AppServices::with_dirs(
+        db.clone(),
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    let xenia_root = tmp.path().join("Xenia Live");
+    fs::create_dir_all(xenia_root.join("content")).unwrap();
+    fs::write(xenia_root.join("portable.txt"), b"").unwrap();
+    fs::write(xenia_root.join("xenia.log"), "i> Build: canary@live1234\n").unwrap();
+    let exe_path = xenia_root.join("xenia_canary.exe");
+    copy_windows_hostname_as_xenia(&exe_path);
+
+    services
+        .configure_emulator_path("xenia-canary", &exe_path.to_string_lossy())
+        .expect("configure xenia");
+
+    let game_dir = tmp.path().join("Jogos 360").join("Halo 3");
+    fs::create_dir_all(&game_dir).unwrap();
+    let xex_path = game_dir.join("default.xex");
+    fs::write(&xex_path, build_synthetic_xex2(0x4D53_07E6)).unwrap();
+
+    services
+        .environment_service()
+        .add_scan_path(
+            "xbox360",
+            &tmp.path().join("Jogos 360").to_string_lossy(),
+            true,
+        )
+        .expect("add scan path");
+    services
+        .scanner_service()
+        .scan_console("xbox360", |_| {})
+        .expect("scan xbox360");
+
+    let games = services.list_games_sanitized().expect("games");
+    assert_eq!(games.len(), 1);
+    let halo3 = &games[0];
+
+    let window_hook = Arc::new(RecordingWindowHook::default());
+    services
+        .live_session_orchestrator()
+        .attach_runtime_hooks(window_hook.clone(), Arc::new(NoopSessionEventSink));
+
+    // 1. Direct game launch via XeniaCanaryAdapter
+    let snap = services
+        .live_session_orchestrator()
+        .launch_game(&halo3.id, None)
+        .await
+        .expect("launch xbox360 game");
+    assert_eq!(snap.console_slug.as_deref(), Some("xbox360"));
+    assert_eq!(snap.emulator_slug.as_deref(), Some("xenia-canary"));
+
+    services
+        .live_session_orchestrator()
+        .wait_until_idle(Duration::from_secs(10))
+        .await
+        .expect("return to idle after game exit");
+
+    assert_eq!(window_hook.launched_count(), 1);
+    assert_eq!(window_hook.exited_count(), 1);
+
+    let env_repo = ConsoleEnvRepository::new(db.clone());
+    let verifications = env_repo
+        .list_runtime_verifications("xbox360")
+        .expect("verifications");
+    assert!(verifications.iter().any(|v| {
+        v.emulator_slug == "xenia-canary"
+            && v.feature_key == RuntimeVerificationFeature::GameBoot
+            && v.status == RuntimeVerificationStatus::RuntimeConfirmed
+    }));
+    assert!(
+        !verifications.iter().any(|v| {
+            v.feature_key == RuntimeVerificationFeature::OriginalDashboard
+                && v.status == RuntimeVerificationStatus::RuntimeConfirmed
+        }),
+        "direct game boot must NEVER confirm original_dashboard!"
+    );
+
+    // 2. Optional partial dashboard launch via registered dash.xex
+    let dash_path = tmp.path().join("Dashboard").join("dash.xex");
+    fs::create_dir_all(dash_path.parent().unwrap()).unwrap();
+    fs::write(&dash_path, build_synthetic_xex2(0xFFFE_07D1)).unwrap();
+    services
+        .register_firmware_file("xbox360", "xenia-canary", &dash_path.to_string_lossy())
+        .expect("register dash.xex");
+
+    let sys_snap = services
+        .live_session_orchestrator()
+        .launch_console_system("xbox360")
+        .await
+        .expect("launch optional dash.xex");
+    assert_eq!(
+        sys_snap.game_title.as_deref(),
+        Some("Dashboard Parcial Xbox 360 (dash.xex)")
+    );
+    services
+        .live_session_orchestrator()
+        .wait_until_idle(Duration::from_secs(10))
+        .await
+        .expect("return to idle after dash exit");
 }

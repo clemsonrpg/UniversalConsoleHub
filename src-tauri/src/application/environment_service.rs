@@ -17,7 +17,7 @@ use crate::infrastructure::db::repositories::{FirmwareRecordDto, SqliteRepositor
 use crate::infrastructure::system::cover_cache::CoverCache;
 use crate::infrastructure::system::security::SecurityManager;
 
-use super::services::Rpcs3InspectionDto;
+use super::services::{EmulatorInspectionDto, Rpcs3InspectionDto};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +31,7 @@ pub struct ConsoleEnvironmentDto {
     pub firmware_records: Vec<FirmwareRecordDto>,
     pub runtime_verifications: Vec<RuntimeVerificationRecord>,
     pub rpcs3_inspection: Option<Rpcs3InspectionDto>,
+    pub emulator_inspection: Option<EmulatorInspectionDto>,
 }
 
 #[derive(Clone)]
@@ -55,6 +56,7 @@ impl EnvironmentService {
         &self,
         slug: &str,
         rpcs3_inspection: Option<Rpcs3InspectionDto>,
+        emulator_inspection: Option<EmulatorInspectionDto>,
     ) -> Result<ConsoleEnvironmentDto, DomainError> {
         let console = self.repos.get_console_by_slug(slug)?;
         let environment_mode = ConsoleEnvironmentMode::from_capabilities(&console.capabilities);
@@ -87,6 +89,7 @@ impl EnvironmentService {
             firmware_records,
             runtime_verifications,
             rpcs3_inspection,
+            emulator_inspection,
         })
     }
 

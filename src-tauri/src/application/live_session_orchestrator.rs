@@ -454,7 +454,29 @@ impl LiveSessionOrchestrator {
             .detected_version
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
-        let cmd = adapter.build_system_boot_command(&install)?;
+        let registered_system_file = self
+            .repos
+            .list_firmware_records()
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find(|f| {
+                    f.console_slug == console_slug
+                        && f.emulator_slug == emu.slug
+                        && matches!(
+                            f.validation_status.as_str(),
+                            "package_header_and_hash_validated" | "xex2_header_and_hash_validated"
+                        )
+                })
+            })
+            .map(|f| PathBuf::from(f.file_path))
+            .filter(|p| p.is_file());
+        let wants_fs = self.wants_fullscreen_promotion(console_slug);
+        let cmd = adapter.build_system_boot_command_with_options(
+            &install,
+            registered_system_file.as_deref(),
+            wants_fs,
+        )?;
+        let boot_title = adapter.system_boot_display_title().to_string();
 
         let RuntimeHooks {
             window_hook,
@@ -501,7 +523,7 @@ impl LiveSessionOrchestrator {
             target: Some(target),
             console_slug: Some(console_slug.to_string()),
             game_id: None,
-            game_title: Some("Sistema Original do Console (XMB)".to_string()),
+            game_title: Some(boot_title.clone()),
             emulator_slug: Some(emu.slug.clone()),
             pid,
             started_at: Some(started_at.clone()),
@@ -519,7 +541,7 @@ impl LiveSessionOrchestrator {
         }
 
         event_sink.on_session_started(&snapshot);
-        self.spawn_window_handoff_watcher(pid, self.wants_fullscreen_promotion(console_slug));
+        self.spawn_window_handoff_watcher(pid, wants_fs);
 
         // Spawn background Tokio watcher
         let orchestrator = self.clone();
@@ -532,7 +554,7 @@ impl LiveSessionOrchestrator {
                     None,
                     console_slug_owned,
                     None,
-                    Some("Sistema Original do Console (XMB)".to_string()),
+                    Some(boot_title),
                     emu_slug_owned,
                     emu_version,
                     started_at,
@@ -637,7 +659,8 @@ impl LiveSessionOrchestrator {
             .detected_version
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
-        let cmd = adapter.build_game_boot_command(&install, target_file)?;
+        let wants_fs = self.wants_fullscreen_promotion(console_slug);
+        let cmd = adapter.build_game_boot_command_with_options(&install, target_file, wants_fs)?;
 
         let local_user_id = self.resolve_active_local_user_id(console_slug);
         let started_at = now_utc_rfc3339();
@@ -885,11 +908,15 @@ impl LiveSessionOrchestrator {
             );
         }
 
-        // Automatically re-synchronize console profile and local emulator trophies after session end
+        // Automatically re-synchronize console profile and (for PS3/RPCS3) local emulator trophies after session end
         let post_sync = self
             .profile_sync
             .sync_console_profile(&console_slug, SyncTrigger::SessionEnded);
-        let post_trophies = self.trophy_sync.sync_console_trophies(&console_slug);
+        let post_trophies = if console_slug == "ps3" {
+            self.trophy_sync.sync_console_trophies(&console_slug).ok()
+        } else {
+            None
+        };
 
         self.reset_to_idle();
 
@@ -909,7 +936,7 @@ impl LiveSessionOrchestrator {
         if let Ok(report) = post_sync {
             event_sink.on_profile_synced(&report);
         }
-        if let Ok(trophy_report) = post_trophies {
+        if let Some(trophy_report) = post_trophies {
             event_sink.on_trophies_synced(&trophy_report);
             if !trophy_report.newly_unlocked.is_empty() {
                 event_sink.on_trophies_unlocked(&trophy_report.newly_unlocked);
