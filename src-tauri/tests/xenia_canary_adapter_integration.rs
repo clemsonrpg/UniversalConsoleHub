@@ -424,4 +424,39 @@ allow_avatar_initialization = false\n";
         XeniaCanaryAdapter::parse_toml_bool_key(&updated, "allow_avatar_initialization"),
         Some(true)
     );
+
+    // Xenia Edge with installed system/flash/{dash.xex,xam.xex,hud.xex,bootanim.xex,xenonjklatin.xtt}
+    let edge_flash = xenia_dir.join("system").join("flash");
+    let edge_sysext = xenia_dir.join("system").join("sysext").join("20449700");
+    fs::create_dir_all(&edge_flash).unwrap();
+    fs::create_dir_all(&edge_sysext).unwrap();
+    // Synthetic XEX2 header carrying ExecutionId version 2.0.17559.0 -> (2<<28)|(17559<<8) = 0x2044_9700
+    let mut metro_bytes = vec![0u8; 64];
+    metro_bytes[0..4].copy_from_slice(b"XEX2");
+    metro_bytes[20..24].copy_from_slice(&1u32.to_be_bytes());
+    metro_bytes[24..28].copy_from_slice(&0x0004_0006u32.to_be_bytes());
+    metro_bytes[28..32].copy_from_slice(&40u32.to_be_bytes());
+    metro_bytes[44..48].copy_from_slice(&0x2044_9700u32.to_be_bytes());
+    metro_bytes[52..56].copy_from_slice(&0xFFFE_07D1u32.to_be_bytes());
+    let edge_dash = edge_flash.join("dash.xex");
+    fs::write(&edge_dash, &metro_bytes).unwrap();
+    fs::write(edge_flash.join("xam.xex"), b"XEX2").unwrap();
+    fs::write(edge_flash.join("hud.xex"), b"XEX2").unwrap();
+    fs::write(edge_flash.join("bootanim.xex"), b"XEX2").unwrap();
+    fs::write(edge_flash.join("xenonjklatin.xtt"), b"xttf").unwrap();
+    fs::write(edge_sysext.join("L.xam.xex.shrdres.xzp"), b"xzp").unwrap();
+
+    let boot_cmd = adapter
+        .build_system_boot_command(&inst)
+        .expect("build Xenia Edge system/flash boot cmd");
+    assert_eq!(boot_cmd.args[0], edge_dash.to_string_lossy().to_string());
+    assert!(boot_cmd.args.contains(&"--fullscreen=true".to_string()));
+    assert!(boot_cmd.args.contains(&"--boot_animation=true".to_string()));
+
+    let edge_diag = XeniaCanaryAdapter::inspect_dashboard_diagnostics(&inst, None);
+    assert_eq!(edge_diag.dash_build_number, Some(17559));
+    assert_eq!(edge_diag.dash_generation.as_deref(), Some("Metro"));
+    assert!(edge_diag.has_xam_module);
+    assert!(edge_diag.has_hud_module);
+    assert!(edge_diag.missing_recommended_files.is_empty());
 }

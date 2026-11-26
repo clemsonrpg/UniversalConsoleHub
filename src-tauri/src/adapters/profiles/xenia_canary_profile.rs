@@ -401,6 +401,12 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
             });
 
         let dash_present = [
+            layout
+                .storage_root
+                .join("system")
+                .join("flash")
+                .join("dash.xex"),
+            root_dir.join("system").join("flash").join("dash.xex"),
             root_dir.join("dash.xex"),
             layout.storage_root.join("dash.xex"),
         ]

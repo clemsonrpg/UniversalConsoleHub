@@ -476,8 +476,29 @@ impl XeniaCanaryAdapter {
         if let Some(dash_parent) = effective_dash.as_deref().and_then(|p| p.parent()) {
             scan_dirs.push(dash_parent.to_path_buf());
         }
-        if !scan_dirs.iter().any(|d| d == &installation.root_dir) {
-            scan_dirs.push(installation.root_dir.clone());
+        for extra in [
+            layout.storage_root.join("system").join("flash"),
+            layout.storage_root.join("system").join("sysext"),
+            installation.root_dir.clone(),
+        ] {
+            if extra.is_dir() && !scan_dirs.iter().any(|d| d == &extra) {
+                scan_dirs.push(extra);
+            }
+        }
+        // Include versioned sysext subfolders (e.g. `system/sysext/20449700` containing `L.*.xzp`)
+        let sysext_dir = layout.storage_root.join("system").join("sysext");
+        if let Ok(entries) = fs::read_dir(&sysext_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+                {
+                    let p = entry.path();
+                    if !scan_dirs.iter().any(|d| d == &p) {
+                        scan_dirs.push(p);
+                    }
+                }
+            }
         }
         for dir in scan_dirs {
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -510,6 +531,10 @@ impl XeniaCanaryAdapter {
         found_xzp_files.sort();
         found_font_files.sort();
 
+        let is_edge_with_system_flash = emulator_build_variant == "Xenia Edge"
+            && has_xam_module
+            && !found_font_files.is_empty();
+
         let mut missing_recommended_files = Vec::new();
         if effective_dash.is_none() {
             missing_recommended_files.push(
@@ -526,7 +551,7 @@ impl XeniaCanaryAdapter {
             }
             if !found_xzp_files
                 .iter()
-                .any(|f| f.eq_ignore_ascii_case("shrdres.xzp"))
+                .any(|f| f.to_ascii_lowercase().contains("shrdres.xzp"))
             {
                 missing_recommended_files
                     .push("shrdres.xzp (recursos compartilhados da UI)".to_string());
@@ -579,7 +604,10 @@ impl XeniaCanaryAdapter {
             }
         }
 
-        if effective_dash.is_some() && config_protect_zero == Some(true) {
+        if effective_dash.is_some()
+            && config_protect_zero == Some(true)
+            && !is_edge_with_system_flash
+        {
             warnings.push(
                 "protect_zero = true no arquivo .toml causa crash imediato (Access violation em 0x0000000100000008) em dashboards Xbox 360 (Blades/NXE/Metro)."
                     .to_string(),
@@ -789,6 +817,16 @@ impl XeniaCanaryAdapter {
     fn find_local_dash_xex(installation: &EmulatorInstallation) -> Option<PathBuf> {
         let layout = Self::resolve_storage_layout(&installation.root_dir);
         let candidates = [
+            layout
+                .storage_root
+                .join("system")
+                .join("flash")
+                .join("dash.xex"),
+            installation
+                .root_dir
+                .join("system")
+                .join("flash")
+                .join("dash.xex"),
             installation.root_dir.join("dash.xex"),
             layout.storage_root.join("dash.xex"),
         ];
@@ -1117,6 +1155,17 @@ impl EmulatorAdapter for XeniaCanaryAdapter {
         let mut args = vec![dash_path.to_string_lossy().to_string()];
         if fullscreen {
             args.push("--fullscreen=true".to_string());
+        }
+        let is_edge = installation
+            .executable_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("edge"));
+        let has_bootanim = dash_path
+            .parent()
+            .is_some_and(|p| p.join("bootanim.xex").is_file());
+        if is_edge && has_bootanim {
+            args.push("--boot_animation=true".to_string());
         }
 
         LaunchCommand::new(
