@@ -171,10 +171,29 @@ pub trait EmulatorAdapter: Send + Sync {
         &self,
         installation: &EmulatorInstallation,
     ) -> Result<LaunchCommand, DomainError>;
+    fn build_system_boot_command_with_options(
+        &self,
+        installation: &EmulatorInstallation,
+        _system_file: Option<&Path>,
+        _fullscreen: bool,
+    ) -> Result<LaunchCommand, DomainError> {
+        self.build_system_boot_command(installation)
+    }
     fn build_game_boot_command(
         &self,
         installation: &EmulatorInstallation,
         game_path: &Path,
     ) -> Result<LaunchCommand, DomainError>;
+    fn build_game_boot_command_with_options(
+        &self,
+        installation: &EmulatorInstallation,
+        game_path: &Path,
+        _fullscreen: bool,
+    ) -> Result<LaunchCommand, DomainError> {
+        self.build_game_boot_command(installation, game_path)
+    }
+    fn system_boot_display_title(&self) -> &'static str {
+        "Sistema Original do Console"
+    }
     fn parse_exit_status(&self, exit_code: Option<i32>, stderr_tail: &str) -> SessionOutcome;
 }

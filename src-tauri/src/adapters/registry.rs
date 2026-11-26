@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::domain::emulator::EmulatorAdapter;
 
 use super::rpcs3::Rpcs3Adapter;
+use super::xenia_canary::XeniaCanaryAdapter;
 
 #[derive(Clone, Default)]
 pub struct AdapterRegistry {
@@ -20,6 +21,12 @@ impl AdapterRegistry {
     pub fn with_phase_one_adapters() -> Self {
         let mut reg = Self::new();
         reg.register(Arc::new(Rpcs3Adapter::new()));
+        reg
+    }
+
+    pub fn with_default_adapters() -> Self {
+        let mut reg = Self::with_phase_one_adapters();
+        reg.register(Arc::new(XeniaCanaryAdapter::new()));
         reg
     }
 

@@ -35,7 +35,7 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(format!("sqlite init failed: {e}")))?;
             let services = AppServices::with_dirs(
                 db,
-                AdapterRegistry::with_phase_one_adapters(),
+                AdapterRegistry::with_default_adapters(),
                 backup_dir,
                 cover_cache_dir,
             );

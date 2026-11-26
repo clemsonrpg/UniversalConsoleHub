@@ -48,12 +48,12 @@ fn priority_consoles() -> Vec<ConsoleSeed> {
             manufacturer: "Sony Interactive Entertainment",
             generation: 7,
             release_year: 2006,
-            phase_status: "phase_2_console_environment",
-            notes: "Prioridade 1 via RPCS3. Fase 1–2: detecção, validação local de firmware/vsh.self, scanner PARAM.SFO e ambiente independente. Boot ao vivo do XMB e jogos PS3 entram na Fase 3.",
+            phase_status: "phase_3_playable",
+            notes: "PlayStation 3 integrado ao vivo via RPCS3: XMB autêntico (requer PS3UPDAT.PUP), boot direto de jogos, scanner PARAM.SFO e leitura local de troféus.",
             emulator_id: "emu-rpcs3",
             emulator_slug: "rpcs3",
             emulator_name: "RPCS3",
-            integration_phase: "phase_2_console_environment",
+            integration_phase: "phase_3_playable",
             capabilities: ConsoleCapabilities {
                 supported_states: vec![
                     CapabilityState::FullSystemBoot,
@@ -259,12 +259,12 @@ fn priority_consoles() -> Vec<ConsoleSeed> {
             manufacturer: "Microsoft",
             generation: 7,
             release_year: 2005,
-            phase_status: "planned_phase_5",
-            notes: "Integração via Xenia Canary planejada para a Fase 5. Execução direta de títulos é o modo primário; dashboard dash.xex possui suporte parcial/limitado.",
+            phase_status: "phase_5_live",
+            notes: "Xbox 360 integrado ao vivo via Xenia Canary (Fase 5). Execução direta de títulos (.xex, .iso, .zar, GOD/XBLA) é o modo primário estável; dash.xex possui suporte opcional e parcial.",
             emulator_id: "emu-xenia-canary",
             emulator_slug: "xenia-canary",
             emulator_name: "Xenia Canary",
-            integration_phase: "planned_phase_5",
+            integration_phase: "phase_5_live",
             capabilities: ConsoleCapabilities {
                 supported_states: vec![
                     CapabilityState::DirectGameOnly,
@@ -276,14 +276,21 @@ fn priority_consoles() -> Vec<ConsoleSeed> {
                         vec![CapabilityState::PartialDashboard],
                         FeatureAvailability::Partial,
                         VerificationLevel::DocumentedUpstream,
-                        "Suporte limitado/nicho a dash.xex; não é um boot completo estável out-of-the-box.",
+                        "Suporte opcional e parcial a dash.xex fornecido pelo usuário; não é um boot completo estável out-of-the-box.",
                     ),
                     feature(
                         FeatureKey::DirectGameBoot,
                         vec![CapabilityState::DirectGameOnly],
-                        FeatureAvailability::Planned,
+                        FeatureAvailability::Available,
                         VerificationLevel::DocumentedUpstream,
-                        "Execução direta de .xex/.iso (modo primário na Fase 5).",
+                        "Execução direta de títulos Xbox 360 (.xex, .iso, .zar e pacotes STFS/GOD) via Xenia Canary.",
+                    ),
+                    feature(
+                        FeatureKey::LocalTrophies,
+                        vec![CapabilityState::Experimental],
+                        FeatureAvailability::Experimental,
+                        VerificationLevel::DocumentedUpstream,
+                        "Arquivos locais de conquistas Xbox 360 (.gpd) variam por build Canary; decodificação local não ativa na Fase 5.1.",
                     ),
                     feature(
                         FeatureKey::OnlineServices,
@@ -406,6 +413,31 @@ pub fn seed_defaults(conn: &mut Connection) -> Result<(), DomainError> {
             ],
         )
         .map_err(|e| DomainError::Database(format!("seed emulator {} failed: {e}", c.emulator_slug)))?;
+
+        // Idempotently upgrade legacy placeholder phase statuses on existing user DBs without touching user paths/data
+        if c.slug == "ps3" {
+            tx.execute(
+                "UPDATE consoles SET phase_status = ?1, notes = ?2 WHERE slug = 'ps3' AND phase_status IN ('phase_1_prepared_phase_4_full', 'phase_2_console_environment')",
+                params![c.phase_status, c.notes],
+            )
+            .map_err(|e| DomainError::Database(format!("upgrade ps3 console status failed: {e}")))?;
+            tx.execute(
+                "UPDATE emulators SET integration_phase = ?1 WHERE slug = 'rpcs3' AND integration_phase IN ('phase_1_preparation', 'phase_2_console_environment')",
+                params![c.integration_phase],
+            )
+            .map_err(|e| DomainError::Database(format!("upgrade rpcs3 emulator status failed: {e}")))?;
+        } else if c.slug == "xbox360" {
+            tx.execute(
+                "UPDATE consoles SET phase_status = ?1, capabilities_json = ?2, notes = ?3 WHERE slug = 'xbox360' AND phase_status = 'planned_phase_5'",
+                params![c.phase_status, caps_json, c.notes],
+            )
+            .map_err(|e| DomainError::Database(format!("upgrade xbox360 console status failed: {e}")))?;
+            tx.execute(
+                "UPDATE emulators SET integration_phase = ?1, capabilities_json = ?2 WHERE slug = 'xenia-canary' AND integration_phase = 'planned_phase_5'",
+                params![c.integration_phase, caps_json],
+            )
+            .map_err(|e| DomainError::Database(format!("upgrade xenia-canary emulator status failed: {e}")))?;
+        }
     }
 
     // 3. Five independent achievement providers (Section 13)

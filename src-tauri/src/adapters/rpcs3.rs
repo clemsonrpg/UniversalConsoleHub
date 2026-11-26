@@ -375,6 +375,10 @@ impl EmulatorAdapter for Rpcs3Adapter {
         )
     }
 
+    fn system_boot_display_title(&self) -> &'static str {
+        "Sistema Original do Console (XMB)"
+    }
+
     fn parse_exit_status(&self, exit_code: Option<i32>, stderr_tail: &str) -> SessionOutcome {
         match exit_code {
             Some(0) => SessionOutcome {
