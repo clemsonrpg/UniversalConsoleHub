@@ -10,7 +10,8 @@ import styles from './Pages.module.css';
 import themeStyles from './ThemesPage.module.css';
 
 const SHELL_LABELS: Record<ThemeShellLayout, string> = {
-  sidebar: 'Barra Lateral',
+  cinema_hud: 'HUD Cinema (Topo)',
+  sidebar: 'Rail Recolhível',
   topbar_blades: 'Lâminas Superiores',
   minimal_dock: 'Dock Minimalista',
   xmb_crossbar: 'Barra Cruzada (XMB)',
@@ -34,6 +35,89 @@ function ThemeMiniPreview({ theme }: { theme: ResolvedTheme }) {
         alt={`Prévia visual do tema ${theme.manifest.name}`}
         className={themeStyles.previewImage}
       />
+    );
+  }
+
+  if (layout.shell === 'cinema_hud') {
+    return (
+      <div
+        className={themeStyles.wireframe}
+        style={{ background: palette.canvas }}
+        aria-hidden="true"
+      >
+        <div
+          className={themeStyles.wireTopBar}
+          style={{
+            background: palette.rail,
+            justifyContent: 'space-between',
+            borderBottom: `1px solid ${palette.borderSubtle}`,
+          }}
+        >
+          <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+            <span
+              style={{
+                width: '12px',
+                height: '12px',
+                borderRadius: '3px',
+                background: palette.accentPrimary,
+              }}
+            />
+            <span
+              className={themeStyles.wireBlade}
+              style={{ width: '32px', background: palette.surfaceRaised }}
+            />
+            <span
+              className={themeStyles.wireBlade}
+              style={{ width: '32px', background: palette.surface }}
+            />
+          </div>
+          <span
+            style={{
+              width: '28px',
+              height: '10px',
+              borderRadius: '999px',
+              background: palette.surfaceRaised,
+            }}
+          />
+        </div>
+        <div
+          className={themeStyles.wireHero}
+          style={{
+            height: '52px',
+            background: `radial-gradient(ellipse at 75% 40%, ${palette.accentMuted}, ${palette.surface} 70%)`,
+            border: `1px solid ${palette.borderStrong}`,
+          }}
+        >
+          <span
+            style={{
+              width: '44%',
+              height: '9px',
+              borderRadius: '3px',
+              background: palette.textPrimary,
+              opacity: 0.9,
+            }}
+          />
+          <span
+            style={{
+              width: '26%',
+              height: '16px',
+              borderRadius: '999px',
+              background: palette.accentPrimary,
+            }}
+          />
+        </div>
+        <div className={themeStyles.wireTiles}>
+          <div className={themeStyles.wireTile} style={{ background: palette.surfaceRaised }} />
+          <div
+            className={themeStyles.wireTile}
+            style={{
+              background: palette.surfaceRaised,
+              boxShadow: `0 0 0 2px ${palette.focusRing}`,
+            }}
+          />
+          <div className={themeStyles.wireTile} style={{ background: palette.surface }} />
+        </div>
+      </div>
     );
   }
 

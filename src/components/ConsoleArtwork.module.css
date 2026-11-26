@@ -1,0 +1,112 @@
+.stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  isolation: isolate;
+}
+
+.halo {
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.92;
+  transition: transform 320ms cubic-bezier(0.2, 0, 0, 1), opacity 320ms ease;
+}
+
+.gridMesh {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0.14;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 10%, transparent 80%);
+}
+
+.svg {
+  position: relative;
+  z-index: 2;
+  width: 82%;
+  max-width: 340px;
+  height: auto;
+  max-height: 82%;
+  filter: drop-shadow(0 22px 32px rgba(0, 0, 0, 0.65));
+  transition: transform 320ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.svgHero {
+  width: 92%;
+  max-width: 480px;
+  max-height: 90%;
+}
+
+.wordmark {
+  position: absolute;
+  bottom: 12px;
+  left: 16px;
+  z-index: 3;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.68);
+  pointer-events: none;
+}
+
+/* Platform-specific studio lighting atmospheres */
+.ps3 .halo {
+  background:
+    radial-gradient(ellipse 72% 62% at 62% 38%, rgba(37, 99, 235, 0.42), transparent 68%),
+    radial-gradient(ellipse 55% 48% at 25% 80%, rgba(14, 165, 233, 0.2), transparent 64%),
+    linear-gradient(155deg, #0b1630 0%, #060912 72%);
+}
+
+.ps2 .halo {
+  background:
+    radial-gradient(ellipse 68% 58% at 58% 42%, rgba(29, 78, 216, 0.45), transparent 66%),
+    radial-gradient(ellipse 50% 44% at 28% 74%, rgba(56, 189, 248, 0.18), transparent 62%),
+    linear-gradient(155deg, #09132b 0%, #050811 74%);
+}
+
+.wii .halo {
+  background:
+    radial-gradient(ellipse 72% 62% at 60% 35%, rgba(56, 189, 248, 0.34), transparent 66%),
+    radial-gradient(ellipse 55% 50% at 26% 78%, rgba(224, 242, 254, 0.16), transparent 62%),
+    linear-gradient(155deg, #102334 0%, #070d16 74%);
+}
+
+.xbox .halo {
+  background:
+    radial-gradient(ellipse 70% 60% at 58% 40%, rgba(22, 163, 74, 0.4), transparent 66%),
+    radial-gradient(ellipse 52% 45% at 24% 80%, rgba(132, 204, 22, 0.16), transparent 62%),
+    linear-gradient(155deg, #0a1f14 0%, #050b08 74%);
+}
+
+.xbox360 .halo {
+  background:
+    radial-gradient(ellipse 72% 62% at 60% 38%, rgba(16, 185, 129, 0.38), transparent 66%),
+    radial-gradient(ellipse 54% 48% at 24% 76%, rgba(163, 230, 53, 0.18), transparent 62%),
+    linear-gradient(155deg, #0c221b 0%, #060d0b 74%);
+}
+
+.ps4 .halo {
+  background:
+    radial-gradient(ellipse 72% 62% at 60% 42%, rgba(59, 130, 246, 0.42), transparent 66%),
+    radial-gradient(ellipse 52% 46% at 22% 74%, rgba(99, 102, 241, 0.22), transparent 64%),
+    linear-gradient(155deg, #0c1733 0%, #060913 74%);
+}
+
+.generic .halo {
+  background:
+    radial-gradient(ellipse 70% 60% at 55% 40%, rgba(148, 163, 184, 0.25), transparent 66%),
+    linear-gradient(155deg, #131a26 0%, #070a10 74%);
+}

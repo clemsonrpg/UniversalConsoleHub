@@ -107,7 +107,7 @@ Cada tema integrado possui **identidade visual, estrutura de navegação e foco 
 
 | ID | Nome | Layout do Shell | Foco do Controle | Superfícies & Atmosfera |
 |---|---|---|---|---|
-| `universal-modern` | **Universal Modern** *(Padrão)* | `sidebar` (barra lateral fixa no Desktop; HUD superior no Fullscreen TV) | `ring` (anel calibrado aço-azul) | Grafite profundo fosco (`matte`), capas em destaque e arte de fundo controlada |
+| `universal-modern` | **Universal Modern** *(Padrão)* | `cinema_hud` (HUD superior flutuante sem barra lateral administrativa + palco cinematográfico full-bleed) | `ring` (anel calibrado aço-azul) | Obsidiana profunda (`#06080d`), palco de destaque de capas/hardware e iluminação contextual |
 | `console-classic` | **Console Classic** | `topbar_blades` (lâminas horizontais de 7ª geração alternáveis por `LB`/`RB`) | `glow_bar` (barra tátil esmeralda) | Grafite metálico chanfrado (`beveled`), blocos largos (`wide`) e transição `slide` |
 | `minimal` | **Minimal** | `minimal_dock` (dock superior limpo e compacto) | `bracket` (moldura arquitetural branca de alto contraste) | Superfícies planas (`flat`), contraste automático em botões claros, alta densidade |
 | `xmb-inspired` | **XMB Inspired** | `xmb_crossbar` (barra cruzada horizontal de categorias + fluxo vertical) | `xmb_wave` (halo luminoso) | Horizonte procedural em CSS puro (`Safira`/`Obsidiana`/`Esmeralda`/`Rubi`) — **zero ativos proprietários da Sony** |

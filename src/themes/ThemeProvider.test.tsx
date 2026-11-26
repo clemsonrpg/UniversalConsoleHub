@@ -113,7 +113,7 @@ describe('Extensible ThemeProvider & 4 distinct built-in themes', () => {
     render(<Harness />);
     expect(screen.getByTestId('count').textContent).toBe('4');
     expect(screen.getByTestId('active-id').textContent).toBe('universal-modern');
-    expect(document.documentElement.dataset.themeShell).toBe('sidebar');
+    expect(document.documentElement.dataset.themeShell).toBe('cinema_hud');
 
     // Preview does not mutate active theme until Apply
     fireEvent.click(screen.getByText('Preview Classic'));

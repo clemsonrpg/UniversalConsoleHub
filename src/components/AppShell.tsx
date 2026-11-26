@@ -26,10 +26,34 @@ export interface AppShellProps {
   profileHandle: string;
   transportKind: 'tauri' | 'injected_test';
   showActionBar?: boolean;
+  fullBleed?: boolean;
   children: ReactNode;
 }
 
-const NAV_ITEMS: Array<{ id: HubSectionId; label: string; Icon: typeof Home }> = [
+const PRIMARY_NAV_ITEMS: Array<{
+  id: HubSectionId;
+  shortLabel: string;
+  accessibleName: string;
+  Icon: typeof Home;
+}> = [
+  { id: 'home', shortLabel: 'Início', accessibleName: 'Início', Icon: Home },
+  { id: 'consoles', shortLabel: 'Consoles', accessibleName: 'Consoles', Icon: Gamepad2 },
+  { id: 'library', shortLabel: 'Biblioteca', accessibleName: 'Biblioteca', Icon: Library },
+  { id: 'trophies', shortLabel: 'Troféus', accessibleName: 'Central de Troféus', Icon: Trophy },
+];
+
+const SECONDARY_ICON_ITEMS: Array<{
+  id: HubSectionId;
+  label: string;
+  Icon: typeof Home;
+}> = [
+  { id: 'statistics', label: 'Estatísticas', Icon: BarChart3 },
+  { id: 'themes', label: 'Temas', Icon: Palette },
+  { id: 'emulators', label: 'Emuladores & Firmware', Icon: Cpu },
+  { id: 'settings', label: 'Configurações', Icon: Settings },
+];
+
+const ALL_NAV_ITEMS: Array<{ id: HubSectionId; label: string; Icon: typeof Home }> = [
   { id: 'home', label: 'Início', Icon: Home },
   { id: 'consoles', label: 'Consoles', Icon: Gamepad2 },
   { id: 'library', label: 'Biblioteca', Icon: Library },
@@ -62,6 +86,7 @@ export function AppShell({
   profileHandle,
   transportKind,
   showActionBar = true,
+  fullBleed = false,
   children,
 }: AppShellProps) {
   const { effectiveTheme, previewTheme, activeOverrides, applyPreview, cancelPreview } = useTheme();
@@ -74,11 +99,14 @@ export function AppShell({
       : effectiveTheme.manifest.components.showClock;
   const clockStr = useLiveClock(showClock);
 
-  const transportLabel =
-    transportKind === 'tauri' ? 'Tauri IPC + SQLite' : 'Transporte de Teste UI';
+  const initials = (profileDisplayName.trim()[0] ?? 'P').toUpperCase();
+  const isTestTransport = transportKind === 'injected_test';
 
   const renderUtilityControls = () => (
     <div className={styles.utilityRow}>
+      {isTestTransport ? (
+        <span className={styles.testTransportPill}>Transporte: Transporte de Teste UI</span>
+      ) : null}
       {showClock ? (
         <span className={styles.clock} aria-label="Relógio local">
           {clockStr}
@@ -89,7 +117,9 @@ export function AppShell({
         className={styles.utilityBtn}
         onClick={() => void toggleDisplayMode()}
         aria-label={
-          displayMode === 'fullscreen' ? 'Alternar para Modo Desktop' : 'Alternar para Modo Fullscreen'
+          displayMode === 'fullscreen'
+            ? 'Alternar para Modo Desktop'
+            : 'Alternar para Modo Fullscreen'
         }
       >
         {displayMode === 'fullscreen' ? (
@@ -97,7 +127,7 @@ export function AppShell({
         ) : (
           <Maximize2 size={14} aria-hidden="true" />
         )}
-        <span>{displayMode === 'fullscreen' ? 'Desktop' : 'Fullscreen TV'}</span>
+        <span>{displayMode === 'fullscreen' ? 'Desktop' : 'Modo TV'}</span>
       </button>
       <button
         type="button"
@@ -140,14 +170,17 @@ export function AppShell({
   const renderContentColumn = () => (
     <div className={styles.contentColumn}>
       {renderPreviewBanner()}
-      <main className={styles.main} data-focus-scope="main">
+      <main
+        className={`${styles.main} ${fullBleed ? styles.mainFullBleed : ''}`}
+        data-focus-scope="main"
+      >
         {children}
       </main>
       {showActionBar ? <ControllerActionBar /> : null}
     </div>
   );
 
-  // 1. Console Classic — Topbar Blades layout
+  // 1. Console Classic — 7th-Gen Horizontal Blades Header with LB/RB Bumper Hints
   if (shellLayout === 'topbar_blades') {
     return (
       <div className={styles.shell}>
@@ -158,15 +191,23 @@ export function AppShell({
         >
           <div className={styles.bladesTopStrip}>
             <div className={styles.brand}>
-              <span className={styles.brandTitle}>Universal Console Hub</span>
-              <span className={styles.brandSub}>
-                {profileDisplayName} (@{profileHandle}) · Transporte: {transportLabel}
+              <span className={styles.emblemMark} aria-hidden="true">
+                UCH
               </span>
+              <div>
+                <span className={styles.brandTitle}>Universal Console Hub</span>
+                <div className={styles.brandSub}>
+                  {profileDisplayName} (@{profileHandle})
+                </div>
+              </div>
             </div>
             {renderUtilityControls()}
           </div>
           <nav aria-label="Seções" className={styles.bladesNavRow}>
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+            <span className={styles.bumperHint} aria-hidden="true">
+              {glyphFor('prev_tab')}
+            </span>
+            {ALL_NAV_ITEMS.map(({ id, label, Icon }) => {
               const isActive = activeSection === id;
               return (
                 <button
@@ -177,11 +218,14 @@ export function AppShell({
                   data-focus-id={`nav-${id}`}
                   onClick={() => onSelectSection(id)}
                 >
-                  <Icon size={16} aria-hidden="true" />
+                  <Icon size={15} aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
+            <span className={styles.bumperHint} aria-hidden="true">
+              {glyphFor('next_tab')}
+            </span>
           </nav>
         </header>
         {renderContentColumn()}
@@ -189,7 +233,7 @@ export function AppShell({
     );
   }
 
-  // 2. Minimal — Centered Compact Floating Dock layout
+  // 2. Minimal — Clean Centered Floating Pill Dock
   if (shellLayout === 'minimal_dock') {
     return (
       <div className={styles.shell}>
@@ -200,10 +244,9 @@ export function AppShell({
         >
           <div className={styles.brand}>
             <span className={styles.brandTitle}>Universal Console Hub</span>
-            <span className={styles.brandSub}>Transporte: {transportLabel}</span>
           </div>
           <nav aria-label="Seções" className={styles.dockNav}>
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+            {ALL_NAV_ITEMS.map(({ id, label, Icon }) => {
               const isActive = activeSection === id;
               return (
                 <button
@@ -227,7 +270,7 @@ export function AppShell({
     );
   }
 
-  // 3. XMB Inspired — Horizontal Category Crossbar + Vertical Flow
+  // 3. XMB Inspired — Elevated Horizontal Category Crossbar over Procedural Sapphire Horizon
   if (shellLayout === 'xmb_crossbar') {
     return (
       <div className={styles.shell}>
@@ -238,13 +281,12 @@ export function AppShell({
         >
           <div className={styles.xmbStatusRow}>
             <span>
-              <strong>Universal Console Hub</strong> · {profileDisplayName} (@{profileHandle}) ·
-              Transporte: {transportLabel}
+              <strong>Universal Console Hub</strong> · {profileDisplayName}
             </span>
             {renderUtilityControls()}
           </div>
           <nav aria-label="Seções" className={styles.xmbCrossbar}>
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+            {ALL_NAV_ITEMS.map(({ id, label, Icon }) => {
               const isActive = activeSection === id;
               return (
                 <button
@@ -255,7 +297,7 @@ export function AppShell({
                   data-focus-id={`nav-${id}`}
                   onClick={() => onSelectSection(id)}
                 >
-                  <Icon size={22} aria-hidden="true" />
+                  <Icon size={21} aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
@@ -267,50 +309,168 @@ export function AppShell({
     );
   }
 
-  // 4. Universal Modern (Default) — Precision Sticky Sidebar (collapses to top HUD in Fullscreen)
+  // 4. Collapsible Icon Rail (for custom theme packages opting into 'sidebar')
+  if (shellLayout === 'sidebar') {
+    return (
+      <div className={`${styles.shell} ${styles.shellSidebar}`}>
+        <aside
+          className={styles.rail}
+          aria-label="Navegação principal do Hub"
+          data-focus-scope="nav"
+        >
+          <div className={styles.brand}>
+            <span className={styles.emblemMark} aria-hidden="true">
+              UCH
+            </span>
+            <span className={`${styles.brandTitle} ${styles.railLabel}`}>Console Hub</span>
+          </div>
+
+          <nav aria-label="Seções">
+            <ul className={styles.navList}>
+              {ALL_NAV_ITEMS.map(({ id, label, Icon }) => {
+                const isActive = activeSection === id;
+                return (
+                  <li key={id}>
+                    <button
+                      type="button"
+                      className={`${styles.navButton} ${isActive ? styles.navButtonActive : ''}`}
+                      aria-current={isActive ? 'page' : undefined}
+                      aria-label={label}
+                      title={label}
+                      data-focus-id={`nav-${id}`}
+                      onClick={() => onSelectSection(id)}
+                    >
+                      <Icon size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span className={styles.railLabel}>{label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </nav>
+          {isTestTransport ? (
+            <span className={styles.testTransportPill}>Transporte: Transporte de Teste UI</span>
+          ) : null}
+        </aside>
+        {renderContentColumn()}
+      </div>
+    );
+  }
+
+  // 5. Universal Modern (Default — 'cinema_hud'): Floating Translucent Gaming HUD (NO admin sidebar!)
   return (
-    <div className={`${styles.shell} ${styles.shellSidebar}`}>
-      <aside
-        className={styles.rail}
+    <div className={styles.shell}>
+      <header
+        className={styles.cinemaHeader}
         aria-label="Navegação principal do Hub"
         data-focus-scope="nav"
       >
-        <div className={styles.brand}>
-          <span className={styles.brandTitle}>Universal Console Hub</span>
-          <span className={styles.brandSub}>{effectiveTheme.manifest.name} · 3.0</span>
-        </div>
+        <div className={styles.cinemaLeft}>
+          <button
+            type="button"
+            className={styles.emblemBtn}
+            onClick={() => onSelectSection('home')}
+            title="Ir para Início"
+          >
+            <span className={styles.emblemMark} aria-hidden="true">
+              UCH
+            </span>
+            <span className={styles.emblemText}>Universal Console Hub</span>
+          </button>
 
-        <nav aria-label="Seções">
-          <ul className={styles.navList}>
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+          <nav aria-label="Seções" className={styles.primaryNav}>
+            {PRIMARY_NAV_ITEMS.map(({ id, shortLabel, accessibleName, Icon }) => {
               const isActive = activeSection === id;
               return (
-                <li key={id}>
-                  <button
-                    type="button"
-                    className={`${styles.navButton} ${isActive ? styles.navButtonActive : ''}`}
-                    aria-current={isActive ? 'page' : undefined}
-                    data-focus-id={`nav-${id}`}
-                    onClick={() => onSelectSection(id)}
-                  >
-                    <Icon size={17} aria-hidden="true" />
-                    <span>{label}</span>
-                  </button>
-                </li>
+                <button
+                  key={id}
+                  type="button"
+                  className={`${styles.cinemaTab} ${isActive ? styles.cinemaTabActive : ''}`}
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-label={accessibleName}
+                  data-focus-id={`nav-${id}`}
+                  onClick={() => onSelectSection(id)}
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  <span>{shortLabel}</span>
+                </button>
               );
             })}
-          </ul>
-        </nav>
-
-        <div className={styles.railFooter}>
-          <div>
-            <span className={styles.profileName}>{profileDisplayName}</span>
-            <div>@{profileHandle} · Local</div>
-            <div>Transporte: {transportLabel}</div>
-          </div>
-          {renderUtilityControls()}
+          </nav>
         </div>
-      </aside>
+
+        <div className={styles.cinemaRight}>
+          {isTestTransport ? (
+            <span className={styles.testTransportPill}>Transporte: Transporte de Teste UI</span>
+          ) : null}
+
+          {SECONDARY_ICON_ITEMS.map(({ id, label, Icon }) => {
+            const isActive = activeSection === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                className={`${styles.hudIconBtn} ${isActive ? styles.hudIconBtnActive : ''}`}
+                aria-current={isActive ? 'page' : undefined}
+                aria-label={label}
+                title={label}
+                data-focus-id={`nav-${id}`}
+                onClick={() => onSelectSection(id)}
+              >
+                <Icon size={17} aria-hidden="true" />
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            className={styles.hudIconBtn}
+            onClick={() => void toggleDisplayMode()}
+            aria-label={
+              displayMode === 'fullscreen'
+                ? 'Alternar para Modo Desktop'
+                : 'Alternar para Modo Fullscreen'
+            }
+            title={displayMode === 'fullscreen' ? 'Modo Desktop (F11)' : 'Modo Fullscreen TV (F11)'}
+          >
+            {displayMode === 'fullscreen' ? (
+              <Minimize2 size={16} aria-hidden="true" />
+            ) : (
+              <Maximize2 size={16} aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={styles.hudIconBtn}
+            onClick={() => setQuickMenuOpen(true)}
+            aria-label="Abrir Menu Rápido"
+            title={`Menu Rápido (${glyphFor('quick_menu')})`}
+          >
+            <SlidersHorizontal size={16} aria-hidden="true" />
+          </button>
+
+          {showClock ? (
+            <span className={styles.clockQuiet} aria-label="Relógio local">
+              {clockStr}
+            </span>
+          ) : null}
+
+          <button
+            type="button"
+            className={styles.profilePill}
+            aria-label="Perfil Universal"
+            title={`Perfil Universal — ${profileDisplayName} (@${profileHandle})`}
+            data-focus-id="nav-profile"
+            onClick={() => onSelectSection('profile')}
+          >
+            <span className={styles.profileAvatar} aria-hidden="true">
+              {initials}
+            </span>
+            <span>{profileDisplayName}</span>
+          </button>
+        </div>
+      </header>
 
       {renderContentColumn()}
     </div>

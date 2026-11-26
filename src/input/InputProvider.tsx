@@ -285,23 +285,27 @@ export function InputProvider({
     ]
   );
 
+  // Keep a stable ref to dispatchAction so BrowserGamepadPoller is NEVER torn down on section changes
+  // (preventing held button edges from double-firing across page transitions!)
+  const dispatchRef = useRef(dispatchAction);
+  dispatchRef.current = dispatchAction;
+
   // Forward native Rust XInput events into unified dispatcher
   useEffect(() => {
     if (!lastNativeAction) return;
-    dispatchAction(lastNativeAction.action, 'gamepad');
-  }, [lastNativeAction, dispatchAction]);
+    dispatchRef.current(lastNativeAction.action, 'gamepad');
+  }, [lastNativeAction]);
 
   // Browser W3C Gamepad API poller (DualSense/DirectInput/Switch Pro & automated tests)
   const pollerRef = useRef<BrowserGamepadPoller | null>(null);
   useEffect(() => {
     const poller = new BrowserGamepadPoller(() => configRef.current, {
       onDevicesChanged: setBrowserGamepads,
-      onAction: (evt) => dispatchAction(evt.action, 'gamepad'),
+      onAction: (evt) => dispatchRef.current(evt.action, 'gamepad'),
     });
-    poller.setSuspended(suspended);
     pollerRef.current = poller;
     return poller.start();
-  }, [dispatchAction, suspended]);
+  }, []);
 
   useEffect(() => {
     pollerRef.current?.setSuspended(suspended);

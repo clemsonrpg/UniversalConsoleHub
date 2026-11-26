@@ -1,6 +1,7 @@
 import type { ConsoleRecord } from '../types/domain';
 import { formatIntegrationStage } from '../utils/formatters';
 import { CapabilityBadge } from './CapabilityBadge';
+import { ConsoleArtwork } from './ConsoleArtwork';
 import styles from './ConsoleCard.module.css';
 
 export interface ConsoleCardProps {
@@ -10,25 +11,6 @@ export interface ConsoleCardProps {
   gamesCount?: number;
   lastActivityAt?: string | null;
   onSelect: (slug: string) => void;
-}
-
-function platformAccentClass(slug: string): string {
-  if (slug.startsWith('ps')) return styles.accentSony ?? '';
-  if (slug.startsWith('xbox')) return styles.accentXbox ?? '';
-  if (slug === 'wii' || slug === 'gamecube') return styles.accentNintendo ?? '';
-  return '';
-}
-
-function platformShortCode(slug: string): string {
-  const map: Record<string, string> = {
-    ps3: 'PS3',
-    ps2: 'PS2',
-    ps4: 'PS4',
-    wii: 'WII',
-    xbox: 'XBX',
-    xbox360: '360',
-  };
-  return map[slug] ?? slug.slice(0, 3).toUpperCase();
 }
 
 export function ConsoleCard({
@@ -47,63 +29,58 @@ export function ConsoleCard({
     <button
       type="button"
       className={styles.card}
+      data-focus-card="true"
       data-focus-id={`console-card-${consoleRecord.slug}`}
       onClick={() => onSelect(consoleRecord.slug)}
       aria-label={`Abrir detalhes de ${consoleRecord.name}`}
     >
-      <span
-        className={`${styles.accentStrip} ${platformAccentClass(consoleRecord.slug)}`}
-        aria-hidden="true"
-      />
-      <div className={styles.top}>
-        <div className={styles.identity}>
-          <span className={styles.monogram} aria-hidden="true">
-            {platformShortCode(consoleRecord.slug)}
+      <div className={styles.artBanner}>
+        <ConsoleArtwork slug={consoleRecord.slug} variant="card" showWordmark />
+        <div className={styles.artScrim} aria-hidden="true" />
+        <div className={styles.bannerBadges}>
+          <span className={`${styles.phaseTag} ${emulatorConfigured ? styles.configuredTag : ''}`}>
+            {emulatorConfigured
+              ? `${emulatorName ?? 'Emulador'} pronto`
+              : formatIntegrationStage(consoleRecord.phaseStatus)}
           </span>
+          <span className={styles.phaseTag}>
+            {gamesCount} {gamesCount === 1 ? 'jogo' : 'jogos'}
+          </span>
+        </div>
+      </div>
+
+      <div className={styles.body}>
+        <div className={styles.headerRow}>
           <div>
             <h3 className={styles.name}>{consoleRecord.name}</h3>
             <div className={styles.meta}>
-              {consoleRecord.manufacturer} · Geração {consoleRecord.generation} ·{' '}
-              {consoleRecord.releaseYear}
+              {consoleRecord.manufacturer} · {consoleRecord.releaseYear}
               {emulatorName ? ` · ${emulatorName}` : ''}
             </div>
           </div>
         </div>
-        <span className={styles.phaseTag}>
-          {formatIntegrationStage(consoleRecord.phaseStatus)}
-        </span>
-      </div>
 
-      <div className={styles.statsRow}>
-        <div className={styles.statItem}>
-          <span>Jogos detectados</span>
-          <span className={styles.statValue}>{gamesCount}</span>
+        <div className={styles.statsRow}>
+          <div className={styles.statItem}>
+            <span>Ambiente</span>
+            <span className={styles.statValue}>
+              {supportsAuthentic ? 'Sistema Original + Direto' : 'Ambiente Integrado'}
+            </span>
+          </div>
+          <div className={styles.statItem}>
+            <span>Última atividade</span>
+            <span className={styles.statValue}>{lastActivityAt ?? 'Sem sessões ainda'}</span>
+          </div>
         </div>
-        <div className={styles.statItem}>
-          <span>Ambiente</span>
-          <span className={styles.statValue}>
-            {supportsAuthentic ? 'Sistema Original + Jogo Direto' : 'Ambiente Integrado do Hub'}
-          </span>
-        </div>
-        <div className={styles.statItem}>
-          <span>Emulador</span>
-          <span className={styles.statValue}>
-            {emulatorConfigured ? 'Configurado' : 'Aguardando executável'}
-          </span>
-        </div>
-        <div className={styles.statItem}>
-          <span>Última atividade</span>
-          <span className={styles.statValue}>{lastActivityAt ?? 'Sem sessões ainda'}</span>
-        </div>
-      </div>
 
-      <div className={styles.badges}>
-        {consoleRecord.capabilities.supportedStates.map((state) => (
-          <CapabilityBadge key={state} state={state} />
-        ))}
-      </div>
+        <div className={styles.badges}>
+          {consoleRecord.capabilities.supportedStates.map((state) => (
+            <CapabilityBadge key={state} state={state} />
+          ))}
+        </div>
 
-      <p className={styles.notes}>{consoleRecord.notes}</p>
+        <p className={styles.notes}>{consoleRecord.notes}</p>
+      </div>
     </button>
   );
 }

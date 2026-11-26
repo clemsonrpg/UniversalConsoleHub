@@ -322,11 +322,11 @@ test('Phase 2 UI flows: independent PS3/PS4 environments, scanner, GameDetails, 
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Visão Geral do Hub' })).toBeVisible();
 
-  // Verify sticky sidebar CSS on desktop viewport
-  const railPosition = await page
-    .locator('aside[aria-label="Navegação principal do Hub"]')
+  // Verify sticky top cinema HUD navigation on desktop viewport (no heavy admin sidebar)
+  const navPosition = await page
+    .locator('[aria-label="Navegação principal do Hub"]')
     .evaluate((el) => getComputedStyle(el).position);
-  expect(railPosition).toBe('sticky');
+  expect(navPosition).toBe('sticky');
 
   // 1. Enter PlayStation 3 independent environment, add scan path, scan, open GameDetailsPage
   await page.getByRole('button', { name: 'Entrar no PlayStation 3' }).click();

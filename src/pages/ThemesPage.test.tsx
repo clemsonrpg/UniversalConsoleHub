@@ -84,7 +84,7 @@ describe('ThemesPage (Playnite-inspired Theme Manager)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Cancelar Prévia/i }));
     await waitFor(() => {
       expect(document.documentElement.dataset.themeId).toBe('universal-modern');
-      expect(document.documentElement.dataset.themeShell).toBe('sidebar');
+      expect(document.documentElement.dataset.themeShell).toBe('cinema_hud');
     });
 
     // Apply XMB Inspired and customize horizon preset

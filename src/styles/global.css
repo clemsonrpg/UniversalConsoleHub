@@ -81,6 +81,18 @@ pre {
   font-family: var(--font-mono);
 }
 
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Subtle procedural XMB-inspired ambient wave backdrop (zero proprietary assets) */
 @keyframes uchWaveDrift {
   0% {

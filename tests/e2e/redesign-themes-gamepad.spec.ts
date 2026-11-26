@@ -490,19 +490,19 @@ test('switches all 4 distinct theme shells, previews/cancels, imports/removes lo
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Visão Geral do Hub' })).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('data-theme-id', 'universal-modern');
-  await expect(page.locator('html')).toHaveAttribute('data-theme-shell', 'sidebar');
+  await expect(page.locator('html')).toHaveAttribute('data-theme-shell', 'cinema_hud');
 
-  // Open Theme Manager via sidebar
+  // Open Theme Manager via top HUD icon
   await page.getByRole('button', { name: 'Temas', exact: true }).first().click();
   await expect(page.getByRole('heading', { name: 'Gerenciador de Temas' })).toBeVisible();
 
-  // Preview XMB Inspired -> shell changes to xmb_crossbar, then cancel reverts to sidebar
+  // Preview XMB Inspired -> shell changes to xmb_crossbar, then cancel reverts to cinema_hud
   const xmbCard = page.locator('[data-theme-card="xmb-inspired"]');
   await xmbCard.getByRole('button', { name: 'Pré-visualizar' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme-shell', 'xmb_crossbar');
   await expect(page.getByText(/Modo Prévia Ativo/i)).toBeVisible();
   await page.getByRole('button', { name: 'Cancelar Prévia' }).first().click();
-  await expect(page.locator('html')).toHaveAttribute('data-theme-shell', 'sidebar');
+  await expect(page.locator('html')).toHaveAttribute('data-theme-shell', 'cinema_hud');
 
   // Apply Minimal -> shell switches to minimal_dock
   const minimalCard = page.locator('[data-theme-card="minimal"]');
@@ -616,7 +616,7 @@ test('supports keyboard + simulated gamepad hot-plug, dynamic PlayStation/Xbox g
     'XBOX'
   );
 
-  // 5. Switch section using RB (button index 5) from Home -> Consoles -> Library
+  // 5. Switch section using RB (button index 5) from Home -> Consoles -> Library (clean single taps)
   await page.evaluate(() => {
     const sim = (
       window as unknown as {
@@ -624,17 +624,10 @@ test('supports keyboard + simulated gamepad hot-plug, dynamic PlayStation/Xbox g
       }
     ).__SIM_GAMEPAD__;
     sim.setButton(0, 5, true);
+    window.setTimeout(() => sim.setButton(0, 5, false), 70);
   });
   await expect(page.getByRole('heading', { name: 'Coleção de Consoles' })).toBeVisible();
-  await page.evaluate(() => {
-    const sim = (
-      window as unknown as {
-        __SIM_GAMEPAD__: { setButton: (s: number, b: number, p: boolean) => void };
-      }
-    ).__SIM_GAMEPAD__;
-    sim.setButton(0, 5, false);
-  });
-  await page.waitForTimeout(80);
+  await page.waitForTimeout(140);
   await page.evaluate(() => {
     const sim = (
       window as unknown as {
@@ -642,21 +635,21 @@ test('supports keyboard + simulated gamepad hot-plug, dynamic PlayStation/Xbox g
       }
     ).__SIM_GAMEPAD__;
     sim.setButton(0, 5, true);
+    window.setTimeout(() => sim.setButton(0, 5, false), 70);
   });
   await expect(page.getByRole('heading', { name: 'Biblioteca Universal' })).toBeVisible();
-  await page.evaluate(() => {
-    const sim = (
-      window as unknown as {
-        __SIM_GAMEPAD__: { setButton: (s: number, b: number, p: boolean) => void };
-      }
-    ).__SIM_GAMEPAD__;
-    sim.setButton(0, 5, false);
-  });
   await expect(page.getByText('Jogos Descobertos (32)')).toBeVisible();
 
-  // 6. Toggle Grid -> List -> Open GameDetails -> Launch game -> Active Session Banner appears -> Stop
+  // 6. Verify Library contextual spotlight reacts to focusing a second game, toggle Grid -> List -> Open GameDetails -> Launch game
+  await page.locator('[data-focus-card="true"]', { hasText: 'Metal Gear Solid 4' }).hover();
+  await expect(
+    page
+      .locator('section[aria-label="Destaque da seleção da biblioteca"]')
+      .getByRole('heading', { name: 'Metal Gear Solid 4' })
+  ).toBeVisible();
+
   await page.getByRole('button', { name: 'Lista', exact: true }).click();
-  await page.getByRole('button', { name: 'Detalhes' }).first().click();
+  await page.getByRole('button', { name: 'Detalhes', exact: true }).first().click();
   await expect(page.getByRole('heading', { name: "Demon's Souls" })).toBeVisible();
   await page.getByRole('button', { name: /Jogar/i }).first().click();
   await expect(page.getByRole('status', { name: 'Sessão ativa do emulador' })).toBeVisible();
@@ -664,7 +657,16 @@ test('supports keyboard + simulated gamepad hot-plug, dynamic PlayStation/Xbox g
   await page.getByRole('button', { name: 'Encerrar Sessão' }).click();
   await expect(page.getByRole('status', { name: 'Sessão ativa do emulador' })).toHaveCount(0);
 
-  // 7. Verify PS3 Console Profile still renders with zero regressions
+  // 7. Verify interactive ControllerActionBar buttons genuinely execute actions
+  await page
+    .locator('footer[aria-label="Atalhos de controle e teclado"]')
+    .getByRole('button', { name: /Menu Rápido/i })
+    .click();
+  await expect(page.getByRole('dialog', { name: 'Menu Rápido do Hub' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Menu Rápido do Hub' })).toHaveCount(0);
+
+  // 8. Verify PS3 Console Profile still renders with zero regressions
   await page.getByRole('button', { name: 'Consoles', exact: true }).click();
   await page.getByRole('button', { name: 'Abrir detalhes de PlayStation 3' }).click();
   await expect(page.getByRole('heading', { name: 'PlayStation 3', exact: true })).toBeVisible();

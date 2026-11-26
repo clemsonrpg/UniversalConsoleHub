@@ -14,6 +14,7 @@ pub const BUILTIN_THEME_IDS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeShellLayout {
+    CinemaHud,
     Sidebar,
     TopbarBlades,
     MinimalDock,

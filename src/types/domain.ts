@@ -695,7 +695,12 @@ export interface TrophySyncReport {
 
 export type DisplayMode = 'desktop' | 'fullscreen';
 
-export type ThemeShellLayout = 'sidebar' | 'topbar_blades' | 'minimal_dock' | 'xmb_crossbar';
+export type ThemeShellLayout =
+  | 'cinema_hud'
+  | 'sidebar'
+  | 'topbar_blades'
+  | 'minimal_dock'
+  | 'xmb_crossbar';
 export type ThemeLibraryView = 'grid' | 'list';
 export type ThemeCardAspect = 'poster' | 'square' | 'wide';
 export type ThemeDensity = 'comfortable' | 'compact' | 'tv_large';

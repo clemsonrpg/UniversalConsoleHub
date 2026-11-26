@@ -726,6 +726,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
         profileHandle={bootstrap.profile.handle}
         transportKind={client.transportKind}
         showActionBar={bootstrap.settings['ui.show_action_bar'] !== 'false'}
+        fullBleed={!selectedGameDetails && (section === 'home' || section === 'library')}
       >
         <ActiveSessionBanner
           session={activeSession}
