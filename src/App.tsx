@@ -92,7 +92,10 @@ export function App() {
     useState<ConsoleProfileOverviewDto | null>(null);
   const [xbox360Diagnostics, setXbox360Diagnostics] =
     useState<Xbox360DashboardDiagnostics | null>(null);
-  const [sessionDiagnosticBanner, setSessionDiagnosticBanner] = useState<string | null>(null);
+  const [sessionDiagnosticBanner, setSessionDiagnosticBanner] = useState<{
+    consoleSlug: string;
+    text: string;
+  } | null>(null);
   const [statsOverview, setStatsOverview] = useState<StatisticsOverview | null>(null);
   const [activityItems, setActivityItems] = useState<ActivityEntryDto[]>([]);
   const [backups, setBackups] = useState<BackupFileEntry[]>([]);
@@ -321,11 +324,16 @@ export function App() {
         setSessionGuideOverlayOpen(false);
         setActiveSession(IDLE_SESSION);
         if (
+          payload.exitStatus === 'non_zero_exit' ||
           payload.exitStatus === 'crashed' ||
           payload.diagnostic.includes('CRASH DUMP') ||
-          payload.diagnostic.includes('Access violation')
+          payload.diagnostic.includes('Access violation') ||
+          payload.diagnostic.includes('xenia.log:')
         ) {
-          setSessionDiagnosticBanner(payload.diagnostic);
+          setSessionDiagnosticBanner({
+            consoleSlug: payload.consoleSlug,
+            text: payload.diagnostic,
+          });
         }
         void refreshBootstrap();
         void refreshActiveConsoleEnv();
@@ -857,7 +865,7 @@ interface AppThemedWorkspaceProps {
   xbox360Diagnostics: Xbox360DashboardDiagnostics | null;
   activeSessionConsoleProfile: ConsoleProfileOverviewDto | null;
   sessionGuideOverlayOpen: boolean;
-  sessionDiagnosticBanner: string | null;
+  sessionDiagnosticBanner: { consoleSlug: string; text: string } | null;
   onDismissSessionDiagnostic: () => void;
   effectiveTrophyOverview: TrophyCenterOverviewDto;
   recentUnlockedToast: NewlyUnlockedTrophy[];
@@ -1064,18 +1072,22 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             }}
           >
             <div>
-              <strong>Diagnóstico da última sessão do emulador:</strong> {sessionDiagnosticBanner}
+              <strong>Diagnóstico da última sessão do emulador:</strong>{' '}
+              {sessionDiagnosticBanner.text}
             </div>
             <div className={pageStyles.actionsRow}>
               <button
                 type="button"
                 className={pageStyles.btnSecondary}
                 onClick={() => {
+                  const targetSlug = sessionDiagnosticBanner.consoleSlug;
                   onDismissSessionDiagnostic();
-                  onOpenConsoleEnvironment('xbox360');
+                  onOpenConsoleEnvironment(targetSlug);
                 }}
               >
-                Abrir Auditoria Xbox 360
+                {sessionDiagnosticBanner.consoleSlug === 'xbox360'
+                  ? 'Abrir Auditoria Xbox 360'
+                  : 'Abrir Ambiente do Console'}
               </button>
               <button
                 type="button"

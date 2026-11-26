@@ -6,12 +6,13 @@ pub mod ipc;
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tracing::{info, warn};
 
 use crate::adapters::registry::AdapterRegistry;
 use crate::application::live_session_orchestrator::TauriSessionEventSink;
 use crate::application::services::AppServices;
+use crate::domain::console_profile::SyncTrigger;
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::system::logging::init_logging;
 use crate::infrastructure::system::window_manager::TauriWindowManager;
@@ -59,6 +60,30 @@ pub fn run() {
                 Err(err) => {
                     warn!(error = %err, "failed to reconcile orphaned sessions on startup");
                 }
+            }
+
+            // Refresh configured console profiles (Gamertag, STFS Gamerpics, firmware versions)
+            // in a background thread on startup without delaying initial UI paint.
+            let sync_svc = services.console_profile_sync_service().clone();
+            let configured_slugs: Vec<String> = services
+                .repos
+                .list_emulators()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.executable_path.is_some())
+                .map(|e| e.console_slug)
+                .collect();
+            let startup_handle = app.handle().clone();
+            if !configured_slugs.is_empty() {
+                std::thread::spawn(move || {
+                    for slug in configured_slugs {
+                        if let Ok(report) =
+                            sync_svc.sync_console_profile(&slug, SyncTrigger::EmulatorConfigured)
+                        {
+                            let _ = startup_handle.emit("profile:synced", &report);
+                        }
+                    }
+                });
             }
 
             app.manage(services);

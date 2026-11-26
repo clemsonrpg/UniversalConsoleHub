@@ -77,7 +77,9 @@ export function resolveCoverAssetUrl(coverPath: string | null): string | null {
     return coverPath;
   }
   if (isTauriDesktopRuntime()) {
-    return convertFileSrc(coverPath);
+    // Strip Windows extended-length canonical prefix (`\\?\`) so Tauri's assetProtocol scope matches reliably.
+    const normalized = coverPath.startsWith('\\\\?\\') ? coverPath.slice(4) : coverPath;
+    return convertFileSrc(normalized);
   }
   return null;
 }

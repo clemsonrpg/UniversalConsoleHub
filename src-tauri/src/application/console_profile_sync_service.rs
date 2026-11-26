@@ -417,7 +417,31 @@ impl ConsoleProfileSyncService {
         let console = self.repos.get_console_by_slug(console_slug)?;
         let environment_mode = ConsoleEnvironmentMode::from_capabilities(&console.capabilities);
         let active_profile = self.repos.get_active_profile()?;
-        let profile = self.profile_repo.get_console_profile(console_slug)?;
+        let mut profile = self.profile_repo.get_console_profile(console_slug)?;
+        if let Some(rec) = profile.as_mut() {
+            if let Ok(mut meta_val) =
+                serde_json::from_str::<serde_json::Value>(&rec.native_metadata_json)
+            {
+                if let Some(avatars_obj) = meta_val
+                    .get_mut("localUserAvatars")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    let mut sanitized = serde_json::Map::new();
+                    for (k, v) in avatars_obj.iter() {
+                        if let Some(raw_path) = v.as_str() {
+                            if let Some(safe) = CoverCache::sanitize_cover_for_frontend(
+                                Some(raw_path),
+                                &self.cover_cache_dir,
+                            ) {
+                                sanitized.insert(k.clone(), serde_json::Value::String(safe));
+                            }
+                        }
+                    }
+                    *avatars_obj = sanitized;
+                    rec.native_metadata_json = meta_val.to_string();
+                }
+            }
+        }
         let local_users = self.profile_repo.list_local_users(console_slug)?;
         let console_games = self.env_repo.list_games_for_console(
             &active_profile.id,

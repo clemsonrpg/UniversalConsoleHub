@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,6 +130,8 @@ pub struct TauriWindowManager {
     app_handle: AppHandle,
     window_label: String,
     was_fullscreen: Arc<AtomicBool>,
+    in_session_fullscreen_override: Arc<AtomicBool>,
+    session_generation: Arc<AtomicU64>,
 }
 
 impl TauriWindowManager {
@@ -138,18 +140,27 @@ impl TauriWindowManager {
             app_handle,
             window_label: "main".to_string(),
             was_fullscreen: Arc::new(AtomicBool::new(false)),
+            in_session_fullscreen_override: Arc::new(AtomicBool::new(false)),
+            session_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl WindowLifecycleHook for TauriWindowManager {
     fn on_emulator_launched(&self) -> Result<(), DomainError> {
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
             let currently_fs = window.is_fullscreen().unwrap_or(false);
-            self.was_fullscreen.store(currently_fs, Ordering::SeqCst);
+            // Preserve the original user Desktop/Fullscreen preference across back-to-back
+            // Game <-> Dashboard transitions when the previous session hasn't restored yet.
+            if !self.in_session_fullscreen_override.load(Ordering::SeqCst) {
+                self.was_fullscreen.store(currently_fs, Ordering::SeqCst);
+            }
             // Keep Hub covering the entire monitor with our dark Console Boot Curtain instead of
             // minimizing to the Windows Desktop — zero desktop or taskbar flash!
             if !currently_fs {
+                self.in_session_fullscreen_override
+                    .store(true, Ordering::SeqCst);
                 let _ = window.set_fullscreen(true);
             }
             let _ = window.unminimize();
@@ -204,6 +215,7 @@ impl WindowLifecycleHook for TauriWindowManager {
 
     fn on_emulator_exited(&self) -> Result<(), DomainError> {
         let restore_desktop = !self.was_fullscreen.load(Ordering::SeqCst);
+        let expected_gen = self.session_generation.load(Ordering::SeqCst);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
             let _ = window.unminimize();
             let _ = window.show();
@@ -216,17 +228,27 @@ impl WindowLifecycleHook for TauriWindowManager {
             })?;
 
             // If user started in Desktop windowed mode, keep the dark return curtain full-screen
-            // briefly while the UI settles, then cleanly restore windowed Desktop mode.
+            // briefly while the UI settles, then cleanly restore windowed Desktop mode ONLY if no
+            // new session (e.g. Game <-> Dashboard switch) has started in the meantime.
             if restore_desktop {
                 let app_handle = self.app_handle.clone();
                 let label = self.window_label.clone();
+                let gen_counter = self.session_generation.clone();
+                let fs_override = self.in_session_fullscreen_override.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(420));
+                    if gen_counter.load(Ordering::SeqCst) != expected_gen {
+                        return;
+                    }
+                    fs_override.store(false, Ordering::SeqCst);
                     if let Some(win) = app_handle.get_webview_window(&label) {
                         let _ = win.set_fullscreen(false);
                         let _ = win.set_focus();
                     }
                 });
+            } else {
+                self.in_session_fullscreen_override
+                    .store(false, Ordering::SeqCst);
             }
         }
         Ok(())

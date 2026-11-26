@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DesktopRuntimeRequiredError,
   HubApiClient,
+  resolveCoverAssetUrl,
   resolveHubTransport,
   type HubTransport,
 } from './tauriClient';
@@ -138,5 +139,31 @@ describe('tauriClient transport resolution and typed dispatch', () => {
     expect(invokeMock).toHaveBeenCalledWith('get_trophy_center_overview', { consoleSlug: 'ps3' });
     expect(invokeMock).toHaveBeenCalledWith('get_trophy_center_overview', { consoleSlug: null });
     expect(invokeMock).toHaveBeenCalledWith('list_game_trophies', { gameId: 'game-ps3-1' });
+  });
+
+  it('dispatches Phase 5.2 Xbox 360 diagnostics, config preset, and session switching commands & normalizes Windows extended cover paths', async () => {
+    const invokeMock = vi.fn().mockResolvedValue({ ok: true });
+    const client = new HubApiClient({ kind: 'injected_test', invoke: invokeMock });
+
+    await client.getXbox360DashboardDiagnostics();
+    await client.applyXeniaDashboardConfig(false, true);
+    await client.toggleSessionGuideOverlay();
+    await client.switchSessionToGame('game-360-1');
+    await client.switchSessionToSystem('xbox360');
+
+    expect(invokeMock).toHaveBeenCalledWith('get_xbox360_dashboard_diagnostics');
+    expect(invokeMock).toHaveBeenCalledWith('apply_xenia_dashboard_config', {
+      disableProtectZero: false,
+      enableAvatars: true,
+    });
+    expect(invokeMock).toHaveBeenCalledWith('toggle_session_guide_overlay');
+    expect(invokeMock).toHaveBeenCalledWith('switch_session_to_game', { gameId: 'game-360-1' });
+    expect(invokeMock).toHaveBeenCalledWith('switch_session_to_system', {
+      consoleSlug: 'xbox360',
+    });
+
+    // Outside Tauri runtime, raw local paths stay blocked while data/http URLs pass cleanly
+    expect(resolveCoverAssetUrl('\\\\?\\C:\\Users\\test\\cover.png')).toBeNull();
+    expect(resolveCoverAssetUrl('data:image/png;base64,AAA=')).toBe('data:image/png;base64,AAA=');
   });
 });
