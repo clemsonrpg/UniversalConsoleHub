@@ -12,6 +12,7 @@ export interface LibraryPageProps {
   consoles: ConsoleRecord[];
   games: GameRecord[];
   rpcs3Ready?: boolean;
+  readyConsoleSlugs?: ReadonlySet<string>;
   defaultView?: 'grid' | 'list';
   activeSession?: ActiveSessionSnapshot | null;
   onToggleFavorite: (gameId: string) => Promise<void>;
@@ -235,6 +236,7 @@ export function LibraryPage({
   consoles,
   games,
   rpcs3Ready = false,
+  readyConsoleSlugs,
   defaultView = 'grid',
   activeSession,
   onToggleFavorite,
@@ -254,6 +256,11 @@ export function LibraryPage({
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
+  const effectiveReadySlugs = useMemo(() => {
+    const next = new Set<string>(readyConsoleSlugs ?? []);
+    if (rpcs3Ready) next.add('ps3');
+    return next;
+  }, [readyConsoleSlugs, rpcs3Ready]);
 
   const favoritesCount = useMemo(() => games.filter((g) => g.isFavorite).length, [games]);
   const countsByConsole = useMemo(() => {
@@ -315,8 +322,7 @@ export function LibraryPage({
   const activeVisual = getPlatformVisualMeta(activeGame?.consoleSlug ?? 'ps3');
   const activeCanPlay = Boolean(
     activeGame &&
-      activeGame.consoleSlug === 'ps3' &&
-      rpcs3Ready &&
+      effectiveReadySlugs.has(activeGame.consoleSlug) &&
       activeGame.installState !== 'missing_files' &&
       onLaunchGame
   );
@@ -637,9 +643,8 @@ export function LibraryPage({
         ) : viewMode === 'grid' ? (
           <div className={libStyles.coverGrid}>
             {filteredGames.map((g) => {
-              const canPlayPs3 =
-                g.consoleSlug === 'ps3' &&
-                rpcs3Ready &&
+              const canPlayGame =
+                effectiveReadySlugs.has(g.consoleSlug) &&
                 g.installState !== 'missing_files' &&
                 Boolean(onLaunchGame);
               return (
@@ -648,7 +653,7 @@ export function LibraryPage({
                   game={g}
                   viewMode="grid"
                   selected={activeGame?.id === g.id}
-                  canPlayPs3={canPlayPs3}
+                  canPlayPs3={canPlayGame}
                   sessionBusy={sessionBusy}
                   launching={launchingId === g.id}
                   onSelectSpotlight={setSelectedGameId}
@@ -662,9 +667,8 @@ export function LibraryPage({
         ) : (
           <ul className={libStyles.visualList}>
             {filteredGames.map((g) => {
-              const canPlayPs3 =
-                g.consoleSlug === 'ps3' &&
-                rpcs3Ready &&
+              const canPlayGame =
+                effectiveReadySlugs.has(g.consoleSlug) &&
                 g.installState !== 'missing_files' &&
                 Boolean(onLaunchGame);
               return (
@@ -673,7 +677,7 @@ export function LibraryPage({
                   game={g}
                   viewMode="list"
                   selected={activeGame?.id === g.id}
-                  canPlayPs3={canPlayPs3}
+                  canPlayPs3={canPlayGame}
                   sessionBusy={sessionBusy}
                   launching={launchingId === g.id}
                   onSelectSpotlight={setSelectedGameId}

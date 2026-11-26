@@ -23,6 +23,7 @@ export interface GameDetailsPageProps {
   details: GameDetailsDto;
   trophies?: DetailedTrophyRow[];
   canLaunch?: boolean;
+  emulatorName?: string;
   activeSession?: ActiveSessionSnapshot | null;
   onBack: () => void;
   onToggleFavorite: (gameId: string) => Promise<void>;
@@ -35,6 +36,7 @@ export function GameDetailsPage({
   details,
   trophies = [],
   canLaunch = false,
+  emulatorName,
   activeSession,
   onBack,
   onToggleFavorite,
@@ -57,7 +59,14 @@ export function GameDetailsPage({
   const coverUrl = resolveCoverAssetUrl(game.coverPath);
   const isMissing = game.installState === 'missing_files';
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
-  const playableNow = game.consoleSlug === 'ps3' && canLaunch && !isMissing && Boolean(onLaunchGame);
+  const playableNow = canLaunch && !isMissing && Boolean(onLaunchGame);
+  const resolvedEmulatorName =
+    emulatorName ??
+    (game.consoleSlug === 'ps3'
+      ? 'RPCS3'
+      : game.consoleSlug === 'xbox360'
+        ? 'Xenia Canary'
+        : game.consoleSlug.toUpperCase());
   const unlockedTrophiesCount = trophies.filter((t) => t.isUnlocked).length;
 
   const handleLaunchNow = async (versionId?: string | null) => {
@@ -68,7 +77,7 @@ export function GameDetailsPage({
       await onLaunchGame(game.id, versionId ?? null);
       setFeedback({
         kind: 'ok',
-        text: `Inicializando '${game.title}' via RPCS3 com monitoramento de sessão ativo.`,
+        text: `Inicializando '${game.title}' via ${resolvedEmulatorName} com monitoramento de sessão ativo.`,
       });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });

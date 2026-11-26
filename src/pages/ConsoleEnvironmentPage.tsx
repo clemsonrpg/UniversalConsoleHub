@@ -128,12 +128,24 @@ export function ConsoleEnvironmentPage({
 
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
   const isPs3Playable = consoleRecord.slug === 'ps3';
-  const rpcs3Configured = Boolean(rpcs3Inspection?.configured && rpcs3Inspection.installation?.isValid);
-  const ps3XmbReady = Boolean(
-    isPs3Playable &&
-      rpcs3Inspection?.readiness?.systemFilesPresent &&
-      rpcs3Inspection?.readiness?.commandBuildable
+  const isXbox360 = consoleRecord.slug === 'xbox360';
+  const isConsoleLive =
+    isPs3Playable ||
+    isXbox360 ||
+    emulator?.integrationPhase === 'phase_3_playable' ||
+    emulator?.integrationPhase === 'phase_5_live';
+  const activeInspection = environment.emulatorInspection ?? rpcs3Inspection;
+  const emulatorDisplayName = emulator?.name ?? (isPs3Playable ? 'RPCS3' : consoleRecord.name);
+  const emulatorConfigured = Boolean(
+    (activeInspection?.configured && activeInspection.installation?.isValid) ||
+      (emulator?.executablePath && consoleProfile?.emulatorStatus.value === 'available')
   );
+  const systemBootReady = Boolean(
+    isConsoleLive &&
+      activeInspection?.readiness?.systemFilesPresent &&
+      activeInspection?.readiness?.commandBuildable
+  );
+  const ps3XmbReady = Boolean(isPs3Playable && systemBootReady);
 
   const filteredGames = games.filter((g) => {
     const q = search.trim().toLowerCase();
@@ -165,7 +177,9 @@ export function ConsoleEnvironmentPage({
       await onLaunchSystem(consoleRecord.slug);
       setFeedback({
         kind: 'ok',
-        text: 'RPCS3 iniciado em modo PS3 XMB (vsh.self). O Hub restaurará o foco automaticamente ao encerrar.',
+        text: isXbox360
+          ? `${emulatorDisplayName} iniciado em modo Dashboard Parcial (dash.xex). O Hub restaurará o foco automaticamente ao encerrar.`
+          : `${emulatorDisplayName} iniciado em modo PS3 XMB (vsh.self). O Hub restaurará o foco automaticamente ao encerrar.`,
       });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
@@ -182,7 +196,7 @@ export function ConsoleEnvironmentPage({
       await onLaunchGame(gameId, null);
       setFeedback({
         kind: 'ok',
-        text: `Executando '${title}' via RPCS3 com monitoramento de sessão ativo.`,
+        text: `Executando '${title}' via ${emulatorDisplayName} com monitoramento de sessão ativo.`,
       });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
@@ -197,7 +211,8 @@ export function ConsoleEnvironmentPage({
     setBusy(true);
     try {
       const ver =
-        rpcs3Inspection?.installation?.detectedVersion ?? emulator.detectedVersion ?? 'unknown';
+        activeInspection?.installation?.detectedVersion ?? emulator.detectedVersion ?? 'unknown';
+      const dashLabel = isXbox360 ? 'Dashboard Parcial Xbox 360 (dash.xex)' : 'PS3 XMB original';
       await onRecordVerification({
         consoleSlug: consoleRecord.slug,
         emulatorSlug: emulator.slug,
@@ -207,15 +222,15 @@ export function ConsoleEnvironmentPage({
         status,
         evidenceNotes:
           status === 'runtime_confirmed'
-            ? 'PS3 XMB original confirmado manualmente em execução pelo usuário.'
-            : 'Falha reportada pelo usuário durante tentativa de boot do PS3 XMB.',
+            ? `${dashLabel} confirmado manualmente em execução pelo usuário.`
+            : `Falha reportada pelo usuário durante tentativa de boot de ${dashLabel}.`,
       });
       setFeedback({
         kind: 'ok',
         text:
           status === 'runtime_confirmed'
-            ? 'Verificação runtime do PS3 XMB registrada com sucesso.'
-            : 'Falha de verificação runtime do PS3 XMB registrada.',
+            ? `Verificação runtime de ${dashLabel} registrada com sucesso.`
+            : `Falha de verificação runtime de ${dashLabel} registrada.`,
       });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
@@ -337,6 +352,18 @@ export function ConsoleEnvironmentPage({
               >
                 <Tv size={14} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
                 Iniciar PS3 XMB
+              </button>
+            ) : null}
+            {isXbox360 && systemBootReady && onLaunchSystem ? (
+              <button
+                type="button"
+                className={styles.btnSecondary}
+                disabled={busy || sessionBusy}
+                title="Iniciar Dashboard Parcial (PARTIAL_DASHBOARD) via dash.xex validado localmente"
+                onClick={() => void handleLaunchSystem()}
+              >
+                <Tv size={14} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
+                Dashboard Parcial (dash.xex)
               </button>
             ) : null}
             {onSyncProfile ? (
@@ -737,7 +764,7 @@ export function ConsoleEnvironmentPage({
                 const coverUrl = resolveCoverAssetUrl(game.coverPath);
                 const isMissing = game.installState === 'missing_files';
                 const canLaunchTitle =
-                  isPs3Playable && rpcs3Configured && !isMissing && Boolean(onLaunchGame);
+                  isConsoleLive && emulatorConfigured && !isMissing && Boolean(onLaunchGame);
                 return (
                   <article key={game.id} className={envStyles.gameCard}>
                     <div className={envStyles.coverSlot}>
@@ -813,7 +840,9 @@ export function ConsoleEnvironmentPage({
           <p className={styles.muted}>
             {isPs3Playable
               ? 'O scanner PS3 lê metadados reais do cabeçalho binário PARAM.SFO ao lado de USRDIR/EBOOT.BIN e importa automaticamente ícones nativos ICON0.PNG via cache seguro.'
-              : 'O scanner identifica arquivos compatíveis com este console e deduplica entradas existentes automaticamente.'}
+              : isXbox360
+                ? 'O scanner Xbox 360 identifica jogos em pastas extraídas (default.xex / XEX2), imagens .iso/.zar e pacotes GOD/XBLA (STFS), importando títulos reais, Title ID e ícones PNG embutidos.'
+                : 'O scanner identifica arquivos compatíveis com este console e deduplica entradas existentes automaticamente.'}
           </p>
 
           <form onSubmit={handleAddScanPath} className={styles.formGrid}>
@@ -979,7 +1008,8 @@ export function ConsoleEnvironmentPage({
               </table>
             </div>
 
-            {isPs3Playable && rpcs3Configured && onRecordVerification ? (
+            {((isPs3Playable && emulatorConfigured) || (isXbox360 && systemBootReady)) &&
+            onRecordVerification ? (
               <div className={styles.actionsRow} style={{ marginTop: 12 }}>
                 <button
                   type="button"
@@ -987,7 +1017,9 @@ export function ConsoleEnvironmentPage({
                   disabled={busy}
                   onClick={() => void handleRecordXmbVerification('runtime_confirmed')}
                 >
-                  Confirmar XMB em Execução
+                  {isXbox360
+                    ? 'Confirmar dash.xex em Execução'
+                    : 'Confirmar XMB em Execução'}
                 </button>
                 <button
                   type="button"
@@ -995,18 +1027,25 @@ export function ConsoleEnvironmentPage({
                   disabled={busy}
                   onClick={() => void handleRecordXmbVerification('failed')}
                 >
-                  Registrar Falha no XMB
+                  {isXbox360 ? 'Registrar Falha no dash.xex' : 'Registrar Falha no XMB'}
                 </button>
               </div>
             ) : null}
           </section>
 
-          {rpcs3Inspection ? (
+          {activeInspection ? (
             <section className={styles.section}>
-              <h2 className={styles.sectionTitle}>Prontidão RPCS3 (PlayStation 3 · Fase 3)</h2>
-              <p className={styles.muted}>{rpcs3Inspection.diagnostic}</p>
-              {rpcs3Inspection.readiness ? (
-                <ReadinessTracker readiness={rpcs3Inspection.readiness} />
+              <h2 className={styles.sectionTitle}>
+                {isPs3Playable
+                  ? 'Prontidão RPCS3 (PlayStation 3 · Fase 3)'
+                  : `Prontidão ${emulatorDisplayName} (${consoleRecord.name} · Fase 5)`}
+              </h2>
+              <p className={styles.muted}>{activeInspection.diagnostic}</p>
+              {activeInspection.readiness ? (
+                <ReadinessTracker
+                  readiness={activeInspection.readiness}
+                  consoleSlug={consoleRecord.slug}
+                />
               ) : null}
             </section>
           ) : null}

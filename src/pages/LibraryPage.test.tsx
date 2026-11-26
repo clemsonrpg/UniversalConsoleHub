@@ -91,4 +91,60 @@ describe('LibraryPage (automatic discovery only — zero manual registration for
     expect(screen.getByText('Journey')).toBeInTheDocument();
     expect(screen.getByText(/Ausente no disco/i)).toBeInTheDocument();
   });
+
+  it('launches Xbox 360 games directly when xbox360 is included in readyConsoleSlugs', async () => {
+    const onLaunchGame = vi.fn().mockResolvedValue(undefined);
+    const xboxConsoles: ConsoleRecord[] = [
+      {
+        id: 'console-xbox360',
+        slug: 'xbox360',
+        name: 'Xbox 360',
+        manufacturer: 'Microsoft',
+        generation: 7,
+        releaseYear: 2005,
+        phaseStatus: 'phase_5_live',
+        notes: 'Xenia Canary',
+        capabilities: {
+          supportedStates: ['DIRECT_GAME_ONLY', 'PARTIAL_DASHBOARD'],
+          features: [],
+        },
+      },
+    ];
+    const xboxGames: GameRecord[] = [
+      {
+        id: 'game-360-1',
+        consoleId: 'console-xbox360',
+        consoleSlug: 'xbox360',
+        canonicalKey: 'serial:4D5307E6',
+        title: 'Halo 3',
+        description: '',
+        developer: 'Bungie',
+        publisher: 'Microsoft',
+        releaseYear: 2007,
+        genre: 'FPS',
+        coverPath: null,
+        metadataSource: 'xbox360_xex2',
+        installState: 'installed',
+        associatedEmulatorId: 'emu-xenia-canary',
+        totalPlaytimeSeconds: 0,
+        lastPlayedAt: null,
+        completionPercent: 0,
+        isFavorite: false,
+        versionCount: 1,
+      },
+    ];
+
+    render(
+      <LibraryPage
+        consoles={xboxConsoles}
+        games={xboxGames}
+        readyConsoleSlugs={new Set(['xbox360'])}
+        onToggleFavorite={async () => {}}
+        onLaunchGame={onLaunchGame}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Jogar Agora/i }));
+    expect(onLaunchGame).toHaveBeenCalledWith('game-360-1');
+  });
 });

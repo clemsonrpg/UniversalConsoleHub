@@ -401,6 +401,17 @@ export function App() {
       bootstrap.rpcs3Inspection.readiness?.systemFilesPresent &&
       bootstrap.rpcs3Inspection.readiness?.commandBuildable
   );
+  const readyConsoleSlugs = new Set<string>();
+  if (rpcs3Ready) {
+    readyConsoleSlugs.add('ps3');
+  }
+  if (bootstrap.emulatorInspections) {
+    for (const insp of Object.values(bootstrap.emulatorInspections)) {
+      if (insp.configured && insp.installation?.isValid) {
+        readyConsoleSlugs.add(insp.consoleSlug);
+      }
+    }
+  }
 
   const handleUpdateProfile = async (request: UpdateProfileRequest) => {
     await client.updateActiveProfile(request);
@@ -492,6 +503,8 @@ export function App() {
   const handleLaunchConsoleSystem = async (consoleSlug: string) => {
     const consoleName =
       bootstrap.consoles.find((c) => c.slug === consoleSlug)?.name ?? consoleSlug.toUpperCase();
+    const emuSlug =
+      bootstrap.emulators.find((e) => e.consoleSlug === consoleSlug)?.slug ?? null;
     setSessionHandoffComplete(false);
     setActiveSession({
       ...IDLE_SESSION,
@@ -499,7 +512,7 @@ export function App() {
       target: { kind: 'system_boot', consoleSlug },
       consoleSlug,
       gameTitle: consoleName,
-      emulatorSlug: consoleSlug === 'ps3' ? 'rpcs3' : null,
+      emulatorSlug: emuSlug,
     });
     try {
       const snap = await client.launchConsoleSystem(consoleSlug);
@@ -513,20 +526,22 @@ export function App() {
 
   const handleLaunchGame = async (gameId: string, versionId?: string | null) => {
     const game = bootstrap.games.find((g) => g.id === gameId) ?? null;
+    const slug = game?.consoleSlug ?? 'ps3';
+    const emuSlug = bootstrap.emulators.find((e) => e.consoleSlug === slug)?.slug ?? null;
     setSessionHandoffComplete(false);
     setActiveSession({
       ...IDLE_SESSION,
       phase: 'launching',
       target: {
         kind: 'direct_game_boot',
-        consoleSlug: game?.consoleSlug ?? 'ps3',
+        consoleSlug: slug,
         gameId,
         gameVersionId: versionId ?? null,
       },
-      consoleSlug: game?.consoleSlug ?? 'ps3',
+      consoleSlug: slug,
       gameId,
       gameTitle: game?.title ?? 'Iniciando título...',
-      emulatorSlug: game?.consoleSlug === 'ps3' ? 'rpcs3' : null,
+      emulatorSlug: emuSlug,
     });
     try {
       const snap = await client.launchGame(gameId, versionId ?? null);
@@ -571,6 +586,12 @@ export function App() {
 
   const handleInspectRpcs3 = async () => {
     await client.inspectRpcs3();
+    await refreshBootstrap();
+    await refreshActiveConsoleEnv();
+  };
+
+  const handleInspectEmulator = async (slug: string) => {
+    await client.inspectEmulator(slug);
     await refreshBootstrap();
     await refreshActiveConsoleEnv();
   };
@@ -663,6 +684,7 @@ export function App() {
         installedThemes={installedThemes}
         rpcs3Ready={rpcs3Ready}
         ps3XmbReady={ps3XmbReady}
+        readyConsoleSlugs={readyConsoleSlugs}
         onSelectSection={handleSelectSection}
         onOpenConsoleEnvironment={(slug) => void openConsoleEnvironment(slug)}
         onCloseConsoleEnvironment={() => {
@@ -689,6 +711,7 @@ export function App() {
         onUpdateProfile={handleUpdateProfile}
         onConfigureEmulator={handleConfigureEmulator}
         onInspectRpcs3={handleInspectRpcs3}
+        onInspectEmulator={handleInspectEmulator}
         onRegisterFirmware={handleRegisterFirmware}
         onUpdateSetting={handleUpdateSetting}
         onCreateBackup={handleCreateBackup}
@@ -723,6 +746,7 @@ interface AppThemedWorkspaceProps {
   installedThemes: InstalledThemePackage[];
   rpcs3Ready: boolean;
   ps3XmbReady: boolean;
+  readyConsoleSlugs: ReadonlySet<string>;
   onSelectSection: (section: HubSectionId) => void;
   onOpenConsoleEnvironment: (slug: string) => void;
   onCloseConsoleEnvironment: () => void;
@@ -747,6 +771,7 @@ interface AppThemedWorkspaceProps {
   onUpdateProfile: (req: UpdateProfileRequest) => Promise<void>;
   onConfigureEmulator: (slug: string, exePath: string) => Promise<void>;
   onInspectRpcs3: () => Promise<void>;
+  onInspectEmulator: (slug: string) => Promise<void>;
   onRegisterFirmware: (consoleSlug: string, emuSlug: string, filePath: string) => Promise<void>;
   onUpdateSetting: (key: string, value: string) => Promise<void>;
   onCreateBackup: () => Promise<import('./types/domain').BackupReport>;
@@ -780,6 +805,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     installedThemes,
     rpcs3Ready,
     ps3XmbReady,
+    readyConsoleSlugs,
     onSelectSection,
     onOpenConsoleEnvironment,
     onCloseConsoleEnvironment,
@@ -801,6 +827,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     onUpdateProfile,
     onConfigureEmulator,
     onInspectRpcs3,
+    onInspectEmulator,
     onRegisterFirmware,
     onUpdateSetting,
     onCreateBackup,
@@ -890,7 +917,12 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
           <GameDetailsPage
             details={selectedGameDetails}
             trophies={selectedGameTrophies}
-            canLaunch={selectedGameDetails.game.consoleSlug === 'ps3' && rpcs3Ready}
+            canLaunch={readyConsoleSlugs.has(selectedGameDetails.game.consoleSlug)}
+            emulatorName={
+              bootstrap.emulators.find(
+                (e) => e.consoleSlug === selectedGameDetails.game.consoleSlug
+              )?.name
+            }
             activeSession={activeSession}
             onBack={() => {
               setSelectedGameDetails(null);
@@ -908,6 +940,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             data={bootstrap}
             rpcs3Ready={rpcs3Ready}
             ps3XmbReady={ps3XmbReady}
+            readyConsoleSlugs={readyConsoleSlugs}
             activeSession={activeSession}
             onNavigate={onSelectSection}
             onSelectConsole={onOpenConsoleEnvironment}
@@ -955,6 +988,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             consoles={bootstrap.consoles}
             games={bootstrap.games}
             rpcs3Ready={rpcs3Ready}
+            readyConsoleSlugs={readyConsoleSlugs}
             defaultView={
               bootstrap.settings['ui.library_default_view'] === 'list'
                 ? 'list'
@@ -1003,8 +1037,10 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             emulators={bootstrap.emulators}
             firmwareRecords={bootstrap.firmwareRecords}
             rpcs3Inspection={bootstrap.rpcs3Inspection}
+            emulatorInspections={bootstrap.emulatorInspections}
             onConfigureEmulator={onConfigureEmulator}
             onInspectRpcs3={onInspectRpcs3}
+            onInspectEmulator={onInspectEmulator}
             onRegisterFirmware={onRegisterFirmware}
           />
         ) : null}

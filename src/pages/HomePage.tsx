@@ -18,6 +18,7 @@ export interface HomePageProps {
   data: HubBootstrapDto;
   rpcs3Ready?: boolean;
   ps3XmbReady?: boolean;
+  readyConsoleSlugs?: ReadonlySet<string>;
   activeSession?: ActiveSessionSnapshot | null;
   onNavigate: (section: HubSectionId) => void;
   onSelectConsole: (slug: string) => void;
@@ -30,6 +31,7 @@ export function HomePage({
   data,
   rpcs3Ready = false,
   ps3XmbReady = false,
+  readyConsoleSlugs,
   activeSession,
   onNavigate,
   onSelectConsole,
@@ -38,6 +40,11 @@ export function HomePage({
   onLaunchGame,
 }: HomePageProps) {
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
+  const effectiveReadySlugs = useMemo(() => {
+    const next = new Set<string>(readyConsoleSlugs ?? []);
+    if (rpcs3Ready) next.add('ps3');
+    return next;
+  }, [readyConsoleSlugs, rpcs3Ready]);
 
   // Section B — Continuar jogando: ONLY games with real recorded sessions (`lastPlayedAt !== null`)
   const playedGames = useMemo<GameRecord[]>(() => {
@@ -134,8 +141,7 @@ export function HomePage({
   const heroCoverUrl = heroGame ? resolveCoverAssetUrl(heroGame.coverPath) : null;
   const heroCanPlay = Boolean(
     heroGame &&
-      heroGame.consoleSlug === 'ps3' &&
-      rpcs3Ready &&
+      effectiveReadySlugs.has(heroGame.consoleSlug) &&
       heroGame.installState !== 'missing_files' &&
       onLaunchGame
   );
@@ -294,7 +300,9 @@ export function HomePage({
                 <p className={homeStyles.heroMeta}>
                   {focusedConsole.slug === 'ps3' && rpcs3Ready
                     ? 'Emulador RPCS3 configurado. Acesse o ambiente do console para abrir o XMB original ou sincronizar seus jogos locais.'
-                    : focusedConsole.notes}
+                    : focusedConsole.slug === 'xbox360' && effectiveReadySlugs.has('xbox360')
+                      ? 'Emulador Xenia Canary configurado. Acesse o ambiente do Xbox 360 para escanear jogos (.xex, .iso, .zar, GOD/XBLA) ou jogar diretamente.'
+                      : focusedConsole.notes}
                 </p>
 
                 <div className={homeStyles.heroActions}>
@@ -608,8 +616,7 @@ export function HomePage({
             <div className={homeStyles.posterRail}>
               {playedGames.map((game) => {
                 const canPlay =
-                  game.consoleSlug === 'ps3' &&
-                  rpcs3Ready &&
+                  effectiveReadySlugs.has(game.consoleSlug) &&
                   game.installState !== 'missing_files' &&
                   Boolean(onLaunchGame);
                 return (

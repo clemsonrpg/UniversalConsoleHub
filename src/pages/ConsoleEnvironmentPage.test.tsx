@@ -359,4 +359,139 @@ describe('ConsoleEnvironmentPage (independent console experience)', () => {
     expect(screen.getByText('ClemsonPS3')).toBeInTheDocument();
     expect(screen.getByText(/\(00000001\)/)).toBeInTheDocument();
   });
+
+  it('enables Xbox 360 direct game launch via Xenia Canary, keeps permanent Alternative Mode banner, and exposes optional dash.xex only when validated', async () => {
+    const xbox360Env: ConsoleEnvironmentDto = {
+      console: {
+        id: 'console-xbox360',
+        slug: 'xbox360',
+        name: 'Xbox 360',
+        manufacturer: 'Microsoft',
+        generation: 7,
+        releaseYear: 2005,
+        phaseStatus: 'phase_5_live',
+        notes: 'Xbox 360 via Xenia Canary.',
+        capabilities: {
+          supportedStates: ['DIRECT_GAME_ONLY', 'PARTIAL_DASHBOARD'],
+          features: [],
+        },
+      },
+      emulator: {
+        id: 'emu-xenia-canary',
+        slug: 'xenia-canary',
+        name: 'Xenia Canary',
+        consoleId: 'console-xbox360',
+        consoleSlug: 'xbox360',
+        executablePath: 'D:\\Xenia\\xenia_canary.exe',
+        configPath: null,
+        detectedVersion: 'canary@live1234',
+        integrationPhase: 'phase_5_live',
+        capabilities: {
+          supportedStates: ['DIRECT_GAME_ONLY', 'PARTIAL_DASHBOARD'],
+          features: [],
+        },
+      },
+      environmentMode: 'integrated_alternative_only',
+      games: [
+        {
+          id: 'game-360-1',
+          consoleId: 'console-xbox360',
+          consoleSlug: 'xbox360',
+          canonicalKey: 'serial:4D5307E6',
+          title: 'Halo 3',
+          description: '',
+          developer: 'Bungie',
+          publisher: 'Microsoft',
+          releaseYear: 2007,
+          genre: 'FPS',
+          coverPath: null,
+          metadataSource: 'xbox360_xex2',
+          installState: 'installed',
+          associatedEmulatorId: 'emu-xenia-canary',
+          totalPlaytimeSeconds: 0,
+          lastPlayedAt: null,
+          completionPercent: 0,
+          isFavorite: false,
+          versionCount: 1,
+        },
+      ],
+      scanPaths: [],
+      settings: [],
+      firmwareRecords: [],
+      runtimeVerifications: [],
+      rpcs3Inspection: null,
+      emulatorInspection: {
+        emulatorSlug: 'xenia-canary',
+        consoleSlug: 'xbox360',
+        configured: true,
+        installation: {
+          emulatorSlug: 'xenia-canary',
+          executablePath: 'D:\\Xenia\\xenia_canary.exe',
+          rootDir: 'D:\\Xenia',
+          detectedVersion: 'canary@live1234',
+          isValid: true,
+          issues: [],
+        },
+        readiness: {
+          firmwarePackageValidated: true,
+          firmwareSha256: 'def456',
+          systemFilesPresent: true,
+          commandBuildable: true,
+          xmbRuntimeConfirmed: false,
+          generatedCommand: {
+            executable: 'D:\\Xenia\\xenia_canary.exe',
+            args: ['D:\\Xenia\\dash.xex', '--fullscreen=true'],
+            workingDir: 'D:\\Xenia',
+          },
+          notes: [],
+        },
+        diagnostic: 'Xenia Canary pronto.',
+      },
+    };
+
+    const onLaunchSystem = vi.fn().mockResolvedValue(undefined);
+    const onLaunchGame = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ConsoleEnvironmentPage
+        environment={xbox360Env}
+        onBack={() => {}}
+        onOpenEmulators={() => {}}
+        onOpenGame={() => {}}
+        onToggleFavorite={async () => {}}
+        onAddScanPath={async () => {}}
+        onRemoveScanPath={async () => {}}
+        onScanLibrary={async () => ({
+          consoleSlug: 'xbox360',
+          scannedDirectories: 0,
+          scannedFiles: 0,
+          gamesAdded: 0,
+          versionsAdded: 0,
+          skippedExisting: 0,
+          errors: [],
+        })}
+        onUpdateConsoleSetting={async () => {}}
+        onLaunchSystem={onLaunchSystem}
+        onLaunchGame={onLaunchGame}
+      />
+    );
+
+    // Permanent honest Alternative Mode banner MUST remain visible
+    expect(
+      screen.getByText(/Ambiente Integrado do Hub — Este não é o dashboard original do console/i)
+    ).toBeInTheDocument();
+
+    // Direct game boot works via Xenia Canary (not hardcoded to RPCS3!)
+    fireEvent.click(screen.getByRole('button', { name: /^Jogar$/i }));
+    await waitFor(() => expect(onLaunchGame).toHaveBeenCalledWith('game-360-1', null));
+    expect(screen.getByText(/via Xenia Canary/i)).toBeInTheDocument();
+
+    // Optional PARTIAL_DASHBOARD button launches dash.xex when validated
+    fireEvent.click(screen.getByRole('button', { name: /Dashboard Parcial \(dash\.xex\)/i }));
+    await waitFor(() => expect(onLaunchSystem).toHaveBeenCalledWith('xbox360'));
+
+    // Emulator & Verifications tab shows Xbox 360 ReadinessTracker
+    fireEvent.click(screen.getByRole('tab', { name: /Emulador & Verificações/i }));
+    expect(screen.getByText(/Dashboard Parcial \(dash\.xex · Opcional/i)).toBeInTheDocument();
+  });
 });
