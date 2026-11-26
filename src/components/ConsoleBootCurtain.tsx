@@ -63,11 +63,22 @@ export function ConsoleBootCurtain({
   const slug = session.consoleSlug ?? 'ps3';
   const meta = getPlatformVisualMeta(slug);
   const isSystemBoot = session.target?.kind === 'system_boot' || !session.gameId;
-  const resolvedConsoleName = consoleName ?? (slug === 'ps3' ? 'PlayStation 3' : slug.toUpperCase());
+  const fallbackConsoleNames: Record<string, string> = {
+    ps3: 'PlayStation 3',
+    ps2: 'PlayStation 2',
+    wii: 'Nintendo Wii',
+    xbox: 'Xbox Original',
+    xbox360: 'Xbox 360',
+    ps4: 'PlayStation 4',
+  };
+  const resolvedConsoleName = consoleName ?? fallbackConsoleNames[slug] ?? slug.toUpperCase();
   const displayTitle = isSystemBoot
     ? resolvedConsoleName
     : session.gameTitle ?? resolvedConsoleName;
   const coverUrl = !isSystemBoot ? resolveCoverAssetUrl(gameCoverPath) : null;
+  const formattedEmulatorLabel = session.emulatorSlug
+    ? session.emulatorSlug.replace(/-/g, ' ').toUpperCase()
+    : 'CONSOLE';
 
   const isExiting = session.phase === 'exiting';
   const isPausedOverlay = session.phase === 'running' && handoffComplete;
@@ -79,7 +90,9 @@ export function ConsoleBootCurtain({
       : session.phase === 'launching'
         ? `Preparando ambiente do ${resolvedConsoleName}...`
         : isSystemBoot
-          ? 'Iniciando sistema original em tela cheia...'
+          ? slug === 'xbox360'
+            ? 'Iniciando dashboard parcial (dash.xex) em tela cheia...'
+            : 'Iniciando sistema original em tela cheia...'
           : 'Transferindo vídeo e controle para o jogo...';
 
   const statusSubcopy = isExiting
@@ -211,7 +224,7 @@ export function ConsoleBootCurtain({
       <footer className={styles.footnote}>
         <span>Universal Console Hub · Transição direta em tela cheia</span>
         <span>
-          {session.emulatorSlug ? session.emulatorSlug.toUpperCase() : 'CONSOLE'}
+          {formattedEmulatorLabel}
           {session.pid ? ` · PID ${session.pid}` : ''}
           {session.phase === 'running' ? ` · ${formatClock(tickSeconds)}` : ''}
         </span>

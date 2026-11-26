@@ -14,6 +14,7 @@ import type {
   ConsoleSyncReport,
   ConnectedGamepadInfo,
   DetailedTrophyRow,
+  EmulatorInspectionDto,
   EmulatorRecord,
   FirmwareRecordDto,
   GameDetailsDto,
@@ -115,6 +116,10 @@ export class HubApiClient {
 
   inspectRpcs3(): Promise<Rpcs3InspectionDto> {
     return this.transport.invoke('inspect_rpcs3');
+  }
+
+  inspectEmulator(slug: string): Promise<EmulatorInspectionDto> {
+    return this.transport.invoke('inspect_emulator', { slug });
   }
 
   registerFirmwareFile(

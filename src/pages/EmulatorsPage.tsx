@@ -3,6 +3,7 @@ import { CapabilityBadge } from '../components/CapabilityBadge';
 import { FilePathField } from '../components/FilePathField';
 import { ReadinessTracker } from '../components/ReadinessTracker';
 import type {
+  EmulatorInspectionDto,
   EmulatorRecord,
   FirmwareRecordDto,
   Rpcs3InspectionDto,
@@ -17,8 +18,10 @@ export interface EmulatorsPageProps {
   emulators: EmulatorRecord[];
   firmwareRecords: FirmwareRecordDto[];
   rpcs3Inspection: Rpcs3InspectionDto;
+  emulatorInspections?: Record<string, EmulatorInspectionDto>;
   onConfigureEmulator: (slug: string, exePath: string) => Promise<void>;
   onInspectRpcs3: () => Promise<void>;
+  onInspectEmulator?: (slug: string) => Promise<void>;
   onRegisterFirmware: (
     consoleSlug: string,
     emulatorSlug: string,
@@ -26,22 +29,46 @@ export interface EmulatorsPageProps {
   ) => Promise<void>;
 }
 
+type ConfigurableEmulatorTab = 'rpcs3' | 'xenia-canary';
+
 export function EmulatorsPage({
   emulators,
   firmwareRecords,
   rpcs3Inspection,
+  emulatorInspections,
   onConfigureEmulator,
   onInspectRpcs3,
+  onInspectEmulator,
   onRegisterFirmware,
 }: EmulatorsPageProps) {
+  const [activeTab, setActiveTab] = useState<ConfigurableEmulatorTab>('rpcs3');
+
   const rpcs3 = emulators.find((e) => e.slug === 'rpcs3');
   const latestPs3Firmware = firmwareRecords.find(
     (f) => f.consoleSlug === 'ps3' && f.emulatorSlug === 'rpcs3'
   );
+  const xenia = emulators.find((e) => e.slug === 'xenia-canary');
+  const latestXbox360Dash = firmwareRecords.find(
+    (f) => f.consoleSlug === 'xbox360' && f.emulatorSlug === 'xenia-canary'
+  );
+
   const [rpcs3Path, setRpcs3Path] = useState(rpcs3?.executablePath ?? '');
   const [firmwarePath, setFirmwarePath] = useState(latestPs3Firmware?.filePath ?? '');
+  const [xeniaPath, setXeniaPath] = useState(xenia?.executablePath ?? '');
+  const [dashXexPath, setDashXexPath] = useState(latestXbox360Dash?.filePath ?? '');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const xeniaInspection: EmulatorInspectionDto = emulatorInspections?.['xenia-canary'] ?? {
+    emulatorSlug: 'xenia-canary',
+    consoleSlug: 'xbox360',
+    configured: Boolean(xenia?.executablePath),
+    installation: null,
+    readiness: null,
+    diagnostic: xenia?.executablePath
+      ? 'Xenia Canary configurado localmente. Clique em Reinspecionar Disco para atualizar o diagnóstico.'
+      : 'Xenia Canary ainda não configurado. Informe o caminho local do xenia_canary.exe para jogar títulos Xbox 360 (.xex, .iso, .zar e GOD/XBLA) diretamente.',
+  };
 
   const handleSaveRpcs3 = async (event: FormEvent) => {
     event.preventDefault();
@@ -77,12 +104,63 @@ export function EmulatorsPage({
     }
   };
 
-  const handleReinspect = async () => {
+  const handleReinspectRpcs3 = async () => {
     setFeedback(null);
     setBusy(true);
     try {
       await onInspectRpcs3();
       setFeedback({ kind: 'ok', text: 'Inspeção local do RPCS3 atualizada.' });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveXenia = async (event: FormEvent) => {
+    event.preventDefault();
+    setFeedback(null);
+    setBusy(true);
+    try {
+      await onConfigureEmulator('xenia-canary', xeniaPath);
+      setFeedback({
+        kind: 'ok',
+        text: 'Caminho do Xenia Canary validado e salvo. Jogos Xbox 360 (.xex, .iso, .zar e GOD/XBLA) já podem ser iniciados diretamente.',
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleValidateDashXex = async (event: FormEvent) => {
+    event.preventDefault();
+    setFeedback(null);
+    setBusy(true);
+    try {
+      await onRegisterFirmware('xbox360', 'xenia-canary', dashXexPath);
+      setFeedback({
+        kind: 'ok',
+        text: 'Arquivo opcional dash.xex validado localmente (cabeçalho XEX2 + SHA-256). O botão Dashboard Parcial (dash.xex) agora fica disponível no ambiente Xbox 360.',
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReinspectXenia = async () => {
+    setFeedback(null);
+    setBusy(true);
+    try {
+      if (onInspectEmulator) {
+        await onInspectEmulator('xenia-canary');
+      } else {
+        await onInspectRpcs3();
+      }
+      setFeedback({ kind: 'ok', text: 'Inspeção local do Xenia Canary atualizada.' });
     } catch (err) {
       setFeedback({ kind: 'err', text: String(err) });
     } finally {
@@ -103,80 +181,205 @@ export function EmulatorsPage({
       </header>
 
       <section className={styles.section}>
-        <h2 className={styles.sectionTitle}>Preparação RPCS3 (PlayStation 3 · Execução Ao Vivo na Fase 3)</h2>
-        <p className={styles.muted}>{rpcs3Inspection.diagnostic}</p>
-
-        <form onSubmit={handleSaveRpcs3} className={styles.formGrid}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="rpcs3-exe-path">
-              Caminho local do rpcs3.exe
-            </label>
-            <FilePathField
-              id="rpcs3-exe-path"
-              mode="file"
-              dialogTitle="Selecionar executável rpcs3.exe"
-              filters={[{ name: 'Executáveis Windows', extensions: ['exe'] }]}
-              required
-              value={rpcs3Path}
-              onChange={setRpcs3Path}
-              placeholder="C:\Emulators\RPCS3\rpcs3.exe"
-              disabled={busy}
-            />
-          </div>
-          <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
-            <button type="submit" className={styles.btnPrimary} disabled={busy}>
-              Validar e Salvar RPCS3
-            </button>
-            <button
-              type="button"
-              className={styles.btnSecondary}
-              disabled={busy}
-              onClick={() => void handleReinspect()}
-            >
-              Reinspecionar Disco
-            </button>
-          </div>
-        </form>
-
-        <form onSubmit={handleValidateFirmware} className={styles.formGrid}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="ps3-pup-path">
-              Validar pacote PS3UPDAT.PUP fornecido pelo usuário (SHA-256 local)
-            </label>
-            <FilePathField
-              id="ps3-pup-path"
-              mode="file"
-              dialogTitle="Selecionar pacote PS3UPDAT.PUP fornecido pelo usuário"
-              filters={[{ name: 'Firmware PS3', extensions: ['pup', 'PUP'] }]}
-              required
-              value={firmwarePath}
-              onChange={setFirmwarePath}
-              placeholder="C:\Firmware\PS3UPDAT.PUP"
-              disabled={busy}
-            />
-          </div>
-          <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
-            <button type="submit" className={styles.btnSecondary} disabled={busy}>
-              Validar Firmware Local
-            </button>
-          </div>
-        </form>
-
-        {feedback ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className={`${styles.banner} ${
-              feedback.kind === 'ok' ? styles.bannerSuccess : styles.bannerError
-            }`}
+        <div
+          role="tablist"
+          aria-label="Selecionar emulador para configurar"
+          className={styles.actionsRow}
+          style={{ marginBottom: 14 }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'rpcs3'}
+            className={activeTab === 'rpcs3' ? styles.btnPrimary : styles.btnSecondary}
+            onClick={() => {
+              setActiveTab('rpcs3');
+              setFeedback(null);
+            }}
           >
-            {feedback.text}
-          </div>
-        ) : null}
+            PlayStation 3 · RPCS3
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'xenia-canary'}
+            className={activeTab === 'xenia-canary' ? styles.btnPrimary : styles.btnSecondary}
+            onClick={() => {
+              setActiveTab('xenia-canary');
+              setFeedback(null);
+            }}
+          >
+            Xbox 360 · Xenia Canary
+          </button>
+        </div>
 
-        {rpcs3Inspection.readiness ? (
-          <ReadinessTracker readiness={rpcs3Inspection.readiness} />
-        ) : null}
+        {activeTab === 'rpcs3' ? (
+          <>
+            <h2 className={styles.sectionTitle}>
+              Preparação RPCS3 (PlayStation 3 · Execução Ao Vivo)
+            </h2>
+            <p className={styles.muted}>{rpcs3Inspection.diagnostic}</p>
+
+            <form onSubmit={handleSaveRpcs3} className={styles.formGrid}>
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="rpcs3-exe-path">
+                  Caminho local do rpcs3.exe
+                </label>
+                <FilePathField
+                  id="rpcs3-exe-path"
+                  mode="file"
+                  dialogTitle="Selecionar executável rpcs3.exe"
+                  filters={[{ name: 'Executáveis Windows', extensions: ['exe'] }]}
+                  required
+                  value={rpcs3Path}
+                  onChange={setRpcs3Path}
+                  placeholder="C:\Emulators\RPCS3\rpcs3.exe"
+                  disabled={busy}
+                />
+              </div>
+              <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
+                <button type="submit" className={styles.btnPrimary} disabled={busy}>
+                  Validar e Salvar RPCS3
+                </button>
+                <button
+                  type="button"
+                  className={styles.btnSecondary}
+                  disabled={busy}
+                  onClick={() => void handleReinspectRpcs3()}
+                >
+                  Reinspecionar Disco
+                </button>
+              </div>
+            </form>
+
+            <form onSubmit={handleValidateFirmware} className={styles.formGrid}>
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="ps3-pup-path">
+                  Validar pacote PS3UPDAT.PUP fornecido pelo usuário (SHA-256 local)
+                </label>
+                <FilePathField
+                  id="ps3-pup-path"
+                  mode="file"
+                  dialogTitle="Selecionar pacote PS3UPDAT.PUP fornecido pelo usuário"
+                  filters={[{ name: 'Firmware PS3', extensions: ['pup', 'PUP'] }]}
+                  required
+                  value={firmwarePath}
+                  onChange={setFirmwarePath}
+                  placeholder="C:\Firmware\PS3UPDAT.PUP"
+                  disabled={busy}
+                />
+              </div>
+              <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
+                <button type="submit" className={styles.btnSecondary} disabled={busy}>
+                  Validar Firmware Local
+                </button>
+              </div>
+            </form>
+
+            {feedback ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`${styles.banner} ${
+                  feedback.kind === 'ok' ? styles.bannerSuccess : styles.bannerError
+                }`}
+              >
+                {feedback.text}
+              </div>
+            ) : null}
+
+            {rpcs3Inspection.readiness ? (
+              <ReadinessTracker readiness={rpcs3Inspection.readiness} consoleSlug="ps3" />
+            ) : null}
+          </>
+        ) : (
+          <>
+            <h2 className={styles.sectionTitle}>
+              Preparação Xenia Canary (Xbox 360 · Fase 5 Ao Vivo)
+            </h2>
+            <p className={styles.muted}>{xeniaInspection.diagnostic}</p>
+            <div className={`${styles.banner} ${styles.bannerInfo}`} role="note">
+              <strong>Modo Primário: Execução Direta de Jogos (DIRECT_GAME_ONLY).</strong> Jogos{' '}
+              <code>.xex</code>, <code>.iso</code>, <code>.zar</code> e pacotes <code>GOD/XBLA</code>{' '}
+              funcionam assim que o <code>xenia_canary.exe</code> for configurado — sem necessidade de
+              BIOS ou firmware. O Hub lê <code>portable.txt</code> e{' '}
+              <code>xenia-canary.config.toml</code> apenas em modo somente leitura, sem alterar suas
+              configurações.
+            </div>
+
+            <form onSubmit={handleSaveXenia} className={styles.formGrid}>
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="xenia-exe-path">
+                  Caminho local do xenia_canary.exe
+                </label>
+                <FilePathField
+                  id="xenia-exe-path"
+                  mode="file"
+                  dialogTitle="Selecionar executável xenia_canary.exe"
+                  filters={[{ name: 'Executáveis Windows', extensions: ['exe'] }]}
+                  required
+                  value={xeniaPath}
+                  onChange={setXeniaPath}
+                  placeholder="C:\Emulators\Xenia Canary\xenia_canary.exe"
+                  disabled={busy}
+                />
+              </div>
+              <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
+                <button type="submit" className={styles.btnPrimary} disabled={busy}>
+                  Validar e Salvar Xenia Canary
+                </button>
+                <button
+                  type="button"
+                  className={styles.btnSecondary}
+                  disabled={busy}
+                  onClick={() => void handleReinspectXenia()}
+                >
+                  Reinspecionar Disco
+                </button>
+              </div>
+            </form>
+
+            <form onSubmit={handleValidateDashXex} className={styles.formGrid}>
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="xbox360-dash-path">
+                  Validar dash.xex (Opcional · PARTIAL_DASHBOARD · SHA-256 local)
+                </label>
+                <FilePathField
+                  id="xbox360-dash-path"
+                  mode="file"
+                  dialogTitle="Selecionar arquivo opcional dash.xex fornecido pelo usuário"
+                  filters={[{ name: 'Executável Xbox 360', extensions: ['xex', 'XEX'] }]}
+                  required
+                  value={dashXexPath}
+                  onChange={setDashXexPath}
+                  placeholder="C:\Emulators\Xenia Canary\dash.xex"
+                  disabled={busy}
+                />
+              </div>
+              <div className={styles.actionsRow} style={{ alignSelf: 'end' }}>
+                <button type="submit" className={styles.btnSecondary} disabled={busy}>
+                  Validar dash.xex
+                </button>
+              </div>
+            </form>
+
+            {feedback ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`${styles.banner} ${
+                  feedback.kind === 'ok' ? styles.bannerSuccess : styles.bannerError
+                }`}
+              >
+                {feedback.text}
+              </div>
+            ) : null}
+
+            {xeniaInspection.readiness ? (
+              <ReadinessTracker readiness={xeniaInspection.readiness} consoleSlug="xbox360" />
+            ) : null}
+          </>
+        )}
       </section>
 
       <section className={styles.section}>

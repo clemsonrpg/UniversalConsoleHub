@@ -28,4 +28,30 @@ describe('ReadinessTracker (4-stage RPCS3 truthfulness)', () => {
     expect(screen.getByText(/Confirmação Runtime do XMB/i)).toBeInTheDocument();
     expect(screen.getByText(/Não confirmado \(Fase 3\)/i)).toBeInTheDocument();
   });
+
+  it('renders honest PARTIAL_DASHBOARD / dash.xex labels for Xbox 360 (Xenia Canary)', () => {
+    render(
+      <ReadinessTracker
+        consoleSlug="xbox360"
+        readiness={{
+          firmwarePackageValidated: true,
+          firmwareSha256: 'def456',
+          systemFilesPresent: true,
+          commandBuildable: true,
+          xmbRuntimeConfirmed: false,
+          generatedCommand: {
+            executable: 'C:\\Xenia\\xenia_canary.exe',
+            args: ['C:\\Xenia\\dash.xex', '--fullscreen=true'],
+            workingDir: 'C:\\Xenia',
+          },
+          notes: ['Estágio 4/4: Confirmação em execução do Dashboard Parcial depende de teste real.'],
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Dashboard Parcial \(dash\.xex · Opcional/i)).toBeInTheDocument();
+    expect(screen.getByText(/dash\.xex \(XEX2\) validado/i)).toBeInTheDocument();
+    expect(screen.getByText(/Confirmação Runtime \(dash\.xex\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Não confirmado \(Fase 5\)/i)).toBeInTheDocument();
+  });
 });

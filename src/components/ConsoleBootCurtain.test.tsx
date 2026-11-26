@@ -77,4 +77,46 @@ describe('ConsoleBootCurtain (seamless console entry & return transition)', () =
     );
     expect(screen.getByText(/Retornando ao Universal Console Hub/i)).toBeInTheDocument();
   });
+
+  it('renders honest Xbox 360 direct game and optional dash.xex partial dashboard copy', () => {
+    const { rerender } = render(
+      <ConsoleBootCurtain
+        session={{
+          ...baseSession,
+          phase: 'running',
+          target: { kind: 'system_boot', consoleSlug: 'xbox360' },
+          consoleSlug: 'xbox360',
+          emulatorSlug: 'xenia-canary',
+          gameTitle: 'Dashboard Parcial Xbox 360 (dash.xex)',
+        }}
+        consoleName="Xbox 360"
+        handoffComplete={false}
+        onStopSession={async () => {}}
+      />
+    );
+
+    expect(screen.getByText('Xbox 360')).toBeInTheDocument();
+    expect(screen.getByText(/Iniciando dashboard parcial \(dash\.xex\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/XENIA CANARY · PID 4242/i)).toBeInTheDocument();
+
+    rerender(
+      <ConsoleBootCurtain
+        session={{
+          ...baseSession,
+          phase: 'running',
+          target: { kind: 'direct_game_boot', consoleSlug: 'xbox360', gameId: 'g-halo3', gameVersionId: null },
+          consoleSlug: 'xbox360',
+          emulatorSlug: 'xenia-canary',
+          gameId: 'g-halo3',
+          gameTitle: 'Halo 3',
+        }}
+        consoleName="Xbox 360"
+        handoffComplete={false}
+        onStopSession={async () => {}}
+      />
+    );
+
+    expect(screen.getByRole('heading', { name: 'Halo 3' })).toBeInTheDocument();
+    expect(screen.getByText(/Transferindo vídeo e controle para o jogo/i)).toBeInTheDocument();
+  });
 });

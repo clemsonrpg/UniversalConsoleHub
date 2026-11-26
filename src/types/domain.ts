@@ -98,6 +98,15 @@ export interface Rpcs3InspectionDto {
   diagnostic: string;
 }
 
+export interface EmulatorInspectionDto {
+  emulatorSlug: string;
+  consoleSlug: string;
+  configured: boolean;
+  installation: EmulatorInstallation | null;
+  readiness: SystemBootReadiness | null;
+  diagnostic: string;
+}
+
 export interface FirmwareRecordDto {
   id: string;
   consoleSlug: string;
@@ -234,6 +243,7 @@ export interface HubBootstrapDto {
   recentActivity: ActivityEntryDto[];
   settings: Record<string, string>;
   rpcs3Inspection: Rpcs3InspectionDto;
+  emulatorInspections?: Record<string, EmulatorInspectionDto>;
 }
 
 export interface UpdateProfileRequest {
@@ -320,6 +330,7 @@ export interface ConsoleEnvironmentDto {
   firmwareRecords: FirmwareRecordDto[];
   runtimeVerifications: RuntimeVerificationRecord[];
   rpcs3Inspection: Rpcs3InspectionDto | null;
+  emulatorInspection?: EmulatorInspectionDto | null;
 }
 
 export type ScanProgressEvent =

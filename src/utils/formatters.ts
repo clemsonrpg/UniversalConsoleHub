@@ -15,6 +15,7 @@ const INTEGRATION_STAGE_LABELS: Record<string, string> = {
   phase_1_prepared_phase_4_full: 'Preparado · Jogável na Fase 3',
   phase_2_console_environment: 'Fase 2 · Ambiente & Scanner',
   phase_3_playable: 'Fase 3 · Jogável',
+  phase_5_live: 'Fase 5 · Jogável',
   planned_phase_5: 'Planejado · Fase 5',
   planned_phase_5_experimental: 'Fase 5 · Experimental',
 };
@@ -79,14 +80,19 @@ const TROPHY_CATEGORY_LABELS: Record<TrophyCategory, string> = {
 
 const FIRMWARE_STATUS_LABELS: Record<string, string> = {
   package_header_and_hash_validated: 'Cabeçalho e SHA-256 validados',
+  xex2_header_and_hash_validated: 'Cabeçalho XEX2 e SHA-256 validados',
   file_hash_recorded_phase_1: 'Hash SHA-256 registrado localmente',
   header_unrecognized: 'Cabeçalho não reconhecido',
+  unrecognized_pup_header: 'Cabeçalho SCEUF não reconhecido',
+  unrecognized_xex2_header: 'Cabeçalho XEX2 não reconhecido',
 };
 
 const METADATA_SOURCE_LABELS: Record<string, string> = {
   manual_user_entry: 'Cadastro manual',
   ps3_param_sfo: 'PARAM.SFO (PS3)',
   rpcs3_trophy_set: 'Conjunto de Troféus RPCS3',
+  xbox360_xex2: 'XEX2 (Xbox 360)',
+  xbox360_stfs: 'Pacote STFS/GOD (Xbox 360)',
   filesystem_filename_scan: 'Scanner de arquivos locais',
 };
 

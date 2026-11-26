@@ -21,6 +21,7 @@ describe('friendly PT-BR formatters for technical identifiers', () => {
       'Preparado · Jogável na Fase 3'
     );
     expect(formatIntegrationStage('planned_phase_5')).toBe('Planejado · Fase 5');
+    expect(formatIntegrationStage('phase_5_live')).toBe('Fase 5 · Jogável');
     expect(formatIntegrationStage('planned_phase_5_experimental')).toBe(
       'Fase 5 · Experimental'
     );
@@ -46,7 +47,15 @@ describe('friendly PT-BR formatters for technical identifiers', () => {
     expect(formatFirmwareValidationStatus('package_header_and_hash_validated')).toBe(
       'Cabeçalho e SHA-256 validados'
     );
+    expect(formatFirmwareValidationStatus('xex2_header_and_hash_validated')).toBe(
+      'Cabeçalho XEX2 e SHA-256 validados'
+    );
+    expect(formatFirmwareValidationStatus('unrecognized_xex2_header')).toBe(
+      'Cabeçalho XEX2 não reconhecido'
+    );
     expect(formatMetadataSource('ps3_param_sfo')).toBe('PARAM.SFO (PS3)');
+    expect(formatMetadataSource('xbox360_xex2')).toBe('XEX2 (Xbox 360)');
+    expect(formatMetadataSource('xbox360_stfs')).toBe('Pacote STFS/GOD (Xbox 360)');
     expect(formatSessionExitStatus('recovered_after_crash')).toBe('Recuperada após queda');
     expect(formatRuntimeVerificationFeature('per_game_compatibility')).toBe(
       'Compatibilidade por Jogo'
