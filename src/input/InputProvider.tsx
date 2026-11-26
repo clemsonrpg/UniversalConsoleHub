@@ -40,7 +40,11 @@ export interface InputContextValue {
   quickMenuOpen: boolean;
   setQuickMenuOpen: (open: boolean) => void;
   glyphFor: (action: GamepadNavAction) => string;
-  dispatchAction: (action: GamepadNavAction, source?: 'gamepad' | 'keyboard') => void;
+  dispatchAction: (
+    action: GamepadNavAction,
+    source?: 'gamepad' | 'keyboard',
+    repeated?: boolean
+  ) => void;
 }
 
 const InputContext = createContext<InputContextValue | null>(null);
@@ -49,7 +53,10 @@ export interface InputProviderProps {
   settings: Record<string, string>;
   suspended: boolean;
   nativeGamepads: ConnectedGamepadInfo[];
+  /** Legacy prop kept for unit test compatibility; live Tauri events also arrive via direct bus */
   lastNativeAction: GamepadActionEvent | null;
+  /** Optional direct subscription hook so rapid native XInput events are never dropped by React batching */
+  registerNativeActionListener?: (listener: ((evt: GamepadActionEvent) => void) | null) => void;
   onUpdateSetting: (key: string, value: string) => Promise<void>;
   onNavigateBack: () => boolean;
   onCycleSection: (delta: number) => void;
@@ -72,6 +79,7 @@ export function InputProvider({
   suspended,
   nativeGamepads,
   lastNativeAction,
+  registerNativeActionListener,
   onUpdateSetting,
   onNavigateBack,
   onCycleSection,
@@ -92,11 +100,25 @@ export function InputProvider({
   const configRef = useRef(gamepadConfig);
   configRef.current = gamepadConfig;
 
+  const nativeSlotsRef = useRef<Set<number>>(new Set());
+  nativeSlotsRef.current = new Set(nativeGamepads.map((d) => d.slot));
+
   const lastActionDedupRef = useRef<{ action: GamepadNavAction; at: number } | null>(null);
 
   useEffect(() => {
     setDisplayModeState(persistedMode);
   }, [persistedMode]);
+
+  // If a controller is already connected on boot, focus primary element immediately with visible ring!
+  useEffect(() => {
+    if (nativeGamepads.length > 0 || browserGamepads.length > 0) {
+      setInputSource('gamepad');
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || active === document.body) {
+        globalFocusManager.focusSectionEntry('home', true);
+      }
+    }
+  }, [nativeGamepads.length, browserGamepads.length]);
 
   const applyWindowFullscreen = useCallback(async (mode: DisplayMode) => {
     if (!isTauriDesktopRuntime()) return;
@@ -192,12 +214,16 @@ export function InputProvider({
   );
 
   const dispatchAction = useCallback(
-    (action: GamepadNavAction, source: 'gamepad' | 'keyboard' = 'gamepad') => {
+    (
+      action: GamepadNavAction,
+      source: 'gamepad' | 'keyboard' = 'gamepad',
+      repeated = false
+    ) => {
       if (suspended) return;
 
       const now = performance.now();
       const prev = lastActionDedupRef.current;
-      if (source === 'gamepad' && prev && prev.action === action && now - prev.at < 55) {
+      if (source === 'gamepad' && !repeated && prev && prev.action === action && now - prev.at < 45) {
         return;
       }
       lastActionDedupRef.current = { action, at: now };
@@ -207,7 +233,7 @@ export function InputProvider({
         slot: 0,
         action,
         glyphFamily: activeGlyphFamily === 'keyboard' ? 'xbox' : activeGlyphFamily,
-        repeated: false,
+        repeated,
       });
 
       switch (action) {
@@ -215,7 +241,7 @@ export function InputProvider({
         case 'down':
         case 'left':
         case 'right':
-          globalFocusManager.move(action);
+          globalFocusManager.move(action, repeated);
           break;
         case 'confirm':
           globalFocusManager.activateFocused();
@@ -233,12 +259,11 @@ export function InputProvider({
             break;
           }
           if (!onNavigateBack()) {
-            const navActive = document.querySelector<HTMLElement>(
-              '[data-focus-scope="nav"] [aria-current="page"], [data-focus-scope="nav"] button'
-            );
-            if (navActive) {
-              navActive.focus({ preventScroll: true });
-              setGamepadFocusVisual(navActive);
+            const active = document.activeElement as HTMLElement | null;
+            if (active?.closest('[data-focus-scope="nav"]')) {
+              globalFocusManager.focusSectionEntry('current', true);
+            } else {
+              globalFocusManager.focusNavActive(true);
             }
           }
           break;
@@ -285,24 +310,48 @@ export function InputProvider({
     ]
   );
 
-  // Keep a stable ref to dispatchAction so BrowserGamepadPoller is NEVER torn down on section changes
-  // (preventing held button edges from double-firing across page transitions!)
+  // Keep a stable ref to dispatchAction so pollers & native event listeners NEVER tear down on navigation
   const dispatchRef = useRef(dispatchAction);
   dispatchRef.current = dispatchAction;
 
-  // Forward native Rust XInput events into unified dispatcher
+  // Direct zero-drop native Rust XInput event bus
+  useEffect(() => {
+    if (!registerNativeActionListener) return;
+    registerNativeActionListener((evt) => {
+      dispatchRef.current(evt.action, 'gamepad', evt.repeated);
+    });
+    return () => {
+      registerNativeActionListener(null);
+    };
+  }, [registerNativeActionListener]);
+
+  // Fallback prop forwarding for unit tests passing lastNativeAction directly
   useEffect(() => {
     if (!lastNativeAction) return;
-    dispatchRef.current(lastNativeAction.action, 'gamepad');
+    dispatchRef.current(lastNativeAction.action, 'gamepad', lastNativeAction.repeated);
   }, [lastNativeAction]);
 
-  // Browser W3C Gamepad API poller (DualSense/DirectInput/Switch Pro & automated tests)
+  // Browser W3C Gamepad API poller (DirectInput/DualSense/DualShock/Switch Pro + automated tests)
+  // Automatically yields any slot already owned by native Windows XInput to eliminate double-inputs!
   const pollerRef = useRef<BrowserGamepadPoller | null>(null);
   useEffect(() => {
-    const poller = new BrowserGamepadPoller(() => configRef.current, {
-      onDevicesChanged: setBrowserGamepads,
-      onAction: (evt) => dispatchRef.current(evt.action, 'gamepad'),
-    });
+    const poller = new BrowserGamepadPoller(
+      () => configRef.current,
+      {
+        onDevicesChanged: setBrowserGamepads,
+        onAction: (evt) => dispatchRef.current(evt.action, 'gamepad', evt.repeated),
+        onScroll: (deltaY) => {
+          if (typeof window.scrollBy === 'function') {
+            try {
+              window.scrollBy({ top: deltaY, behavior: 'auto' });
+            } catch {
+              // ignore in jsdom
+            }
+          }
+        },
+      },
+      () => nativeSlotsRef.current
+    );
     pollerRef.current = poller;
     return poller.start();
   }, []);
@@ -366,16 +415,16 @@ export function InputProvider({
 
       if (event.key === 'ArrowUp') {
         event.preventDefault();
-        globalFocusManager.move('up');
+        globalFocusManager.move('up', event.repeat);
       } else if (event.key === 'ArrowDown') {
         event.preventDefault();
-        globalFocusManager.move('down');
+        globalFocusManager.move('down', event.repeat);
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        globalFocusManager.move('left');
+        globalFocusManager.move('left', event.repeat);
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
-        globalFocusManager.move('right');
+        globalFocusManager.move('right', event.repeat);
       } else if (event.key === 'PageUp') {
         event.preventDefault();
         globalFocusManager.jumpPage(-5);

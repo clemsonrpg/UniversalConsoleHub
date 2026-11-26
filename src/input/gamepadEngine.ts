@@ -18,6 +18,38 @@ export function applyScaledRadialDeadzone(
   return [(x / mag) * scaled, (y / mag) * scaled];
 }
 
+/**
+ * Dominant cardinal axis lock with release hysteresis so slight diagonal thumbstick tilts
+ * never trigger two directions on the same frame. (W3C Gamepad API: -y is UP, +y is DOWN.)
+ */
+export function resolveCardinalStickBrowser(
+  sx: number,
+  sy: number,
+  previous: GamepadNavAction | null
+): GamepadNavAction | null {
+  const actuate = 0.42;
+  const release = 0.26;
+  const mag = Math.hypot(sx, sy);
+
+  if (mag < release) return null;
+
+  if (previous) {
+    const stillHeld =
+      (previous === 'up' && sy < -release && Math.abs(sy) >= Math.abs(sx) * 0.85) ||
+      (previous === 'down' && sy > release && Math.abs(sy) >= Math.abs(sx) * 0.85) ||
+      (previous === 'left' && sx < -release && Math.abs(sx) >= Math.abs(sy) * 0.85) ||
+      (previous === 'right' && sx > release && Math.abs(sx) >= Math.abs(sy) * 0.85);
+    if (stillHeld) return previous;
+  }
+
+  if (mag < actuate) return null;
+
+  if (Math.abs(sx) >= Math.abs(sy)) {
+    return sx > 0 ? 'right' : 'left';
+  }
+  return sy < 0 ? 'up' : 'down';
+}
+
 export class ActionRepeatGate {
   private readonly states = new Map<GamepadNavAction, { firstAt: number; lastFiredAt: number }>();
 
@@ -56,6 +88,7 @@ export class ActionRepeatGate {
 export interface BrowserGamepadPollerCallbacks {
   onDevicesChanged: (devices: ConnectedGamepadInfo[]) => void;
   onAction: (event: GamepadActionEvent) => void;
+  onScroll?: (deltaY: number) => void;
 }
 
 const REPEATABLE_ACTIONS = new Set<GamepadNavAction>([
@@ -71,10 +104,13 @@ const REPEATABLE_ACTIONS = new Set<GamepadNavAction>([
 
 /**
  * Unified W3C Gamepad API poller (supports DirectInput/DualSense/DualShock/Switch Pro in WebView2
- * plus deterministic automated testing in Vitest/Playwright). Deduplicates cleanly with native XInput.
+ * plus deterministic automated testing in Vitest/Playwright).
+ * Automatically yields any controller slot already owned by native Windows XInput so a physical
+ * Xbox/XInput controller NEVER double-fires actions.
  */
 export class BrowserGamepadPoller {
   private readonly gates = new Map<number, ActionRepeatGate>();
+  private readonly stickDirs = new Map<number, GamepadNavAction | null>();
   private lastDeviceSignature = '';
   private rafId: number | null = null;
   private suspended = false;
@@ -82,7 +118,8 @@ export class BrowserGamepadPoller {
 
   constructor(
     private getConfig: () => GamepadConfig,
-    private readonly callbacks: BrowserGamepadPollerCallbacks
+    private readonly callbacks: BrowserGamepadPollerCallbacks,
+    private readonly getNativeOwnedSlots: () => ReadonlySet<number> = () => new Set()
   ) {}
 
   setSuspended(suspended: boolean): void {
@@ -93,6 +130,7 @@ export class BrowserGamepadPoller {
     this.suspended = suspended;
     if (suspended) {
       for (const gate of this.gates.values()) gate.clear();
+      this.stickDirs.clear();
     }
   }
 
@@ -117,6 +155,7 @@ export class BrowserGamepadPoller {
         this.rafId = null;
       }
       this.gates.clear();
+      this.stickDirs.clear();
     };
   }
 
@@ -126,12 +165,15 @@ export class BrowserGamepadPoller {
     if (!config.enableBrowserFallback) return;
 
     const rawPads = navigator.getGamepads();
+    const nativeSlots = this.getNativeOwnedSlots();
+    const pageHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     const devices: ConnectedGamepadInfo[] = [];
 
     for (let i = 0; i < rawPads.length; i += 1) {
       const pad = rawPads[i];
       if (!pad || !pad.connected) {
         this.gates.delete(i);
+        this.stickDirs.delete(i);
         continue;
       }
       const detectedFamily = detectGlyphFamilyFromName(pad.id);
@@ -145,8 +187,14 @@ export class BrowserGamepadPoller {
         connected: true,
       });
 
-      if (this.suspended || nowMs < this.drainUntilMs) {
+      // CRITICAL: If native Rust XInput already owns this slot (or any XInput pad when native XInput is active),
+      // DO NOT emit duplicate actions from WebView2's W3C Gamepad API!
+      const isOwnedByNativeXInput =
+        nativeSlots.has(pad.index) || (nativeSlots.size > 0 && detectedFamily === 'xbox');
+
+      if (this.suspended || pageHidden || nowMs < this.drainUntilMs || isOwnedByNativeXInput) {
         this.gates.get(pad.index)?.clear();
+        this.stickDirs.set(pad.index, null);
         continue;
       }
 
@@ -161,6 +209,17 @@ export class BrowserGamepadPoller {
         pad.axes[1] ?? 0,
         config.deadzone
       );
+      const stickDir = resolveCardinalStickBrowser(sx, sy, this.stickDirs.get(pad.index) ?? null);
+      this.stickDirs.set(pad.index, stickDir);
+
+      // Right analog stick smooth page scroll
+      const [, rsy] = applyScaledRadialDeadzone(pad.axes[2] ?? 0, pad.axes[3] ?? 0, 0.28);
+      if (Math.abs(rsy) > 0.15 && this.callbacks.onScroll) {
+        const deltaY = Math.round(rsy * 22);
+        if (deltaY !== 0) {
+          this.callbacks.onScroll(deltaY);
+        }
+      }
 
       const isPressed = (idx: number) => {
         const btn = pad.buttons[idx];
@@ -168,10 +227,10 @@ export class BrowserGamepadPoller {
       };
 
       const pressedActions = new Set<GamepadNavAction>();
-      if (isPressed(12) || sy < -0.55) pressedActions.add('up');
-      if (isPressed(13) || sy > 0.55) pressedActions.add('down');
-      if (isPressed(14) || sx < -0.55) pressedActions.add('left');
-      if (isPressed(15) || sx > 0.55) pressedActions.add('right');
+      if (isPressed(12) || stickDir === 'up') pressedActions.add('up');
+      if (isPressed(13) || stickDir === 'down') pressedActions.add('down');
+      if (isPressed(14) || stickDir === 'left') pressedActions.add('left');
+      if (isPressed(15) || stickDir === 'right') pressedActions.add('right');
 
       for (const slot of Object.keys(STANDARD_BUTTON_INDEX) as StandardButtonSlot[]) {
         if (isPressed(STANDARD_BUTTON_INDEX[slot])) {

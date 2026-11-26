@@ -394,10 +394,12 @@ export function HomePage({
                         style={{ width: `${game.completionPercent}%` }}
                       />
                     </div>
-                    <div className={homeStyles.posterQuickBar}>
+                    <div className={homeStyles.posterQuickBar} data-focus-ignore="true">
                       {canPlay && onLaunchGame ? (
                         <button
                           type="button"
+                          tabIndex={-1}
+                          data-focus-ignore="true"
                           className={`${homeStyles.posterQuickBtn} ${homeStyles.posterQuickBtnPrimary}`}
                           disabled={sessionBusy}
                           onClick={() => void onLaunchGame(game.id)}
@@ -408,6 +410,8 @@ export function HomePage({
                       {onOpenGame ? (
                         <button
                           type="button"
+                          tabIndex={-1}
+                          data-focus-ignore="true"
                           className={homeStyles.posterQuickBtn}
                           onClick={() => onOpenGame(game.id)}
                         >

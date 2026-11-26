@@ -319,6 +319,7 @@ export interface HubRuntimeEventHandlers {
   onTrophiesUnlocked?: (unlocked: NewlyUnlockedTrophy[]) => void;
   onGamepadDevices?: (devices: ConnectedGamepadInfo[]) => void;
   onGamepadAction?: (event: GamepadActionEvent) => void;
+  onGamepadScroll?: (deltaY: number) => void;
 }
 
 export async function subscribeHubRuntimeEvents(
@@ -383,6 +384,11 @@ export async function subscribeHubRuntimeEvents(
       await listen<GamepadActionEvent>('gamepad:action', (evt) =>
         handlers.onGamepadAction?.(evt.payload)
       )
+    );
+  }
+  if (handlers.onGamepadScroll) {
+    unlisteners.push(
+      await listen<number>('gamepad:scroll', (evt) => handlers.onGamepadScroll?.(evt.payload))
     );
   }
 

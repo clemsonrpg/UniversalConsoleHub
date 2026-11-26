@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ControllerActionBar } from '../components/ControllerActionBar';
-import { BrowserGamepadPoller } from './gamepadEngine';
+import { BrowserGamepadPoller, resolveCardinalStickBrowser } from './gamepadEngine';
 import { InputProvider, useInput } from './InputProvider';
 import { DEFAULT_GAMEPAD_CONFIG, detectGlyphFamilyFromName, getButtonGlyph } from './types';
 
@@ -81,7 +81,40 @@ describe('Gamepad engine, hot-plug reconnect, glyph mapping, spatial focus, and 
     expect(onAction.mock.calls[1]?.[0]).toMatchObject({ action: 'down', repeated: false });
     expect(onAction.mock.calls[2]?.[0]).toMatchObject({ action: 'down', repeated: true });
 
-    // 4. Disconnect & Reconnect detected cleanly
+    // 4. Diagonal stick lock fires strictly ONE dominant cardinal axis (zero zig-zag)
+    expect(resolveCardinalStickBrowser(0.78, 0.52, null)).toBe('right');
+    expect(resolveCardinalStickBrowser(-0.35, -0.78, null)).toBe('up');
+    expect(resolveCardinalStickBrowser(0.18, 0.18, null)).toBeNull();
+
+    // 5. Native XInput slot ownership prevents double-firing in BrowserGamepadPoller + Right Stick scrolls
+    const onScroll = vi.fn();
+    const onNativeOwnedAction = vi.fn();
+    const dedupPoller = new BrowserGamepadPoller(
+      () => DEFAULT_GAMEPAD_CONFIG,
+      { onDevicesChanged: vi.fn(), onAction: onNativeOwnedAction, onScroll },
+      () => new Set([0])
+    );
+    const xboxPad = makeMockGamepad({
+      id: 'Xbox Wireless Controller (045e)',
+      index: 0,
+      axes: [0, 0.9, 0, 0.85],
+    });
+    pads = [xboxPad];
+    dedupPoller.pollOnce(2400);
+    expect(onNativeOwnedAction).not.toHaveBeenCalled();
+    expect(onScroll).not.toHaveBeenCalled();
+
+    // DualSense on slot 1 (not owned by XInput) DOES fire actions & smooth right-stick scroll
+    const dualSenseSlot1 = makeMockGamepad({
+      id: 'DualSense Wireless Controller (054c)',
+      index: 1,
+      axes: [0, 0, 0, 0.85],
+    });
+    pads = [xboxPad, dualSenseSlot1];
+    dedupPoller.pollOnce(2450);
+    expect(onScroll).toHaveBeenCalledWith(expect.any(Number));
+
+    // 6. Disconnect & Reconnect detected cleanly
     pads = [null];
     poller.pollOnce(2500);
     expect(onDevicesChanged).toHaveBeenLastCalledWith([]);

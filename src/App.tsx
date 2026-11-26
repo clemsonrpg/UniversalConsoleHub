@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DesktopRuntimeRequiredError,
   HubApiClient,
@@ -89,8 +89,12 @@ export function App() {
   const [backups, setBackups] = useState<BackupFileEntry[]>([]);
   const [installedThemes, setInstalledThemes] = useState<InstalledThemePackage[]>([]);
   const [nativeGamepads, setNativeGamepads] = useState<ConnectedGamepadInfo[]>([]);
-  const [lastNativeGamepadAction, setLastNativeGamepadAction] = useState<GamepadActionEvent | null>(
-    null
+  const nativeActionListenerRef = useRef<((evt: GamepadActionEvent) => void) | null>(null);
+  const registerNativeActionListener = useCallback(
+    (listener: ((evt: GamepadActionEvent) => void) | null) => {
+      nativeActionListenerRef.current = listener;
+    },
+    []
   );
   const [bootstrap, setBootstrap] = useState<HubBootstrapDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -187,7 +191,8 @@ export function App() {
         document.documentElement.scrollTop = 0;
         document.body.scrollTop = 0;
       }
-      window.setTimeout(() => globalFocusManager.focusSectionEntry(next, false), 0);
+      const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
+      window.setTimeout(() => globalFocusManager.focusSectionEntry(next, keepVisibleFocus), 20);
     },
     [section, refreshBackups, refreshStatistics, refreshTrophyOverview, refreshInstalledThemes]
   );
@@ -202,9 +207,11 @@ export function App() {
   );
 
   const handleNavigateBack = useCallback((): boolean => {
+    const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
     if (selectedGameDetails) {
       setSelectedGameDetails(null);
       setSelectedGameTrophies([]);
+      window.setTimeout(() => globalFocusManager.focusSectionEntry(section, keepVisibleFocus), 20);
       return true;
     }
     if (selectedConsoleSlug) {
@@ -212,10 +219,11 @@ export function App() {
       setConsoleEnv(null);
       setConsoleProfile(null);
       setConsoleTrophyOverview(null);
+      window.setTimeout(() => globalFocusManager.focusSectionEntry(section, keepVisibleFocus), 20);
       return true;
     }
     return false;
-  }, [selectedGameDetails, selectedConsoleSlug]);
+  }, [selectedGameDetails, selectedConsoleSlug, section]);
 
   useEffect(() => {
     void refreshBootstrap();
@@ -257,7 +265,16 @@ export function App() {
         }
       },
       onGamepadDevices: (devices) => setNativeGamepads(devices),
-      onGamepadAction: (evt) => setLastNativeGamepadAction(evt),
+      onGamepadAction: (evt) => nativeActionListenerRef.current?.(evt),
+      onGamepadScroll: (deltaY) => {
+        if (typeof window.scrollBy === 'function') {
+          try {
+            window.scrollBy({ top: deltaY, behavior: 'auto' });
+          } catch {
+            // ignore in jsdom
+          }
+        }
+      },
     }).then((unlisten) => {
       cleanup = unlisten;
     });
@@ -270,6 +287,7 @@ export function App() {
   const openConsoleEnvironment = useCallback(
     async (slug: string) => {
       if (!clientResolution.client) return;
+      const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
       setSection('consoles');
       setSelectedConsoleSlug(slug);
       setSelectedGameDetails(null);
@@ -285,6 +303,10 @@ export function App() {
         setConsoleEnv(env);
         setConsoleProfile(profile);
         setConsoleTrophyOverview(consoleTrophies);
+        window.setTimeout(
+          () => globalFocusManager.focusSectionEntry(`console-${slug}`, keepVisibleFocus),
+          30
+        );
       } catch (err) {
         setLoadError(String(err));
       }
@@ -295,6 +317,7 @@ export function App() {
   const openGameDetails = useCallback(
     async (gameId: string) => {
       if (!clientResolution.client) return;
+      const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
       try {
         const [details, gameTrophies] = await Promise.all([
           clientResolution.client.getGameDetails(gameId),
@@ -302,6 +325,10 @@ export function App() {
         ]);
         setSelectedGameDetails(details);
         setSelectedGameTrophies(gameTrophies);
+        window.setTimeout(
+          () => globalFocusManager.focusSectionEntry(`game-${gameId}`, keepVisibleFocus),
+          30
+        );
       } catch (err) {
         setLoadError(String(err));
       }
@@ -544,7 +571,8 @@ export function App() {
       settings={bootstrap.settings}
       suspended={activeSession.phase !== 'idle'}
       nativeGamepads={nativeGamepads}
-      lastNativeAction={lastNativeGamepadAction}
+      lastNativeAction={null}
+      registerNativeActionListener={registerNativeActionListener}
       onUpdateSetting={handleUpdateSetting}
       onNavigateBack={handleNavigateBack}
       onCycleSection={handleCycleSection}

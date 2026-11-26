@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use universal_console_hub_lib::application::theme_service::ThemePackageService;
 use universal_console_hub_lib::infrastructure::system::windows_gamepad::{
-    apply_scaled_radial_deadzone, GamepadNavAction, RepeatGate, WindowsGamepadMonitor,
+    apply_scaled_radial_deadzone, resolve_cardinal_stick_xinput, GamepadNavAction, RepeatGate,
+    WindowsGamepadMonitor,
 };
 
 const MINIMAL_PNG: &[u8] = &[
@@ -215,8 +216,22 @@ fn gamepad_deadzone_repeat_gate_and_emulator_handoff_pause_work_deterministicall
         Some(true)
     );
 
-    // Emulator handoff pause/resume state
+    // Dominant cardinal stick lock prevents diagonal zig-zag (only ONE direction fires)
+    assert_eq!(
+        resolve_cardinal_stick_xinput(0.75, -0.58, None),
+        Some(GamepadNavAction::Right)
+    );
+    assert_eq!(
+        resolve_cardinal_stick_xinput(0.40, -0.75, None),
+        Some(GamepadNavAction::Down)
+    );
+    assert_eq!(resolve_cardinal_stick_xinput(0.20, 0.15, None), None);
+
+    // Emulator handoff pause/resume state + live config update
     let monitor = WindowsGamepadMonitor::new();
+    monitor.apply_config_json(
+        r#"{"deadzone":0.3,"repeatDelayMs":280,"repeatIntervalMs":95,"buttonMap":{"west":"toggle_mode"}}"#,
+    );
     assert!(!monitor.is_paused());
     monitor.pause();
     assert!(monitor.is_paused());

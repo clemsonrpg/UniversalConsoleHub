@@ -51,7 +51,11 @@ pub fn ping_hub() -> HubHealthDto {
 
 #[tauri::command]
 pub fn get_hub_bootstrap(services: State<'_, AppServices>) -> Result<HubBootstrapDto, DomainError> {
-    services.get_bootstrap()
+    let dto = services.get_bootstrap()?;
+    if let Some(cfg_json) = dto.settings.get("gamepad.config_json") {
+        services.gamepad_monitor().apply_config_json(cfg_json);
+    }
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -159,7 +163,11 @@ pub fn update_app_setting(
     value: String,
     services: State<'_, AppServices>,
 ) -> Result<BTreeMap<String, String>, DomainError> {
-    services.update_setting(&key, &value)
+    let updated = services.update_setting(&key, &value)?;
+    if key == "gamepad.config_json" {
+        services.gamepad_monitor().apply_config_json(&value);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]

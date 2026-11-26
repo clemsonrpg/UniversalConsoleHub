@@ -53,6 +53,7 @@ const LibraryGameItem = memo(function LibraryGameItem({
   if (viewMode === 'list') {
     return (
       <li
+        tabIndex={0}
         className={`${libStyles.visualRow} ${selected ? libStyles.visualRowSelected : ''}`}
         data-focus-card="true"
         onMouseEnter={() => onSelectSpotlight(game.id)}
@@ -77,10 +78,12 @@ const LibraryGameItem = memo(function LibraryGameItem({
             </div>
           </div>
         </div>
-        <div className={libStyles.listRowActions}>
+        <div className={libStyles.listRowActions} data-focus-ignore="true">
           {canPlayPs3 ? (
             <button
               type="button"
+              tabIndex={-1}
+              data-focus-ignore="true"
               className={`${libStyles.cardActionBtn} ${libStyles.cardActionPlay}`}
               disabled={sessionBusy || launching}
               onClick={() => onLaunch(game.id)}
@@ -92,6 +95,9 @@ const LibraryGameItem = memo(function LibraryGameItem({
           {onOpenGame ? (
             <button
               type="button"
+              tabIndex={-1}
+              data-focus-ignore="true"
+              data-gamepad-primary="true"
               className={libStyles.cardActionBtn}
               onClick={() => onOpenGame(game.id)}
             >
@@ -100,6 +106,8 @@ const LibraryGameItem = memo(function LibraryGameItem({
           ) : null}
           <button
             type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
             className={`${libStyles.cardActionBtn} ${libStyles.cardActionIcon}`}
             aria-pressed={game.isFavorite}
             aria-label={game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`}
@@ -120,12 +128,13 @@ const LibraryGameItem = memo(function LibraryGameItem({
 
   return (
     <article
+      tabIndex={0}
       className={`${libStyles.gameCard} ${selected ? libStyles.gameCardSelected : ''}`}
       data-focus-card="true"
       onMouseEnter={() => onSelectSpotlight(game.id)}
       onFocus={() => onSelectSpotlight(game.id)}
     >
-      <div className={libStyles.coverSlot}>
+      <div className={libStyles.coverSlot} onClick={() => onOpenGame?.(game.id)}>
         <GameCoverArt
           title={game.title}
           consoleSlug={game.consoleSlug}
@@ -157,10 +166,12 @@ const LibraryGameItem = memo(function LibraryGameItem({
         />
       </div>
 
-      <div className={libStyles.cardFooter}>
+      <div className={libStyles.cardFooter} data-focus-ignore="true">
         {canPlayPs3 ? (
           <button
             type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
             className={`${libStyles.cardActionBtn} ${libStyles.cardActionPlay}`}
             disabled={sessionBusy || launching}
             onClick={() => onLaunch(game.id)}
@@ -172,6 +183,9 @@ const LibraryGameItem = memo(function LibraryGameItem({
         {onOpenGame ? (
           <button
             type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
+            data-gamepad-primary="true"
             className={libStyles.cardActionBtn}
             onClick={() => onOpenGame(game.id)}
           >
@@ -180,6 +194,8 @@ const LibraryGameItem = memo(function LibraryGameItem({
         ) : null}
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={`${libStyles.cardActionBtn} ${libStyles.cardActionIcon}`}
           aria-pressed={game.isFavorite}
           aria-label={game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`}

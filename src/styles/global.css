@@ -40,31 +40,54 @@ button {
   cursor: pointer;
 }
 
-/* Global Theme-Aware Focus States (Keyboard + Spatial Gamepad) */
+/* Safe scroll padding so focused items never hide under sticky HUD or command bar */
+button,
+a,
+input,
+select,
+textarea,
+[tabindex='0'],
+[data-focus-card='true'] {
+  scroll-margin-top: 96px;
+  scroll-margin-bottom: 84px;
+  scroll-margin-inline: 36px;
+}
+
+/* Global Un-Overridable Theme-Aware Console Focus States (Keyboard + Spatial Gamepad) */
 :focus-visible,
 [data-gamepad-focused='true'] {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  outline: 3px solid var(--focus-color) !important;
+  outline-offset: 3px !important;
+  position: relative;
+  z-index: 6;
+}
+
+[data-gamepad-focused='true'] {
+  box-shadow:
+    0 0 0 2px var(--bg-canvas),
+    0 0 22px color-mix(in srgb, var(--focus-color) 55%, transparent) !important;
 }
 
 :root[data-theme-focus='glow_bar'] :focus-visible,
 :root[data-theme-focus='glow_bar'] [data-gamepad-focused='true'] {
+  outline: 3px solid var(--focus-color) !important;
+  outline-offset: 2px !important;
   box-shadow:
     inset 4px 0 0 var(--focus-color),
-    0 0 0 2px var(--focus-color),
-    0 8px 24px rgba(0, 0, 0, 0.35);
+    0 0 24px rgba(16, 185, 129, 0.45) !important;
 }
 
 :root[data-theme-focus='bracket'] :focus-visible,
 :root[data-theme-focus='bracket'] [data-gamepad-focused='true'] {
-  box-shadow: 0 0 0 2px var(--focus-color);
+  outline: 2px solid var(--focus-color) !important;
+  outline-offset: 4px !important;
 }
 
 :root[data-theme-focus='xmb_wave'] :focus-visible,
 :root[data-theme-focus='xmb_wave'] [data-gamepad-focused='true'] {
-  box-shadow:
-    0 0 0 2px var(--focus-color),
-    0 0 18px rgba(147, 197, 253, 0.38);
+  outline: 2px solid var(--focus-color) !important;
+  outline-offset: 3px !important;
+  box-shadow: 0 0 24px rgba(147, 197, 253, 0.55) !important;
 }
 
 [data-gamepad-pressed='true'],

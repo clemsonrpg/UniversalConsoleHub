@@ -15,10 +15,16 @@ export function ControllerActionBar() {
   const primaryPad = connectedGamepads[0] ?? null;
 
   return (
-    <footer className={styles.bar} aria-label="Atalhos de controle e teclado">
+    <footer
+      className={styles.bar}
+      aria-label="Atalhos de controle e teclado"
+      data-focus-ignore="true"
+    >
       <div className={styles.hints}>
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Confirmar"
           onClick={() => dispatchAction('confirm', 'keyboard')}
@@ -30,6 +36,8 @@ export function ControllerActionBar() {
 
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Retornar"
           onClick={() => dispatchAction('back', 'keyboard')}
@@ -41,6 +49,8 @@ export function ControllerActionBar() {
 
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Seção anterior"
           onClick={() => dispatchAction('prev_tab', 'keyboard')}
@@ -52,6 +62,8 @@ export function ControllerActionBar() {
 
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Próxima seção"
           onClick={() => dispatchAction('next_tab', 'keyboard')}
@@ -63,6 +75,8 @@ export function ControllerActionBar() {
 
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Menu Rápido"
           onClick={() => setQuickMenuOpen(true)}
@@ -74,6 +88,8 @@ export function ControllerActionBar() {
 
         <button
           type="button"
+          tabIndex={-1}
+          data-focus-ignore="true"
           className={styles.cmdBtn}
           aria-label={
             displayMode === 'fullscreen'
