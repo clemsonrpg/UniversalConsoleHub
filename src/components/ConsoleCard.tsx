@@ -1,7 +1,8 @@
+import type { CSSProperties } from 'react';
 import type { ConsoleRecord } from '../types/domain';
 import { formatIntegrationStage } from '../utils/formatters';
 import { CapabilityBadge } from './CapabilityBadge';
-import { ConsoleArtwork } from './ConsoleArtwork';
+import { ConsoleArtwork, getPlatformVisualMeta } from './ConsoleArtwork';
 import styles from './ConsoleCard.module.css';
 
 export interface ConsoleCardProps {
@@ -25,10 +26,13 @@ export function ConsoleCard({
     consoleRecord.capabilities.supportedStates.includes('FULL_SYSTEM_BOOT') &&
     consoleRecord.capabilities.supportedStates.includes('ORIGINAL_DASHBOARD');
 
+  const meta = getPlatformVisualMeta(consoleRecord.slug);
+
   return (
     <button
       type="button"
       className={styles.card}
+      style={{ '--platform-accent': meta.accentHex } as CSSProperties}
       data-focus-card="true"
       data-focus-id={`console-card-${consoleRecord.slug}`}
       onClick={() => onSelect(consoleRecord.slug)}

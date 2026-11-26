@@ -57,7 +57,7 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  --library-card-min: 205px;
+  --library-card-min: 178px;
   --hero-backdrop-opacity: 0.42;
   --theme-bg-image: none;
 
@@ -76,7 +76,7 @@
   --space-4: 20px;
   --space-5: 28px;
   --space-6: 38px;
-  --library-card-min: 245px;
+  --library-card-min: 222px;
 }
 
 @media (prefers-reduced-motion: reduce) {

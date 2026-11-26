@@ -38,6 +38,24 @@
   gap: var(--space-4);
 }
 
+.consoleCollectionGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+@media (max-width: 1120px) {
+  .consoleCollectionGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .consoleCollectionGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .section {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);

@@ -752,6 +752,9 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
         onSelectSection={onSelectSection}
         profileDisplayName={bootstrap.profile.displayName}
         profileHandle={bootstrap.profile.handle}
+        unlockedTrophiesCount={bootstrap.statistics.unlockedTrophies}
+        hasDetailView={Boolean(selectedGameDetails || selectedConsoleSlug)}
+        hasGames={bootstrap.games.length > 0}
         transportKind={client.transportKind}
         showActionBar={bootstrap.settings['ui.show_action_bar'] !== 'false'}
         fullBleed={!selectedGameDetails && (section === 'home' || section === 'library')}

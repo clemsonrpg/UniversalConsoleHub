@@ -24,6 +24,9 @@ export interface AppShellProps {
   onSelectSection: (section: HubSectionId) => void;
   profileDisplayName: string;
   profileHandle: string;
+  unlockedTrophiesCount?: number;
+  hasDetailView?: boolean;
+  hasGames?: boolean;
   transportKind: 'tauri' | 'injected_test';
   showActionBar?: boolean;
   fullBleed?: boolean;
@@ -40,17 +43,13 @@ const PRIMARY_NAV_ITEMS: Array<{
   { id: 'consoles', shortLabel: 'Consoles', accessibleName: 'Consoles', Icon: Gamepad2 },
   { id: 'library', shortLabel: 'Biblioteca', accessibleName: 'Biblioteca', Icon: Library },
   { id: 'trophies', shortLabel: 'Troféus', accessibleName: 'Central de Troféus', Icon: Trophy },
-];
-
-const SECONDARY_ICON_ITEMS: Array<{
-  id: HubSectionId;
-  label: string;
-  Icon: typeof Home;
-}> = [
-  { id: 'statistics', label: 'Estatísticas', Icon: BarChart3 },
-  { id: 'themes', label: 'Temas', Icon: Palette },
-  { id: 'emulators', label: 'Emuladores & Firmware', Icon: Cpu },
-  { id: 'settings', label: 'Configurações', Icon: Settings },
+  { id: 'themes', shortLabel: 'Temas', accessibleName: 'Temas', Icon: Palette },
+  {
+    id: 'emulators',
+    shortLabel: 'Emuladores',
+    accessibleName: 'Emuladores & Firmware',
+    Icon: Cpu,
+  },
 ];
 
 const ALL_NAV_ITEMS: Array<{ id: HubSectionId; label: string; Icon: typeof Home }> = [
@@ -84,6 +83,9 @@ export function AppShell({
   onSelectSection,
   profileDisplayName,
   profileHandle,
+  unlockedTrophiesCount = 0,
+  hasDetailView = false,
+  hasGames = false,
   transportKind,
   showActionBar = true,
   fullBleed = false,
@@ -176,7 +178,13 @@ export function AppShell({
       >
         {children}
       </main>
-      {showActionBar ? <ControllerActionBar /> : null}
+      {showActionBar ? (
+        <ControllerActionBar
+          activeSection={activeSection}
+          hasDetailView={hasDetailView}
+          hasGames={hasGames}
+        />
+      ) : null}
     </div>
   );
 
@@ -357,7 +365,7 @@ export function AppShell({
     );
   }
 
-  // 5. Universal Modern (Default — 'cinema_hud'): Floating Translucent Gaming HUD (NO admin sidebar!)
+  // 5. Universal Modern (Default — 'cinema_hud'): Clear Labeled Gaming Top Bar (Zero unlabeled mystery circles!)
   return (
     <div className={styles.shell}>
       <header
@@ -370,12 +378,12 @@ export function AppShell({
             type="button"
             className={styles.emblemBtn}
             onClick={() => onSelectSection('home')}
-            title="Ir para Início"
+            title="Universal Console Hub — Início"
+            aria-label="Universal Console Hub"
           >
             <span className={styles.emblemMark} aria-hidden="true">
               UCH
             </span>
-            <span className={styles.emblemText}>Universal Console Hub</span>
           </button>
 
           <nav aria-label="Seções" className={styles.primaryNav}>
@@ -391,7 +399,7 @@ export function AppShell({
                   data-focus-id={`nav-${id}`}
                   onClick={() => onSelectSection(id)}
                 >
-                  <Icon size={16} aria-hidden="true" />
+                  <Icon size={15} aria-hidden="true" />
                   <span>{shortLabel}</span>
                 </button>
               );
@@ -404,50 +412,50 @@ export function AppShell({
             <span className={styles.testTransportPill}>Transporte: Transporte de Teste UI</span>
           ) : null}
 
-          {SECONDARY_ICON_ITEMS.map(({ id, label, Icon }) => {
-            const isActive = activeSection === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                className={`${styles.hudIconBtn} ${isActive ? styles.hudIconBtnActive : ''}`}
-                aria-current={isActive ? 'page' : undefined}
-                aria-label={label}
-                title={label}
-                data-focus-id={`nav-${id}`}
-                onClick={() => onSelectSection(id)}
-              >
-                <Icon size={17} aria-hidden="true" />
-              </button>
-            );
-          })}
+          <button
+            type="button"
+            className={`${styles.secondaryNavBtn} ${
+              activeSection === 'statistics' ? styles.secondaryNavBtnActive : ''
+            }`}
+            aria-current={activeSection === 'statistics' ? 'page' : undefined}
+            aria-label="Estatísticas"
+            data-focus-id="nav-statistics"
+            onClick={() => onSelectSection('statistics')}
+          >
+            <BarChart3 size={14} aria-hidden="true" />
+            <span className={styles.hideOnCompact}>Estatísticas</span>
+          </button>
 
           <button
             type="button"
-            className={styles.hudIconBtn}
+            className={`${styles.secondaryNavBtn} ${
+              activeSection === 'settings' ? styles.secondaryNavBtnActive : ''
+            }`}
+            aria-current={activeSection === 'settings' ? 'page' : undefined}
+            aria-label="Configurações"
+            data-focus-id="nav-settings"
+            onClick={() => onSelectSection('settings')}
+          >
+            <Settings size={14} aria-hidden="true" />
+            <span className={styles.hideOnCompact}>Ajustes</span>
+          </button>
+
+          <button
+            type="button"
+            className={styles.secondaryNavBtn}
             onClick={() => void toggleDisplayMode()}
             aria-label={
               displayMode === 'fullscreen'
                 ? 'Alternar para Modo Desktop'
                 : 'Alternar para Modo Fullscreen'
             }
-            title={displayMode === 'fullscreen' ? 'Modo Desktop (F11)' : 'Modo Fullscreen TV (F11)'}
           >
             {displayMode === 'fullscreen' ? (
-              <Minimize2 size={16} aria-hidden="true" />
+              <Minimize2 size={14} aria-hidden="true" />
             ) : (
-              <Maximize2 size={16} aria-hidden="true" />
+              <Maximize2 size={14} aria-hidden="true" />
             )}
-          </button>
-
-          <button
-            type="button"
-            className={styles.hudIconBtn}
-            onClick={() => setQuickMenuOpen(true)}
-            aria-label="Abrir Menu Rápido"
-            title={`Menu Rápido (${glyphFor('quick_menu')})`}
-          >
-            <SlidersHorizontal size={16} aria-hidden="true" />
+            <span>{displayMode === 'fullscreen' ? 'Desktop' : 'TV'}</span>
           </button>
 
           {showClock ? (
@@ -468,6 +476,12 @@ export function AppShell({
               {initials}
             </span>
             <span>{profileDisplayName}</span>
+            {unlockedTrophiesCount > 0 ? (
+              <span className={styles.profileMeta} aria-hidden="true">
+                <Trophy size={11} />
+                {unlockedTrophiesCount}
+              </span>
+            ) : null}
           </button>
         </div>
       </header>

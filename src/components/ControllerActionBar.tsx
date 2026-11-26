@@ -1,8 +1,19 @@
 import { Gamepad2 } from 'lucide-react';
+import type { HubSectionId } from '../hooks/useHubNavigation';
 import { useInput } from '../input/InputProvider';
 import styles from './ControllerActionBar.module.css';
 
-export function ControllerActionBar() {
+export interface ControllerActionBarProps {
+  activeSection?: HubSectionId;
+  hasDetailView?: boolean;
+  hasGames?: boolean;
+}
+
+export function ControllerActionBar({
+  activeSection = 'home',
+  hasDetailView = false,
+  hasGames = false,
+}: ControllerActionBarProps) {
   const {
     connectedGamepads,
     displayMode,
@@ -13,6 +24,24 @@ export function ControllerActionBar() {
     toggleDisplayMode,
   } = useInput();
   const primaryPad = connectedGamepads[0] ?? null;
+
+  // Context-sensitive confirm & secondary prompts tailored to the current screen!
+  const confirmLabel =
+    hasDetailView
+      ? 'Confirmar'
+      : activeSection === 'library'
+        ? 'Abrir Jogo'
+        : activeSection === 'consoles'
+          ? 'Entrar no Console'
+          : activeSection === 'themes'
+            ? 'Aplicar Tema'
+            : hasGames && activeSection === 'home'
+              ? 'Jogar / Abrir'
+              : 'Selecionar';
+
+  const showFavoriteHint = (activeSection === 'library' && hasGames) || hasDetailView;
+  const showPageJump = activeSection === 'library' && hasGames;
+  const showBack = hasDetailView || activeSection !== 'home';
 
   return (
     <footer
@@ -31,34 +60,55 @@ export function ControllerActionBar() {
           title="Executar elemento em foco"
         >
           <span className={styles.glyph}>{glyphFor('confirm')}</span>
-          <span>Confirmar</span>
+          <span>{confirmLabel}</span>
         </button>
 
-        <button
-          type="button"
-          tabIndex={-1}
-          data-focus-ignore="true"
-          className={styles.cmdBtn}
-          aria-label="Atalho do controle: Retornar"
-          onClick={() => dispatchAction('back', 'keyboard')}
-          title="Voltar ou fechar diálogo"
-        >
-          <span className={styles.glyph}>{glyphFor('back')}</span>
-          <span>Voltar</span>
-        </button>
+        {showBack ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
+            className={styles.cmdBtn}
+            aria-label="Atalho do controle: Retornar"
+            onClick={() => dispatchAction('back', 'keyboard')}
+            title="Voltar ou fechar diálogo"
+          >
+            <span className={styles.glyph}>{glyphFor('back')}</span>
+            <span>Voltar</span>
+          </button>
+        ) : null}
 
-        <button
-          type="button"
-          tabIndex={-1}
-          data-focus-ignore="true"
-          className={styles.cmdBtn}
-          aria-label="Atalho do controle: Seção anterior"
-          onClick={() => dispatchAction('prev_tab', 'keyboard')}
-          title="Aba ou seção anterior"
-        >
-          <span className={styles.glyph}>{glyphFor('prev_tab')}</span>
-          <span>Anterior</span>
-        </button>
+        {showFavoriteHint ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
+            className={styles.cmdBtn}
+            aria-label="Atalho do controle: Favoritar"
+            onClick={() => dispatchAction('secondary', 'keyboard')}
+            title="Alternar favorito no jogo em foco"
+          >
+            <span className={styles.glyph}>{glyphFor('secondary')}</span>
+            <span>Favoritar</span>
+          </button>
+        ) : null}
+
+        {showPageJump ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
+            className={styles.cmdBtn}
+            aria-label="Atalho do controle: Próxima página"
+            onClick={() => dispatchAction('page_next', 'keyboard')}
+            title="Avançar lista rapidamente"
+          >
+            <span className={styles.glyph}>
+              {glyphFor('page_prev')}/{glyphFor('page_next')}
+            </span>
+            <span>Página</span>
+          </button>
+        ) : null}
 
         <button
           type="button"
@@ -67,10 +117,12 @@ export function ControllerActionBar() {
           className={styles.cmdBtn}
           aria-label="Atalho do controle: Próxima seção"
           onClick={() => dispatchAction('next_tab', 'keyboard')}
-          title="Próxima aba ou seção"
+          title="Alternar abas ou seções"
         >
-          <span className={styles.glyph}>{glyphFor('next_tab')}</span>
-          <span>Próxima</span>
+          <span className={styles.glyph}>
+            {glyphFor('prev_tab')}/{glyphFor('next_tab')}
+          </span>
+          <span>Seções</span>
         </button>
 
         <button

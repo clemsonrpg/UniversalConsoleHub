@@ -43,7 +43,7 @@ export function ConsolesPage({
         </div>
       </header>
 
-      <section className={styles.cardGrid} aria-label="Consoles prioritários">
+      <section className={styles.consoleCollectionGrid} aria-label="Consoles prioritários">
         {consoles.map((consoleRecord, idx) => {
           const emu = emulators.find((e) => e.consoleSlug === consoleRecord.slug);
           return (

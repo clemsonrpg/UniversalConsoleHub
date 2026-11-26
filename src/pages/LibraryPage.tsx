@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import { LayoutGrid, List, Play, Star } from 'lucide-react';
+import { LayoutGrid, List, Play, Search, Star } from 'lucide-react';
 import { resolveCoverAssetUrl } from '../api/tauriClient';
 import { getPlatformVisualMeta } from '../components/ConsoleArtwork';
 import { GameCoverArt } from '../components/GameCoverArt';
@@ -110,7 +110,9 @@ const LibraryGameItem = memo(function LibraryGameItem({
             data-focus-ignore="true"
             className={`${libStyles.cardActionBtn} ${libStyles.cardActionIcon}`}
             aria-pressed={game.isFavorite}
-            aria-label={game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`}
+            aria-label={
+              game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`
+            }
             data-gamepad-secondary="true"
             onClick={() => onToggleFavorite(game.id)}
           >
@@ -126,6 +128,7 @@ const LibraryGameItem = memo(function LibraryGameItem({
     );
   }
 
+  // Pure 2:3 Poster Cover Tile (Steam Big Picture / Playnite style — zero permanent chunky footer!)
   return (
     <article
       tabIndex={0}
@@ -133,8 +136,9 @@ const LibraryGameItem = memo(function LibraryGameItem({
       data-focus-card="true"
       onMouseEnter={() => onSelectSpotlight(game.id)}
       onFocus={() => onSelectSpotlight(game.id)}
+      onClick={() => onOpenGame?.(game.id)}
     >
-      <div className={libStyles.coverSlot} onClick={() => onOpenGame?.(game.id)}>
+      <div className={libStyles.coverSlot}>
         <GameCoverArt
           title={game.title}
           consoleSlug={game.consoleSlug}
@@ -144,11 +148,69 @@ const LibraryGameItem = memo(function LibraryGameItem({
         />
         <div className={libStyles.coverScrim} aria-hidden="true" />
         <span className={libStyles.coverConsoleBadge}>{game.consoleSlug.toUpperCase()}</span>
+
         {isMissing ? (
           <span className={libStyles.coverMissingBadge}>
             {formatGameAvailability(game.installState)}
           </span>
+        ) : game.isFavorite ? (
+          <span className={libStyles.coverFavBadge} aria-label="Favorito">
+            <Star size={11} fill="#eab308" color="#eab308" aria-hidden="true" />
+          </span>
         ) : null}
+
+        {/* Glass hover/focus quick actions — hidden at rest for pure poster elegance */}
+        <div
+          className={libStyles.coverHoverActions}
+          data-focus-ignore="true"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {canPlayPs3 ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-focus-ignore="true"
+              className={`${libStyles.hoverPillBtn} ${libStyles.hoverPillPlay}`}
+              disabled={sessionBusy || launching}
+              onClick={() => onLaunch(game.id)}
+            >
+              <Play size={12} fill="currentColor" aria-hidden="true" />
+              <span>{launching ? '...' : 'Jogar'}</span>
+            </button>
+          ) : null}
+          {onOpenGame ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-focus-ignore="true"
+              data-gamepad-primary="true"
+              className={libStyles.hoverPillBtn}
+              onClick={() => onOpenGame(game.id)}
+            >
+              Detalhes
+            </button>
+          ) : null}
+          <button
+            type="button"
+            tabIndex={-1}
+            data-focus-ignore="true"
+            className={`${libStyles.hoverPillBtn} ${libStyles.hoverPillIcon}`}
+            aria-pressed={game.isFavorite}
+            aria-label={
+              game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`
+            }
+            data-gamepad-secondary="true"
+            onClick={() => onToggleFavorite(game.id)}
+          >
+            <Star
+              size={12}
+              aria-hidden="true"
+              fill={game.isFavorite ? '#eab308' : 'none'}
+              color={game.isFavorite ? '#eab308' : 'currentColor'}
+            />
+          </button>
+        </div>
+
         <div className={libStyles.coverBottomTitle}>
           <h3 className={libStyles.cardTitle} title={game.title}>
             {game.title}
@@ -157,58 +219,13 @@ const LibraryGameItem = memo(function LibraryGameItem({
             {formatPlaytime(game.totalPlaytimeSeconds)} · {game.completionPercent}%
           </div>
         </div>
-      </div>
 
-      <div className={libStyles.progressTrack} aria-hidden="true">
-        <div
-          className={libStyles.progressFill}
-          style={{ width: `${game.completionPercent}%` }}
-        />
-      </div>
-
-      <div className={libStyles.cardFooter} data-focus-ignore="true">
-        {canPlayPs3 ? (
-          <button
-            type="button"
-            tabIndex={-1}
-            data-focus-ignore="true"
-            className={`${libStyles.cardActionBtn} ${libStyles.cardActionPlay}`}
-            disabled={sessionBusy || launching}
-            onClick={() => onLaunch(game.id)}
-          >
-            <Play size={13} fill="currentColor" aria-hidden="true" />
-            {launching ? '...' : 'Jogar'}
-          </button>
-        ) : null}
-        {onOpenGame ? (
-          <button
-            type="button"
-            tabIndex={-1}
-            data-focus-ignore="true"
-            data-gamepad-primary="true"
-            className={libStyles.cardActionBtn}
-            onClick={() => onOpenGame(game.id)}
-          >
-            Detalhes
-          </button>
-        ) : null}
-        <button
-          type="button"
-          tabIndex={-1}
-          data-focus-ignore="true"
-          className={`${libStyles.cardActionBtn} ${libStyles.cardActionIcon}`}
-          aria-pressed={game.isFavorite}
-          aria-label={game.isFavorite ? `Remover ${game.title} dos favoritos` : `Favoritar ${game.title}`}
-          data-gamepad-secondary="true"
-          onClick={() => onToggleFavorite(game.id)}
-        >
-          <Star
-            size={13}
-            aria-hidden="true"
-            fill={game.isFavorite ? '#eab308' : 'none'}
-            color={game.isFavorite ? '#eab308' : 'currentColor'}
+        <div className={libStyles.progressTrack} aria-hidden="true">
+          <div
+            className={libStyles.progressFill}
+            style={{ width: `${game.completionPercent}%` }}
           />
-        </button>
+        </div>
       </div>
     </article>
   );
@@ -237,6 +254,15 @@ export function LibraryPage({
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   const sessionBusy = Boolean(activeSession && activeSession.phase !== 'idle');
+
+  const favoritesCount = useMemo(() => games.filter((g) => g.isFavorite).length, [games]);
+  const countsByConsole = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const g of games) {
+      map.set(g.consoleSlug, (map.get(g.consoleSlug) ?? 0) + 1);
+    }
+    return map;
+  }, [games]);
 
   const availableGenres = useMemo(() => {
     const set = new Set<string>();
@@ -310,7 +336,7 @@ export function LibraryPage({
 
   return (
     <div className={libStyles.page}>
-      {/* ===== 1. CONTEXTUAL FULL-BLEED SELECTED-GAME STAGE ===== */}
+      {/* ===== 1. COMPACT FULL-BLEED CONTEXTUAL SPOTLIGHT ===== */}
       <section className={libStyles.spotlight} aria-label="Destaque da seleção da biblioteca">
         {activeCoverUrl ? (
           <div
@@ -385,9 +411,10 @@ export function LibraryPage({
               </>
             ) : (
               <>
-                <h2 className={libStyles.selectedTitle}>Sua coleção de jogos</h2>
+                <h2 className={libStyles.selectedTitle}>Sua coleção multi-console</h2>
                 <div className={libStyles.selectedMeta}>
-                  Catálogo alimentado pelas pastas locais e perfis reais dos seus consoles.
+                  Catálogo sincronizado automaticamente pelas pastas locais e perfis reais dos seus
+                  emuladores.
                 </div>
               </>
             )}
@@ -407,8 +434,83 @@ export function LibraryPage({
         </div>
       </section>
 
-      {/* ===== 2. UNBOXED FILTER RIBBON + POSTER GALLERY ===== */}
+      {/* ===== 2. STEAM BIG PICTURE STYLE COLLECTION TABS + POSTER GRID ===== */}
       <div className={libStyles.body}>
+        <div className={libStyles.collectionBar}>
+          <div className={libStyles.collectionTabs} role="group" aria-label="Coleções da biblioteca">
+            <button
+              type="button"
+              className={`${libStyles.colTab} ${
+                consoleFilter === 'all' && !favoritesOnly ? libStyles.colTabActive : ''
+              }`}
+              onClick={() => {
+                setConsoleFilter('all');
+                setFavoritesOnly(false);
+              }}
+            >
+              <span>Todos os Jogos</span>
+              <span className={libStyles.colTabCount}>{games.length}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`${libStyles.colTab} ${favoritesOnly ? libStyles.colTabActive : ''}`}
+              data-focus-default="true"
+              onClick={() => setFavoritesOnly((prev) => !prev)}
+            >
+              <Star
+                size={12}
+                aria-hidden="true"
+                fill={favoritesOnly ? 'currentColor' : 'none'}
+              />
+              <span>Favoritos</span>
+              <span className={libStyles.colTabCount}>{favoritesCount}</span>
+            </button>
+
+            {consoles
+              .filter((c) => (countsByConsole.get(c.slug) ?? 0) > 0)
+              .map((c) => (
+                <button
+                  key={c.slug}
+                  type="button"
+                  className={`${libStyles.colTab} ${
+                    consoleFilter === c.slug && !favoritesOnly ? libStyles.colTabActive : ''
+                  }`}
+                  onClick={() => {
+                    setFavoritesOnly(false);
+                    setConsoleFilter((prev) => (prev === c.slug ? 'all' : c.slug));
+                  }}
+                >
+                  <span>{c.name}</span>
+                  <span className={libStyles.colTabCount}>
+                    {countsByConsole.get(c.slug) ?? 0}
+                  </span>
+                </button>
+              ))}
+          </div>
+
+          <div className={libStyles.viewSwitch} role="group" aria-label="Modo de exibição">
+            <button
+              type="button"
+              className={`${libStyles.viewBtn} ${viewMode === 'grid' ? libStyles.viewBtnActive : ''}`}
+              aria-pressed={viewMode === 'grid'}
+              onClick={() => setViewMode('grid')}
+            >
+              <LayoutGrid size={13} aria-hidden="true" />
+              <span>Grade de Capas</span>
+            </button>
+            <button
+              type="button"
+              className={`${libStyles.viewBtn} ${viewMode === 'list' ? libStyles.viewBtnActive : ''}`}
+              aria-pressed={viewMode === 'list'}
+              onClick={() => setViewMode('list')}
+            >
+              <List size={13} aria-hidden="true" />
+              <span>Lista</span>
+            </button>
+          </div>
+        </div>
+
         <div className={libStyles.ribbon}>
           <div className={libStyles.ribbonLeft}>
             <span className={libStyles.countLabel}>Jogos Descobertos ({filteredGames.length})</span>
@@ -430,24 +532,20 @@ export function LibraryPage({
                 {label}
               </button>
             ))}
-            <button
-              type="button"
-              className={`${libStyles.catChip} ${favoritesOnly ? libStyles.catChipActive : ''}`}
-              data-focus-default="true"
-              onClick={() => setFavoritesOnly((prev) => !prev)}
-            >
-              {favoritesOnly ? '★ Favoritos' : 'Apenas Favoritos'}
-            </button>
           </div>
 
           <div className={libStyles.ribbonRight}>
-            <input
-              aria-label="Buscar jogos"
-              className={libStyles.controlInput}
-              placeholder="Buscar título ou serial..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
+            <div className={libStyles.searchWrap}>
+              <Search size={13} className={libStyles.searchIcon} aria-hidden="true" />
+              <input
+                aria-label="Buscar jogos"
+                className={libStyles.controlInput}
+                placeholder="Buscar título ou serial..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+
             <select
               aria-label="Filtrar por console"
               className={libStyles.controlSelect}
@@ -461,6 +559,7 @@ export function LibraryPage({
                 </option>
               ))}
             </select>
+
             <select
               aria-label="Ordenar jogos"
               className={libStyles.controlSelect}
@@ -472,6 +571,7 @@ export function LibraryPage({
               <option value="playtime">Tempo jogado</option>
               <option value="completion">Conclusão</option>
             </select>
+
             {availableGenres.length > 0 ? (
               <select
                 aria-label="Filtrar por categoria"
@@ -487,33 +587,14 @@ export function LibraryPage({
                 ))}
               </select>
             ) : null}
-
-            <div className={libStyles.viewSwitch} role="group" aria-label="Modo de exibição">
-              <button
-                type="button"
-                className={`${libStyles.viewBtn} ${viewMode === 'grid' ? libStyles.viewBtnActive : ''}`}
-                aria-pressed={viewMode === 'grid'}
-                onClick={() => setViewMode('grid')}
-              >
-                <LayoutGrid size={13} aria-hidden="true" />
-                <span>Grade de Capas</span>
-              </button>
-              <button
-                type="button"
-                className={`${libStyles.viewBtn} ${viewMode === 'list' ? libStyles.viewBtnActive : ''}`}
-                aria-pressed={viewMode === 'list'}
-                onClick={() => setViewMode('list')}
-              >
-                <List size={13} aria-hidden="true" />
-                <span>Lista</span>
-              </button>
-            </div>
           </div>
         </div>
 
-        {/* Quiet inline auto-discovery console shortcuts (no bulky admin card) */}
+        {/* Quiet inline auto-discovery console shortcuts */}
         <div className={libStyles.discoveryStrip}>
-          <span>Descoberta e Sincronização Automática: abra um console para escanear diretórios.</span>
+          <span>
+            Descoberta e Sincronização Automática: abra um console para escanear diretórios.
+          </span>
           {onSelectConsole ? (
             <div className={libStyles.discoveryShortcuts}>
               {consoles.map((c) => (

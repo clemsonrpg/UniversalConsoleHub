@@ -5,6 +5,7 @@
   text-align: left;
   background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 3px solid var(--platform-accent, var(--accent-primary));
   border-radius: var(--radius-md);
   padding: 0;
   display: flex;
@@ -18,17 +19,17 @@
 
 .card:hover,
 .card:focus-visible {
-  border-color: var(--accent-primary);
+  border-color: var(--platform-accent, var(--accent-primary));
   transform: translateY(-4px);
   box-shadow:
     0 22px 44px rgba(0, 0, 0, 0.56),
-    0 0 0 1px var(--accent-primary);
+    0 0 0 1px var(--platform-accent, var(--accent-primary));
 }
 
 .artBanner {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 16 / 8.5;
   overflow: hidden;
 }
 
@@ -71,10 +72,10 @@
 }
 
 .body {
-  padding: 16px 20px 20px;
+  padding: 14px 18px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   flex: 1 1 auto;
 }
 

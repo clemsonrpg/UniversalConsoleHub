@@ -347,9 +347,11 @@ export function GameDetailsPage({
 
         <section className={styles.section}>
           <h2 className={styles.sectionTitle}>Capa Local (Cache Seguro SHA-256)</h2>
-          <p className={styles.muted}>
+          <p className={styles.muted} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
             {game.coverPath
-              ? `Capa armazenada em cache autorizado: ${game.coverPath}`
+              ? game.coverPath.startsWith('data:')
+                ? 'Capa em memória (prévia visual de layout).'
+                : `Capa armazenada em cache autorizado: ${game.coverPath}`
               : 'Nenhuma capa local definida ainda. Selecione uma imagem PNG, JPEG ou WebP (até 10 MB).'}
           </p>
           <form onSubmit={handleSetCover} className={styles.page}>
