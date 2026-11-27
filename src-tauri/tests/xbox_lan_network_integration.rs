@@ -9,9 +9,7 @@ use universal_console_hub_lib::application::xbox_lan_service::XboxLanService;
 use universal_console_hub_lib::application::xbox_live_service::{
     CreateXboxProfileRequest, XboxLiveService,
 };
-use universal_console_hub_lib::domain::xbox_lan::{
-    sign_lan_request, LanTrustStatus,
-};
+use universal_console_hub_lib::domain::xbox_lan::{sign_lan_request, LanTrustStatus};
 use universal_console_hub_lib::domain::xbox_live::{XboxGamerZone, XboxSubscriptionState};
 use universal_console_hub_lib::infrastructure::db::manager::DatabaseManager;
 use universal_console_hub_lib::infrastructure::db::xbox_lan_repo::XboxLanRepository;
@@ -32,7 +30,8 @@ fn http_call(
     stream.set_write_timeout(Some(Duration::from_secs(4))).ok();
 
     let body_bytes = body.unwrap_or("").as_bytes();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -75,8 +74,13 @@ impl IsolatedHubInstance {
             dir.path().join("covers"),
             dir.path().join("backups"),
         );
-        let lan =
-            XboxLanService::new_with_instance_config(db.clone(), name, lan_port, disc_port, sl_port);
+        let lan = XboxLanService::new_with_instance_config(
+            db.clone(),
+            name,
+            lan_port,
+            disc_port,
+            sl_port,
+        );
         let console_http = XboxLiveHttpServer::start_with_console_downloader_and_lan(
             db.clone(),
             console_port,
@@ -137,14 +141,21 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         })
         .expect("create profile B");
 
-    let ov_a0 = hub_a.lan.get_overview(Some(&prof_a.id)).expect("overview A");
-    let ov_b0 = hub_b.lan.get_overview(Some(&prof_b.id)).expect("overview B");
+    let ov_a0 = hub_a
+        .lan
+        .get_overview(Some(&prof_a.id))
+        .expect("overview A");
+    let ov_b0 = hub_b
+        .lan
+        .get_overview(Some(&prof_b.id))
+        .expect("overview B");
     assert_ne!(
         ov_a0.identity.installation_id, ov_b0.identity.installation_id,
         "each Hub installation must have a distinct installation identity"
     );
     assert_ne!(
-        ov_a0.identity.identity_fingerprint, ov_b0.identity.identity_fingerprint
+        ov_a0.identity.identity_fingerprint,
+        ov_b0.identity.identity_fingerprint
     );
     assert!(ov_a0.lan_server_running && ov_b0.lan_server_running);
     assert!(ov_a0.discovery_running && ov_b0.discovery_running);
@@ -214,12 +225,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
     assert!(
         hub_a
             .lan
-            .pair_with_peer(
-                Some(&ov_b0.identity.installation_id),
-                None,
-                None,
-                wrong_pin,
-            )
+            .pair_with_peer(Some(&ov_b0.identity.installation_id), None, None, wrong_pin,)
             .is_err(),
         "wrong 6-digit PIN must strictly reject pairing"
     );
@@ -289,7 +295,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
             ("X-UCH-Session-Token", out_tok),
             ("X-UCH-Timestamp", &ts_now),
             ("X-UCH-Nonce", "nonce-tampered-sig"),
-            ("X-UCH-Signature", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            (
+                "X-UCH-Signature",
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            ),
         ],
         Some(body_str),
     );
@@ -330,7 +339,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         ],
         Some(body_str),
     );
-    assert_eq!(replay_status, 409, "replayed nonce must be rejected with 409");
+    assert_eq!(
+        replay_status, 409,
+        "replayed nonce must be rejected with 409"
+    );
 
     // =========================================================================
     // TEST C: Real Cross-Installation Social Sync (Friends, Messages, Presence)
@@ -417,8 +429,14 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         &[],
         None,
     );
-    assert!(chk_a.contains(r#""areFriends":true"#), "Hub A missing mutual friend: {chk_a}");
-    assert!(chk_b.contains(r#""areFriends":true"#), "Hub B missing mutual friend: {chk_b}");
+    assert!(
+        chk_a.contains(r#""areFriends":true"#),
+        "Hub A missing mutual friend: {chk_a}"
+    );
+    assert!(
+        chk_b.contains(r#""areFriends":true"#),
+        "Hub B missing mutual friend: {chk_b}"
+    );
 
     // Console A sends cross-Hub message to BetaJoiner360 -> Hub B receives + notifies + marks read
     let (msg_st, msg_body) = http_call(
@@ -502,8 +520,14 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         None,
     );
     assert_eq!(slp_st, 200);
-    assert!(slp_body.contains("A1B2C3D4E5F60708"), "Hub B missing synced System Link XNKID: {slp_body}");
-    assert!(slp_body.contains("48414C4F335F4C414E"), "Hub B missing synced QoS payload: {slp_body}");
+    assert!(
+        slp_body.contains("A1B2C3D4E5F60708"),
+        "Hub B missing synced System Link XNKID: {slp_body}"
+    );
+    assert!(
+        slp_body.contains("48414C4F335F4C414E"),
+        "Hub B missing synced QoS payload: {slp_body}"
+    );
 
     // Hub A sends LAN session invite -> Hub B receives notification -> accepts -> 2 participants on BOTH Hubs!
     let (inv_st, inv_body) = http_call(
@@ -529,7 +553,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         &[],
         None,
     );
-    assert!(sess_b_before.contains(&invite_id), "Hub B missing incoming session invite");
+    assert!(
+        sess_b_before.contains(&invite_id),
+        "Hub B missing incoming session invite"
+    );
 
     let (resp_inv_st, _) = http_call(
         "127.0.0.1",
@@ -537,7 +564,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         "POST",
         "/api/v1/console/sessions/invite/respond",
         &[],
-        Some(&format!(r#"{{"inviteId":"{}","action":"accept"}}"#, invite_id)),
+        Some(&format!(
+            r#"{{"inviteId":"{}","action":"accept"}}"#,
+            invite_id
+        )),
     );
     assert_eq!(resp_inv_st, 200);
 
@@ -560,11 +590,15 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
     sock_a.set_read_timeout(Some(Duration::from_secs(2))).ok();
     sock_b.set_read_timeout(Some(Duration::from_secs(2))).ok();
     let vdp_probe = b"\x00\x0CUCH_SYSLINK!";
-    sock_a.send_to(vdp_probe, "127.0.0.1:30741").expect("UDP send A->B");
+    sock_a
+        .send_to(vdp_probe, "127.0.0.1:30741")
+        .expect("UDP send A->B");
     let mut rx = [0u8; 64];
     let (n, from) = sock_b.recv_from(&mut rx).expect("UDP recv on B");
     assert_eq!(&rx[..n], vdp_probe);
-    sock_b.send_to(b"\x00\x08SL_ACK!!", from).expect("UDP reply B->A");
+    sock_b
+        .send_to(b"\x00\x08SL_ACK!!", from)
+        .expect("UDP reply B->A");
     let (n2, _) = sock_a.recv_from(&mut rx).expect("UDP recv ack on A");
     assert_eq!(&rx[..n2], b"\x00\x08SL_ACK!!");
     drop(sock_a);
@@ -593,15 +627,23 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         .expect("Hub A must continue working cleanly while peer B is offline");
 
     // Hub B comes back online with its existing SQLite DB and reconciles
-    let hub_b_restarted =
-        XboxLanService::new_with_instance_config(hub_b_db, "Hub-PC-Beta", 36691, discovery_port, 30741);
+    let hub_b_restarted = XboxLanService::new_with_instance_config(
+        hub_b_db,
+        "Hub-PC-Beta",
+        36691,
+        discovery_port,
+        30741,
+    );
     let synced = hub_b_restarted
         .reconcile_all_paired_peers()
         .expect("reconcile after reconnect");
     assert!(synced >= 1, "reconcile must sync with paired Hub A");
     let ov_b_rec = hub_b_restarted.get_overview(Some(&prof_b.id)).unwrap();
     assert!(
-        ov_b_rec.lan_sessions.iter().any(|s| s.id == offline_sess.id),
+        ov_b_rec
+            .lan_sessions
+            .iter()
+            .any(|s| s.id == offline_sess.id),
         "restarted Hub B must recover Hub A's session created during outage"
     );
 
@@ -642,4 +684,193 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
 
     hub_b_restarted.shutdown();
     hub_a.shutdown();
+}
+
+/// Phase 5.1: Validates the centralized `XboxLiveConnectionState` single source of truth
+/// across every lifecycle transition (no profile -> profile selected -> Bearer auth verified ->
+/// LAN paired -> in-game -> explicitly offline -> reconnected) AND verifies real System Link
+/// telemetry persistence via `POST /api/v1/console/systemlink/telemetry`.
+#[test]
+fn phase51_centralized_connection_state_lifecycle_and_systemlink_telemetry() {
+    use universal_console_hub_lib::domain::xbox_lan::{
+        derive_independent_online_xuid, XboxLiveConnectionState,
+    };
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+
+    let hub = IsolatedHubInstance::start("Hub-State-Test", 36950, 36951, 36952, 30760);
+
+    // 1. Before any profile exists: Hub available, profileSelected=false, offline/unauthenticated
+    let (st0, body0) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/connection-state",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(
+        st0, 200,
+        "connection-state without profile should return 200: {body0}"
+    );
+    let s0: XboxLiveConnectionState = serde_json::from_str(&body0).expect("parse state 0");
+    assert!(s0.hub_available);
+    assert!(!s0.profile_selected);
+    assert!(!s0.is_connected_to_universal_live);
+    assert!(s0.is_offline);
+    assert_eq!(s0.auth_state, "unauthenticated");
+    assert_eq!(s0.social_service_state, "offline");
+    assert_eq!(s0.game_connection_state, "offline");
+    assert!(!s0.official_microsoft_live);
+
+    // 2. Create active profile + valid Bearer token -> authenticated & connected!
+    let prof = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "GuideState360".to_string(),
+            custom_xuid: Some("E030000077AD8650".to_string()),
+            motto: Some("Phase 5.1".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create profile");
+    let connected_repo = XboxConnectedRepository::new(hub.db.clone());
+    let bearer = "uch_xl_phase51_connection_state_token_001";
+    connected_repo
+        .create_auth_session(&prof.id, bearer, "Phase51-Test", 2)
+        .expect("create auth session");
+
+    let auth_hdr = format!("Bearer {bearer}");
+    let (st1, body1) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/connection-state?xuid={}", prof.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_hdr),
+        ],
+        None,
+    );
+    assert_eq!(st1, 200);
+    let s1: XboxLiveConnectionState = serde_json::from_str(&body1).expect("parse state 1");
+    assert!(s1.profile_selected);
+    assert_eq!(s1.gamertag, "GuideState360");
+    assert_eq!(s1.xuid, "E030000077AD8650");
+    assert_eq!(
+        s1.online_xuid,
+        derive_independent_online_xuid("E030000077AD8650")
+    );
+    assert!(s1.online_xuid.starts_with("00090000"));
+    assert!(s1.auth_verified);
+    assert_eq!(s1.auth_state, "authenticated");
+    assert!(s1.is_connected_to_universal_live);
+    assert!(!s1.is_offline);
+    assert!(s1.virtual_gold_active);
+    assert_eq!(s1.social_service_state, "ready");
+    assert_eq!(s1.achievements_service_state, "ready");
+    assert_eq!(s1.game_connection_state, "in_dashboard_online");
+    assert!(!s1.official_microsoft_live);
+
+    // Bootstrap embeds the exact same connectionState + profile.onlineXuid
+    let (bs_st, bs_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/bootstrap?xuid={}", prof.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_hdr),
+        ],
+        None,
+    );
+    assert_eq!(bs_st, 200);
+    let bs_json: serde_json::Value = serde_json::from_str(&bs_body).unwrap();
+    assert_eq!(bs_json["profile"]["onlineXuid"], s1.online_xuid);
+    assert_eq!(
+        bs_json["connectionState"]["isConnectedToUniversalLive"],
+        true
+    );
+    assert_eq!(bs_json["connectionState"]["authState"], "authenticated");
+
+    // 3. Transition presence -> playing -> in_game_online
+    let (p_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/presence",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8650","presenceState":"playing","titleIdHex":"584111F7","titleName":"Minecraft: Xbox 360 Edition"}"#,
+        ),
+    );
+    assert_eq!(p_st, 200);
+    let (_, body_game) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/connection-state?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    let s_game: XboxLiveConnectionState = serde_json::from_str(&body_game).unwrap();
+    assert_eq!(s_game.game_connection_state, "in_game_online");
+    assert!(s_game.is_connected_to_universal_live);
+
+    // 4. Transition presence -> offline -> coherent offline state
+    let (off_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/presence",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E030000077AD8650","presenceState":"offline","activityText":"Offline"}"#),
+    );
+    assert_eq!(off_st, 200);
+    let (_, body_off) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/connection-state?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    let s_off: XboxLiveConnectionState = serde_json::from_str(&body_off).unwrap();
+    assert!(s_off.is_offline);
+    assert!(!s_off.is_connected_to_universal_live);
+    assert_eq!(s_off.auth_state, "offline");
+    assert_eq!(s_off.social_service_state, "offline");
+    assert_eq!(s_off.game_connection_state, "offline");
+
+    // 5. System Link packet telemetry ingestion persists into SQLite audit log
+    let (tel_st, tel_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/systemlink/telemetry",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-xnet-lan"),
+            ("Authorization", &auth_hdr),
+        ],
+        Some(
+            r#"{"localIp":"192.168.1.9","localMac":"02:AA:BB:CC:DD:EE","logicalPort":3074,"osPort":30760,"txPackets":42,"rxPackets":40,"txBytes":4096,"rxBytes":3980,"broadcastPackets":8,"unicastPackets":34,"vdpPackets":12,"udpPackets":30,"tcpPackets":0,"qosProbesSent":3,"qosProbesRecv":3,"qosResponsesSent":2,"lastQosRttMs":2,"socketErrors":0,"timeouts":0,"activeSockets":2,"natEntries":1,"titleIdHex":"4D5307E6","gameTitle":"Halo 3"}"#,
+        ),
+    );
+    assert_eq!(tel_st, 200, "telemetry failed: {tel_body}");
+    assert!(tel_body.contains("tx=42pkts/4096B"));
+    assert!(tel_body.contains("rtt=2ms"));
+
+    let logs = connected_repo.list_network_logs(25).expect("list logs");
+    assert!(
+        logs.iter()
+            .any(|l| l.endpoint == "/api/v1/console/systemlink/telemetry"
+                && l.detail.contains("mac=02:AA:BB:CC:DD:EE")
+                && l.detail.contains("vdp=12")),
+        "SQLite network logs must persist System Link telemetry"
+    );
+
+    hub.shutdown();
 }

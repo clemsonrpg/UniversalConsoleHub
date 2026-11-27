@@ -248,10 +248,10 @@ index 452ae48..24025c9 100644
  
  if(XENIA_BUILD_TESTS)
 diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
-index 16c4b0b..f7f98b6 100644
+index 16c4b0b..8e713e0 100644
 --- a/src/xenia/kernel/kernel_flags.cc
 +++ b/src/xenia/kernel/kernel_flags.cc
-@@ -3187,3 +3187,55 @@ DEFINE_bool(kernel_oobe_force, false,
+@@ -3187,3 +3187,66 @@ DEFINE_bool(kernel_oobe_force, false,
              "later guest xconfig write persists the whole block, so point it "
              "at a scratch run folder, never the user's own (phase 1099z165).",
              "Kernel");
@@ -276,11 +276,17 @@ index 16c4b0b..f7f98b6 100644
 +            "(including dash.xex) when Universal Console Hub reports online.",
 +            "Guide");
 +
-+DEFINE_bool(uch_live_guide_online_mode, false,
-+            "Experimental: report SignedInToLive(2) selectively to hud.xex "
-+            "(disabled by default because retail 17559 hud.xex renders its "
-+            "center tab cleanly in local mode while all online entries still "
-+            "route to Universal Console Hub).",
++DEFINE_bool(uch_live_guide_online_mode, true,
++            "Propagate Universal Console Hub's centralized independent Xbox "
++            "Live connection state (SignedInToLive, independent online XUID, "
++            "XLiveBaseLogonGetHR=0x001510F0, IsOnlineEnabled) to hud.xex, "
++            "gamerprofile.xex, Xam.Community.xex, and games when authenticated "
++            "with the local Hub (never contacts Microsoft servers).",
++            "Guide");
++
++DEFINE_bool(uch_live_trace_hud, false,
++            "Emit bounded [UCH-HUD-TRACE] diagnostics for hud.xex XAM/XMsg "
++            "online state queries.",
 +            "Guide");
 +
 +DEFINE_bool(uch_live_hook_games, true,
@@ -307,11 +313,16 @@ index 16c4b0b..f7f98b6 100644
 +              "Optional LAN IPv4 address advertised by XNetGetTitleXnAddr "
 +              "(auto-detected from host NIC when empty).",
 +              "Guide");
++
++DEFINE_bool(uch_xnet_log_packets, true,
++            "Emit bounded structured [UCH-XNet-PKT] System Link packet and QoS "
++            "telemetry logs and report counters to Universal Console Hub.",
++            "Guide");
 diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
-index 7f0d4c0..e6d7b13 100644
+index 7f0d4c0..f007c6b 100644
 --- a/src/xenia/kernel/kernel_flags.h
 +++ b/src/xenia/kernel/kernel_flags.h
-@@ -424,5 +424,15 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+@@ -424,5 +424,17 @@ DECLARE_bool(guide_rerun_sysapp_pass);
  DECLARE_bool(guide_watch_write_early);
  DECLARE_bool(kernel_oobe_on_fresh_console);
  DECLARE_bool(kernel_oobe_force);
@@ -320,19 +331,21 @@ index 7f0d4c0..e6d7b13 100644
 +DECLARE_string(uch_live_profile_xuid);
 +DECLARE_bool(uch_live_override_signin_state);
 +DECLARE_bool(uch_live_guide_online_mode);
++DECLARE_bool(uch_live_trace_hud);
 +DECLARE_bool(uch_live_hook_games);
 +DECLARE_int32(uch_live_poll_interval_seconds);
 +DECLARE_bool(uch_xnet_lan_enabled);
 +DECLARE_int32(uch_xnet_system_link_port);
 +DECLARE_string(uch_xnet_lan_ip);
++DECLARE_bool(uch_xnet_log_packets);
  
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..30911d4
+index 0000000..d88e737
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,2876 @@
+@@ -0,0 +1,3402 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -415,23 +428,19 @@ index 0000000..30911d4
 +constexpr uint32_t kXErrorSuccess = 0x00000000u;
 +constexpr uint32_t kXErrorIoPending = 0x000003E5u;
 +constexpr uint32_t kXStatusPending = 0x00000103u;
++constexpr uint32_t kXSubscriptionTierSilver = 3u;
 +constexpr uint32_t kXSubscriptionTierGold = 6u;
++constexpr uint32_t kXOnlineLogonConnectionEstablished = 0x001510F0u;
++constexpr uint32_t kXOnlineNatOpen = 1u;
 +constexpr uint32_t kXNetLinkUp = 0x00000025u;  // ACTIVE | 100MBPS | FULL_DUPLEX
 +constexpr uint32_t kDashboardTitleId = 0xFFFE07D1u;
 +
 +struct BridgeState {
 +  std::mutex mu;
 +  xe::Emulator* emulator = nullptr;
-+  bool hub_connected = false;
 +  bool ever_connected = false;
-+  bool is_gold = false;
-+  bool auth_verified = false;
-+  std::string active_xuid;
-+  std::string active_gamertag;
-+  int64_t active_gamerscore = 0;
-+  std::string active_presence = "online";
-+  std::string active_title_name = "Dashboard Xbox 360 (Metro 17559)";
-+  uint32_t active_title_id = kDashboardTitleId;
++  UchConnectionState conn;
++  std::string last_logged_transition;
 +  std::set<std::string> delivered_notification_ids;
 +  std::set<uint64_t> cached_friend_xuids;
 +};
@@ -444,10 +453,84 @@ index 0000000..30911d4
 +std::atomic<bool> g_blade_from_hud{false};
 +std::atomic<bool> g_hud_loaded{false};
 +std::atomic<bool> g_hub_connected{false};
++std::atomic<bool> g_live_connected{false};
 +std::atomic<bool> g_is_gold{false};
 +std::atomic<bool> g_user0_signed_in{false};
 +std::atomic<bool> g_signin_toast_sent{false};
++std::atomic<uint64_t> g_last_signin_ms{0};
++std::atomic<uint64_t> g_last_welcome_toast_ms{0};
++std::atomic<uint32_t> g_signout_streak{0};
 +std::atomic<bool> g_in_game{false};
++std::atomic<uint64_t> g_local_xuid_u64{0};
++std::atomic<uint64_t> g_online_xuid_u64{0};
++
++uint64_t SteadyNowMs() {
++  return static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count());
++}
++
++uint64_t DeriveFallbackOnlineXuid(uint64_t local_xuid) {
++  if ((local_xuid >> 48) == 0x0009ull && (local_xuid & 0xFFFFFFFFFFFFull) != 0) {
++    return local_xuid;
++  }
++  uint32_t h = 2166136261u;
++  for (int i = 0; i < 8; ++i) {
++    h ^= static_cast<uint8_t>((local_xuid >> (i * 8)) & 0xFFu);
++    h *= 16777619u;
++  }
++  return 0x0009000000000000ull | static_cast<uint64_t>(h | 1u);
++}
++
++void LogConnectionTransitionLocked(const char* trigger) {
++  const auto& c = g_state.conn;
++  const std::string summary = fmt::format(
++      "hub={} profile={} user0={} live={} offline={} auth={} gold={} "
++      "lan_paired={} social={} sessions={} game={}",
++      c.hub_available ? 1 : 0, c.profile_selected ? 1 : 0,
++      c.user0_signed_in ? 1 : 0, c.is_connected_to_universal_live ? 1 : 0,
++      c.is_offline ? 1 : 0, c.auth_state, c.virtual_gold_active ? 1 : 0,
++      c.lan_peers_paired_count, c.social_service_state,
++      c.sessions_service_state, c.game_connection_state);
++  if (summary != g_state.last_logged_transition) {
++    g_state.last_logged_transition = summary;
++    XELOGI("[UCH-Live] ConnectionState [{}] {} (gt='{}' xuid={} online_xuid={:016X})",
++           trigger, summary, c.gamertag, c.xuid, c.online_xuid_u64);
++  }
++}
++
++void SyncAtomicsFromConnLocked() {
++  const auto& c = g_state.conn;
++  g_hub_connected.store(c.hub_available);
++  g_live_connected.store(c.hub_available && c.profile_selected &&
++                         c.is_connected_to_universal_live && !c.is_offline);
++  g_is_gold.store(c.virtual_gold_active && c.hub_available && !c.is_offline);
++  if (c.local_xuid_u64 != 0) {
++    g_local_xuid_u64.store(c.local_xuid_u64);
++  }
++  if (c.online_xuid_u64 != 0) {
++    g_online_xuid_u64.store(c.online_xuid_u64);
++  }
++}
++
++void MarkHubOffline(const char* reason) {
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  auto& c = g_state.conn;
++  c.hub_available = false;
++  c.is_offline = true;
++  c.is_connected_to_universal_live = false;
++  c.auth_verified = false;
++  c.auth_state = "offline";
++  c.presence_state = "offline";
++  c.social_service_state = "offline";
++  c.sessions_service_state = "offline";
++  c.achievements_service_state = "offline";
++  c.game_connection_state = "offline";
++  c.user0_signed_in = g_user0_signed_in.load();
++  SyncAtomicsFromConnLocked();
++  LogConnectionTransitionLocked(reason);
++}
 +
 +kernel::object_ref<kernel::XModule> ResolveRealXam(
 +    kernel::KernelState* ks) {
@@ -480,7 +563,7 @@ index 0000000..30911d4
 +  std::string xuid = cvars::uch_live_profile_xuid;
 +  if (xuid.empty()) {
 +    std::lock_guard<std::mutex> lock(g_state.mu);
-+    xuid = g_state.active_xuid;
++    xuid = g_state.conn.xuid;
 +  }
 +  if (xuid.empty()) {
 +    return "";
@@ -493,7 +576,7 @@ index 0000000..30911d4
 +    return cvars::uch_live_profile_xuid;
 +  }
 +  std::lock_guard<std::mutex> lock(g_state.mu);
-+  return g_state.active_xuid;
++  return g_state.conn.xuid;
 +}
 +
 +uint64_t ParseHexXuid(const std::string& hex_str) {
@@ -994,13 +1077,49 @@ index 0000000..30911d4
 +  g_state.cached_friend_xuids = std::move(xuids);
 +}
 +
-+bool RefreshBootstrapFromHub(std::string* out_welcome_toast = nullptr) {
++void ApplyConnectionStateObjectLocked(const rapidjson::Value& cs) {
++  auto& c = g_state.conn;
++  c.hub_available = JsonBool(cs, "hubAvailable", true);
++  c.profile_selected = JsonBool(cs, "profileSelected", c.profile_selected);
++  c.auth_verified = JsonBool(cs, "authVerified", c.auth_verified);
++  c.is_offline = JsonBool(cs, "isOffline", false);
++  c.is_connected_to_universal_live =
++      JsonBool(cs, "isConnectedToUniversalLive", c.profile_selected && !c.is_offline);
++  c.virtual_gold_active = JsonBool(cs, "virtualGoldActive", c.virtual_gold_active);
++  c.lan_connected = JsonBool(cs, "lanConnected", c.lan_connected);
++  c.lan_peers_paired_count = JsonInt64(cs, "lanPeersPairedCount", c.lan_peers_paired_count);
++  c.lan_peers_online_count = JsonInt64(cs, "lanPeersOnlineCount", c.lan_peers_online_count);
++  c.friends_online_count = JsonInt64(cs, "friendsOnlineCount", c.friends_online_count);
++  c.unread_messages_count = JsonInt64(cs, "unreadMessagesCount", c.unread_messages_count);
++  c.open_sessions_count = JsonInt64(cs, "openSessionsCount", c.open_sessions_count);
++  c.gamertag = JsonString(cs, "gamertag", c.gamertag);
++  c.xuid = JsonString(cs, "xuid", c.xuid);
++  c.online_xuid = JsonString(cs, "onlineXuid", c.online_xuid);
++  c.presence_state = JsonString(cs, "presenceState", c.presence_state);
++  c.auth_state = JsonString(cs, "authState", c.auth_state);
++  c.social_service_state = JsonString(cs, "socialServiceState", c.social_service_state);
++  c.sessions_service_state = JsonString(cs, "sessionsServiceState", c.sessions_service_state);
++  c.achievements_service_state =
++      JsonString(cs, "achievementsServiceState", c.achievements_service_state);
++  c.game_connection_state = JsonString(cs, "gameConnectionState", c.game_connection_state);
++  c.user0_signed_in = g_user0_signed_in.load();
++  c.in_game = g_in_game.load();
++
++  const uint64_t lx = ParseHexXuid(c.xuid);
++  if (lx != 0) c.local_xuid_u64 = lx;
++  uint64_t ox = ParseHexXuid(c.online_xuid);
++  if (ox == 0 && c.local_xuid_u64 != 0) {
++    ox = DeriveFallbackOnlineXuid(c.local_xuid_u64);
++    c.online_xuid = fmt::format("{:016X}", ox);
++  }
++  if (ox != 0) c.online_xuid_u64 = ox;
++}
++
++bool RefreshConnectionStateFromHub() {
 +  const HttpResult r = HttpRequestLocalHub(
-+      "GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++      "GET", "/api/v1/console/connection-state" + ActiveXuidQuery());
 +  if (!r.ok) {
-+    g_hub_connected.store(false);
-+    std::lock_guard<std::mutex> lock(g_state.mu);
-+    g_state.hub_connected = false;
++    MarkHubOffline("connection-state-http-error");
 +    return false;
 +  }
 +  rapidjson::Document doc;
@@ -1008,24 +1127,84 @@ index 0000000..30911d4
 +  if (doc.HasParseError() || !doc.IsObject()) {
 +    return false;
 +  }
-+  bool is_gold = false;
 +  {
 +    std::lock_guard<std::mutex> lock(g_state.mu);
-+    g_state.hub_connected = true;
 +    g_state.ever_connected = true;
-+    g_state.auth_verified = JsonBool(doc, "authVerified", false);
++    ApplyConnectionStateObjectLocked(doc);
++    SyncAtomicsFromConnLocked();
++    LogConnectionTransitionLocked("connection-state");
++  }
++  return true;
++}
++
++bool RefreshBootstrapFromHub(std::string* out_welcome_toast = nullptr) {
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++  if (!r.ok) {
++    if (r.status == 404) {
++      // Hub reachable, but no active profile configured yet — query connection-state
++      return RefreshConnectionStateFromHub();
++    }
++    MarkHubOffline("bootstrap-http-error");
++    return false;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return false;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.ever_connected = true;
++    auto& c = g_state.conn;
++    c.hub_available = true;
++    c.auth_verified = JsonBool(doc, "authVerified", false);
++    if (doc.HasMember("connectionState") && doc["connectionState"].IsObject()) {
++      ApplyConnectionStateObjectLocked(doc["connectionState"]);
++    }
 +    if (doc.HasMember("profile") && doc["profile"].IsObject()) {
 +      const auto& p = doc["profile"];
-+      g_state.active_xuid = JsonString(p, "xuid");
-+      g_state.active_gamertag = JsonString(p, "gamertag");
-+      g_state.active_gamerscore = JsonInt64(p, "gamerscore");
-+      g_state.active_presence = JsonString(p, "presenceState", "online");
-+      g_state.is_gold = JsonBool(p, "isGold");
-+      is_gold = g_state.is_gold;
++      c.profile_selected = true;
++      c.xuid = JsonString(p, "xuid", c.xuid);
++      const std::string ox_str = JsonString(p, "onlineXuid");
++      if (!ox_str.empty()) c.online_xuid = ox_str;
++      c.gamertag = JsonString(p, "gamertag", c.gamertag);
++      c.gamerscore = JsonInt64(p, "gamerscore", c.gamerscore);
++      c.presence_state = JsonString(p, "presenceState", "online");
++      c.virtual_gold_active = JsonBool(p, "isGold", c.virtual_gold_active);
++      c.is_offline = (c.presence_state == "offline");
++      if (!doc.HasMember("connectionState")) {
++        c.is_connected_to_universal_live = !c.is_offline;
++        c.auth_state = c.is_offline
++                           ? "offline"
++                           : (c.auth_verified ? "authenticated" : "local_session");
++        c.social_service_state = c.is_offline ? "offline" : "ready";
++        c.sessions_service_state = c.is_offline ? "offline" : "ready";
++        c.achievements_service_state = c.is_offline ? "offline" : "ready";
++        c.game_connection_state =
++            c.is_offline ? "offline"
++                         : (g_in_game.load() ? "in_game_online"
++                                             : "in_dashboard_online");
++      }
++      const uint64_t lx = ParseHexXuid(c.xuid);
++      if (lx != 0) c.local_xuid_u64 = lx;
++      uint64_t ox = ParseHexXuid(c.online_xuid);
++      if (ox == 0 && c.local_xuid_u64 != 0) {
++        ox = DeriveFallbackOnlineXuid(c.local_xuid_u64);
++        c.online_xuid = fmt::format("{:016X}", ox);
++      }
++      if (ox != 0) c.online_xuid_u64 = ox;
 +    }
++    c.friends_online_count = JsonInt64(doc, "friendsOnlineCount", c.friends_online_count);
++    c.unread_messages_count = JsonInt64(doc, "unreadMessagesCount", c.unread_messages_count);
++    c.open_sessions_count = JsonInt64(doc, "openSessionsCount", c.open_sessions_count);
++    c.lan_peers_paired_count = JsonInt64(doc, "lanPeersPairedCount", c.lan_peers_paired_count);
++    c.lan_peers_online_count = JsonInt64(doc, "lanPeersOnlineCount", c.lan_peers_online_count);
++    c.user0_signed_in = g_user0_signed_in.load();
++    c.in_game = g_in_game.load();
++    SyncAtomicsFromConnLocked();
++    LogConnectionTransitionLocked("bootstrap");
 +  }
-+  g_hub_connected.store(true);
-+  g_is_gold.store(is_gold);
 +  if (out_welcome_toast) {
 +    *out_welcome_toast = JsonString(doc, "welcomeToast");
 +  }
@@ -1074,8 +1253,8 @@ index 0000000..30911d4
 +  std::string activity;
 +  {
 +    std::lock_guard<std::mutex> lock(g_state.mu);
-+    current_pres = g_state.active_presence;
-+    activity = g_state.active_title_name;
++    current_pres = g_state.conn.presence_state;
++    activity = g_state.conn.active_title_name;
 +  }
 +  const std::string body = fmt::format(
 +      "Alterar Estado de Presenca no Universal Xbox Live\n\n"
@@ -1102,10 +1281,7 @@ index 0000000..30911d4
 +  const HttpResult r =
 +      HttpRequestLocalHub("POST", "/api/v1/console/presence", payload);
 +  if (r.ok) {
-+    {
-+      std::lock_guard<std::mutex> lock(g_state.mu);
-+      g_state.active_presence = next_state;
-+    }
++    RefreshConnectionStateFromHub();
 +    QueueNativeToast(emulator, 1u, "Presenca atualizada: " + next_state);
 +  }
 +}
@@ -1354,7 +1530,7 @@ index 0000000..30911d4
 +      if (!ShowNativeKeyboardBlocking(
 +              emulator, "Gamertag do Destinatario",
 +              "Digite o Gamertag de um perfil real do Hub:",
-+              g_state.active_gamertag, &target)) {
++              g_state.conn.gamertag, &target)) {
 +        return;
 +      }
 +    }
@@ -2056,7 +2232,7 @@ index 0000000..30911d4
 +    std::string latest_title;
 +    {
 +      std::lock_guard<std::mutex> lock(g_state.mu);
-+      latest_title = g_state.active_title_name;
++      latest_title = g_state.conn.active_title_name;
 +    }
 +    if (doc.HasMember("sessions") && doc["sessions"].IsArray()) {
 +      const auto& arr = doc["sessions"].GetArray();
@@ -2105,8 +2281,8 @@ index 0000000..30911d4
 +      uint32_t tid_now = 0;
 +      {
 +        std::lock_guard<std::mutex> lock(g_state.mu);
-+        title_now = g_state.active_title_name;
-+        tid_now = g_state.active_title_id;
++        title_now = g_state.conn.active_title_name;
++        tid_now = g_state.conn.active_title_id;
 +      }
 +      const std::string payload = fmt::format(
 +          "{{\"hostXuid\":{},\"titleIdHex\":\"{:08X}\",\"gameTitle\":{},"
@@ -2180,7 +2356,7 @@ index 0000000..30911d4
 +    const HttpResult r = HttpRequestLocalHub(
 +        "GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
 +    if (!r.ok) {
-+      g_hub_connected.store(false);
++      MarkHubOffline("portal-blade-http-error");
 +      if (ShowOfflineNoticeWithReconnect(emulator, "Universal Xbox Live")) {
 +        continue;
 +      }
@@ -2190,7 +2366,11 @@ index 0000000..30911d4
 +    doc.Parse(r.body.c_str(), r.body.size());
 +    std::string gt = "Jogador";
 +    std::string xuid = ActiveXuidValue();
++    std::string online_xuid;
 +    std::string pres = "online";
++    std::string social_st = "ready";
++    std::string sessions_st = "ready";
++    std::string game_st = "in_dashboard_online";
 +    int64_t gs = 0;
 +    bool is_gold = false;
 +    bool auth_ok = false;
@@ -2203,25 +2383,37 @@ index 0000000..30911d4
 +    int64_t sl_port = 3074;
 +    std::string lan_pin = "------";
 +    if (!doc.HasParseError() && doc.IsObject()) {
-+      g_hub_connected.store(true);
 +      auth_ok = JsonBool(doc, "authVerified", false);
-+      if (doc.HasMember("profile") && doc["profile"].IsObject()) {
-+        const auto& p = doc["profile"];
-+        gt = JsonString(p, "gamertag", "Jogador");
-+        xuid = JsonString(p, "xuid");
-+        gs = JsonInt64(p, "gamerscore");
-+        pres = JsonString(p, "presenceState", "online");
-+        is_gold = JsonBool(p, "isGold");
-+        g_is_gold.store(is_gold);
++      {
 +        std::lock_guard<std::mutex> lock(g_state.mu);
-+        g_state.hub_connected = true;
 +        g_state.ever_connected = true;
-+        g_state.auth_verified = auth_ok;
-+        g_state.active_xuid = xuid;
-+        g_state.active_gamertag = gt;
-+        g_state.active_gamerscore = gs;
-+        g_state.active_presence = pres;
-+        g_state.is_gold = is_gold;
++        if (doc.HasMember("connectionState") && doc["connectionState"].IsObject()) {
++          ApplyConnectionStateObjectLocked(doc["connectionState"]);
++        }
++        if (doc.HasMember("profile") && doc["profile"].IsObject()) {
++          const auto& p = doc["profile"];
++          gt = JsonString(p, "gamertag", "Jogador");
++          xuid = JsonString(p, "xuid");
++          gs = JsonInt64(p, "gamerscore");
++          pres = JsonString(p, "presenceState", "online");
++          is_gold = JsonBool(p, "isGold");
++          g_state.conn.hub_available = true;
++          g_state.conn.profile_selected = true;
++          g_state.conn.auth_verified = auth_ok;
++          g_state.conn.xuid = xuid;
++          const std::string ox = JsonString(p, "onlineXuid");
++          if (!ox.empty()) g_state.conn.online_xuid = ox;
++          g_state.conn.gamertag = gt;
++          g_state.conn.gamerscore = gs;
++          g_state.conn.presence_state = pres;
++          g_state.conn.virtual_gold_active = is_gold;
++        }
++        SyncAtomicsFromConnLocked();
++        LogConnectionTransitionLocked("portal-blade");
++        online_xuid = g_state.conn.online_xuid;
++        social_st = g_state.conn.social_service_state;
++        sessions_st = g_state.conn.sessions_service_state;
++        game_st = g_state.conn.game_connection_state;
 +      }
 +      friends_on = JsonInt64(doc, "friendsOnlineCount");
 +      pending_reqs = JsonInt64(doc, "pendingRequestsCount");
@@ -2237,12 +2429,15 @@ index 0000000..30911d4
 +        "CONECTADO AO UNIVERSAL XBOX LIVE ({})\n"
 +        "Servidor: {} (Zero servidores Microsoft)\n\n"
 +        "Perfil: {} ({}) | Presenca: {}\n"
-+        "XUID: {} | Gamerscore: {}G\n"
++        "XUID: {} | Online ID: {} | {}G\n"
++        "Servicos: Social={} | Sessoes={} | Estado={}\n"
 +        "Amigos online: {} | Pedidos: {} | Mensagens: {}\n"
 +        "Rede LAN: {} pareado(s) ({} on) | PIN: {} | SL: {}",
 +        auth_ok ? "Autenticado" : "Rede Local", NormalizeBaseUrl(), gt,
-+        is_gold ? "Gold Virtual" : "Conta Local", pres, xuid, gs, friends_on,
-+        pending_reqs, unread_msgs, lan_paired, lan_online, lan_pin, sl_port);
++        is_gold ? "Gold Virtual" : "Conta Local", pres, xuid,
++        online_xuid.empty() ? "-" : online_xuid, gs, social_st, sessions_st,
++        game_st, friends_on, pending_reqs, unread_msgs, lan_paired, lan_online,
++        lan_pin, sl_port);
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
 +        emulator, "Universal Xbox Live - Conectado", body,
@@ -2336,9 +2531,14 @@ index 0000000..30911d4
 +  kAreUsersFriends,
 +  kIsOnlineEnabled,
 +  kGetSigninState,
++  kGetXuid,
++  kGetIndexFromXuid,
++  kGetSigninInfo,
++  kXMsgInProcessCall,
 +  kXNetEthernetLinkStatus,
 +  kXHttpConnectBlockMicrosoft,
 +  kXNetLanDispatch,
++  kHudDiagTrace,
 +};
 +
 +struct ThunkHookSlot {
@@ -2349,6 +2549,17 @@ index 0000000..30911d4
 +  bool is_game_module = false;
 +  std::string name;
 +};
++
++bool ShouldExposeOnlineForSlot(const ThunkHookSlot* slot) {
++  if (!slot || !cvars::uch_live_enabled) return false;
++  if (slot->is_hud_module) {
++    return IsOnlineForGuide();
++  }
++  if (slot->is_game_module) {
++    return IsOnlineForGames();
++  }
++  return cvars::uch_live_override_signin_state && IsOnlineForGuide();
++}
 +
 +constexpr size_t kMaxHookSlots = 512;
 +ThunkHookSlot g_slots[kMaxHookSlots];
@@ -2459,22 +2670,37 @@ index 0000000..30911d4
 +    case HookKind::kGetMembershipTier:
 +    case HookKind::kGetMembershipTierFromXuid:
 +    case HookKind::kGetSubscriptionType: {
++      const uint64_t arg0 = ctx->r[3];
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      if (g_hub_connected.load() && g_is_gold.load() &&
-+          g_user0_signed_in.load()) {
-+        ctx->r[3] = kXSubscriptionTierGold;
++      if (g_live_connected.load() && g_user0_signed_in.load()) {
++        bool matches_user = true;
++        if (slot->kind == HookKind::kGetMembershipTierFromXuid && arg0 != 0) {
++          matches_user = (arg0 == g_online_xuid_u64.load() ||
++                          arg0 == g_local_xuid_u64.load());
++        } else if (arg0 != 0) {
++          matches_user = false;
++        }
++        if (matches_user) {
++          if (slot->kind == HookKind::kGetSubscriptionType) {
++            ctx->r[3] = g_is_gold.load() ? 2u : 1u;
++          } else {
++            ctx->r[3] =
++                g_is_gold.load() ? kXSubscriptionTierGold : kXSubscriptionTierSilver;
++          }
++        }
 +      }
 +      return;
 +    }
 +
 +    case HookKind::kCheckPrivilege: {
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
 +      const uint32_t out_ptr = static_cast<uint32_t>(ctx->r[5]);
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      if (g_hub_connected.load() && g_is_gold.load() &&
++      if (user_idx == 0u && g_live_connected.load() && g_is_gold.load() &&
 +          g_user0_signed_in.load() && out_ptr && ks && ks->memory()) {
 +        auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(out_ptr);
 +        if (dst) {
@@ -2495,7 +2721,7 @@ index 0000000..30911d4
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      if (g_hub_connected.load() && user_idx == 0u && !ovl_ptr && xuids_ptr &&
++      if (g_live_connected.load() && user_idx == 0u && !ovl_ptr && xuids_ptr &&
 +          xuids_cnt > 0 && xuids_cnt <= 32 && result_ptr && ks &&
 +          ks->memory()) {
 +        auto* mem = ks->memory();
@@ -2517,62 +2743,306 @@ index 0000000..30911d4
 +
 +    case HookKind::kIsOnlineEnabled: {
 +      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      const bool allow_online =
-+          cvars::uch_live_override_signin_state ||
-+          (slot->is_hud_module && cvars::uch_live_guide_online_mode);
-+      if (allow_online && g_hub_connected.load() && user_idx == 0u &&
-+          g_user0_signed_in.load()) {
++      const uint32_t raw_ret = static_cast<uint32_t>(ctx->r[3]);
++      if (user_idx == 0u && ShouldExposeOnlineForSlot(slot)) {
 +        ctx->r[3] = 1u;
++      }
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> cnt{0};
++        if (cnt.fetch_add(1) < 30) {
++          XELOGI("[UCH-HUD-TRACE] XamUserIsOnlineEnabled(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_ret, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
 +      }
 +      return;
 +    }
 +
 +    case HookKind::kGetSigninState: {
 +      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
++      const uint32_t raw_st = static_cast<uint32_t>(ctx->r[3]);
 +      if (user_idx == 0u) {
-+        const uint32_t st = static_cast<uint32_t>(ctx->r[3]);
-+        const bool signed_in = (st >= 1u);
-+        const bool prev = g_user0_signed_in.exchange(signed_in);
-+        if (!prev && signed_in && g_hub_connected.load()) {
-+          bool expected = false;
-+          if (g_signin_toast_sent.compare_exchange_strong(expected, true)) {
-+            xe::Emulator* emu = nullptr;
-+            std::string gt;
-+            int64_t gs = 0;
-+            {
-+              std::lock_guard<std::mutex> lock(g_state.mu);
-+              emu = g_state.emulator;
-+              gt = g_state.active_gamertag;
-+              gs = g_state.active_gamerscore;
++        const uint64_t now_ms = SteadyNowMs();
++        if (raw_st >= 1u) {
++          g_signout_streak.store(0);
++          g_last_signin_ms.store(now_ms);
++          const bool prev = g_user0_signed_in.exchange(true);
++          if (!prev) {
++            std::lock_guard<std::mutex> lock(g_state.mu);
++            g_state.conn.user0_signed_in = true;
++            LogConnectionTransitionLocked("user0-signin");
++          }
++          if (!prev && g_live_connected.load()) {
++            const uint64_t last_toast = g_last_welcome_toast_ms.load();
++            bool expected = false;
++            if ((last_toast == 0 || now_ms - last_toast >= 15000u) &&
++                g_signin_toast_sent.compare_exchange_strong(expected, true)) {
++              g_last_welcome_toast_ms.store(now_ms);
++              xe::Emulator* emu = nullptr;
++              std::string gt;
++              int64_t gs = 0;
++              {
++                std::lock_guard<std::mutex> lock(g_state.mu);
++                emu = g_state.emulator;
++                gt = g_state.conn.gamertag;
++                gs = g_state.conn.gamerscore;
++              }
++              if (emu) {
++                const std::string msg = fmt::format(
++                    "Universal Xbox Live: {} conectado ({}G)",
++                    gt.empty() ? "Perfil" : gt, gs);
++                XELOGI("[UCH-Live] User 0 signed in inside Xbox 360 -> toast '{}'",
++                       msg);
++                std::thread([emu, msg]() {
++                  WorkerGuard wg;
++                  xe::threading::Sleep(std::chrono::milliseconds(1800));
++                  if (!g_stop.load()) {
++                    QueueNativeToast(emu, 3u, msg);
++                  }
++                }).detach();
++              }
 +            }
-+            if (emu) {
-+              const std::string msg = fmt::format(
-+                  "Universal Xbox Live: {} conectado ({}G)",
-+                  gt.empty() ? "Perfil" : gt, gs);
-+              XELOGI("[UCH-Live] User 0 signed in inside Xbox 360 -> toast '{}'",
-+                     msg);
-+              std::thread([emu, msg]() {
-+                WorkerGuard wg;
-+                xe::threading::Sleep(std::chrono::milliseconds(1800));
-+                if (!g_stop.load()) {
-+                  QueueNativeToast(emu, 3u, msg);
-+                }
-+              }).detach();
++          }
++          if (raw_st == 1u && ShouldExposeOnlineForSlot(slot)) {
++            ctx->r[3] = 2u;  // eXUserSigninState_SignedInToLive
++          }
++        } else if (g_user0_signed_in.load()) {
++          // Debounce transient raw_st == 0 polls during cross-module sign-in
++          // transitions (e.g. signin.xex / Xam.Community) so the Guide never
++          // flaps offline or duplicates the sign-in toast.
++          const uint64_t since_signin = now_ms - g_last_signin_ms.load();
++          const uint32_t streak = g_signout_streak.fetch_add(1) + 1;
++          if (since_signin >= 1500u && (slot->is_hud_module || streak >= 3u)) {
++            if (g_user0_signed_in.exchange(false)) {
++              std::lock_guard<std::mutex> lock(g_state.mu);
++              g_state.conn.user0_signed_in = false;
++              g_signin_toast_sent.store(false);
++              LogConnectionTransitionLocked("user0-signout");
 +            }
 +          }
 +        }
-+        const bool allow_live_state =
-+            cvars::uch_live_override_signin_state ||
-+            (slot->is_hud_module && cvars::uch_live_guide_online_mode);
-+        if (allow_live_state && st == 1u && g_hub_connected.load()) {
-+          ctx->r[3] = 2u;  // eXUserSigninState_SignedInToLive
++      }
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> cnt{0};
++        if (cnt.fetch_add(1) < 30) {
++          XELOGI("[UCH-HUD-TRACE] XamUserGetSigninState(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_st, static_cast<uint32_t>(ctx->r[3]), lr);
 +        }
++      }
++      return;
++    }
++
++    case HookKind::kGetXuid: {
++      // XamUserGetXUID(dwUserIndex=r3, dwTypeMask=r4, pXuid=r5)
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t type_mask = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t xuid_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      const uint32_t raw_ret = static_cast<uint32_t>(ctx->r[3]);
++      if (user_idx == 0u && xuid_ptr && ks && ks->memory()) {
++        auto* mem = ks->memory();
++        if (raw_ret == 0u && (type_mask & 3u) != 0u) {
++          const uint64_t real_x =
++              xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuid_ptr));
++          if (real_x != 0 && g_local_xuid_u64.load() == 0) {
++            g_local_xuid_u64.store(real_x);
++            if (g_online_xuid_u64.load() == 0) {
++              g_online_xuid_u64.store(DeriveFallbackOnlineXuid(real_x));
++            }
++          }
++        }
++        // Xbox 360 XamUserGetXUID dwTypeMask bits:
++        //   0x1 = offline XUID (E0...), 0x2 = online XUID (0009...),
++        //   0x4 = guest XUID (MUST remain E_NO_SUCH_USER for real profiles;
++        //         returning S_OK for mask=4 causes Retail 17559 hud.xex to
++        //         classify user 0 as a Guest and lock the Xbox Guide!).
++        const bool wants_online_xuid =
++            (type_mask == 2u) ||
++            (raw_ret != 0u && (type_mask & 2u) != 0u && (type_mask & 4u) == 0u);
++        if (wants_online_xuid && ShouldExposeOnlineForSlot(slot)) {
++          const uint64_t ox = GetActiveOnlineXuid();
++          if (ox != 0) {
++            xe::store_and_swap<uint64_t>(mem->TranslateVirtual(xuid_ptr), ox);
++            ctx->r[3] = kXErrorSuccess;
++          }
++        }
++      }
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> cnt{0};
++        if (cnt.fetch_add(1) < 40) {
++          uint64_t out64 = 0;
++          if (xuid_ptr && ks && ks->memory()) {
++            out64 = xe::load_and_swap<uint64_t>(
++                ks->memory()->TranslateVirtual(xuid_ptr));
++          }
++          XELOGI("[UCH-HUD-TRACE] XamUserGetXUID(u={}, mask={:X}) raw={:08X} -> ret={:08X} xuid={:016X} lr={:08X}",
++                 user_idx, type_mask, raw_ret, static_cast<uint32_t>(ctx->r[3]),
++                 out64, lr);
++        }
++      }
++      return;
++    }
++
++    case HookKind::kGetIndexFromXuid: {
++      // XamUserGetIndexFromXUID(xuid=r3, flags=r4, pIndex=r5)
++      const uint64_t query_xuid = ctx->r[3];
++      const uint32_t idx_ptr = static_cast<uint32_t>(ctx->r[5]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (static_cast<uint32_t>(ctx->r[3]) != 0u && idx_ptr &&
++          g_user0_signed_in.load() && query_xuid != 0 && ks && ks->memory()) {
++        const uint64_t ox = GetActiveOnlineXuid();
++        const uint64_t lx = GetActiveLocalXuid();
++        if (query_xuid == ox || query_xuid == lx) {
++          xe::store_and_swap<uint32_t>(ks->memory()->TranslateVirtual(idx_ptr),
++                                       0u);
++          ctx->r[3] = kXErrorSuccess;
++        }
++      }
++      return;
++    }
++
++    case HookKind::kGetSigninInfo: {
++      // XamUserGetSigninInfo(dwUserIndex=r3, dwFlags=r4, pSigninInfo=r5)
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t flags_arg = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t info_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      uint32_t raw_ret = static_cast<uint32_t>(ctx->r[3]);
++      const bool expose_online =
++          (user_idx == 0u && info_ptr && ShouldExposeOnlineForSlot(slot));
++      if (expose_online && raw_ret != 0u && (flags_arg & 1u) != 0u && ks &&
++          ks->processor() && slot->real_addr) {
++        // Real LLE xam.xex rejects ONLINE_XUID_ONLY (flags=1) on offline local
++        // profiles. Re-query with OFFLINE_XUID_ONLY (flags=2) to populate
++        // gamertag/sponsor fields cleanly, then supply our independent online
++        // XUID + SignedInToLive state.
++        ctx->r[3] = user_idx;
++        ctx->r[4] = 2u;
++        ctx->r[5] = info_ptr;
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++        raw_ret = static_cast<uint32_t>(ctx->r[3]);
++      }
++      if (raw_ret == 0u && expose_online && ks && ks->memory()) {
++        auto* base = ks->memory()->TranslateVirtual<uint8_t*>(info_ptr);
++        if (base) {
++          const uint32_t cur_flags = xe::load_and_swap<uint32_t>(base + 0x08);
++          xe::store_and_swap<uint32_t>(base + 0x08, cur_flags | 1u);
++          xe::store_and_swap<uint32_t>(base + 0x0C, 2u);  // SignedInToLive
++          const bool offline_only = (flags_arg & 2u) != 0u;
++          const bool online_only = (flags_arg & 1u) != 0u;
++          const uint64_t cur_xuid = xe::load_and_swap<uint64_t>(base + 0x00);
++          const uint64_t ox = GetActiveOnlineXuid();
++          if (!offline_only && ox != 0 && (online_only || cur_xuid == 0)) {
++            xe::store_and_swap<uint64_t>(base + 0x00, ox);
++          }
++          ctx->r[3] = kXErrorSuccess;
++        }
++      }
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> cnt{0};
++        if (cnt.fetch_add(1) < 30) {
++          uint64_t out_xuid = 0;
++          uint32_t out_state = 0;
++          if (info_ptr && ks && ks->memory()) {
++            auto* b = ks->memory()->TranslateVirtual<uint8_t*>(info_ptr);
++            if (b) {
++              out_xuid = xe::load_and_swap<uint64_t>(b + 0x00);
++              out_state = xe::load_and_swap<uint32_t>(b + 0x0C);
++            }
++          }
++          XELOGI("[UCH-HUD-TRACE] XamUserGetSigninInfo(u={}, f={:X}) ret={:08X} xuid={:016X} st={} lr={:08X}",
++                 user_idx, flags_arg, static_cast<uint32_t>(ctx->r[3]),
++                 out_xuid, out_state, lr);
++        }
++      }
++      return;
++    }
++
++    case HookKind::kXMsgInProcessCall: {
++      // XMsgInProcessCall(dwAppId=r3, dwMessage=r4, pBuffer=r5, cbBuffer=r6)
++      const uint32_t app_id = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t msg_id = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t buf_len = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
++
++      if (app_id == 0xFCu && ShouldExposeOnlineForSlot(slot)) {
++        if (msg_id == 0x00058003u) {
++          // XLiveBaseLogonGetHR: retail 17559 hud.xex requires
++          // XONLINE_S_LOGON_CONNECTION_ESTABLISHED (0x001510F0) to display the
++          // connected Xbox Live Guide instead of "Connect to Xbox Live".
++          ctx->r[3] = kXOnlineLogonConnectionEstablished;
++          if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++            static std::atomic<int> cnt{0};
++            if (cnt.fetch_add(1) < 20) {
++              XELOGI("[UCH-HUD-TRACE] XMsgInProcessCall(FC, 58003) -> {:08X} lr={:08X}",
++                     kXOnlineLogonConnectionEstablished, lr);
++            }
++          }
++          return;
++        }
++        if (msg_id == 0x00058006u && buf_ptr && buf_len >= 4u && ks &&
++            ks->memory()) {
++          // XLiveBaseGetNatType -> NAT Open
++          xe::store_and_swap<uint32_t>(ks->memory()->TranslateVirtual(buf_ptr),
++                                       kXOnlineNatOpen);
++          ctx->r[3] = kXErrorSuccess;
++          return;
++        }
++      }
++
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++
++      if (app_id == 0xFCu && msg_id == 0x00058004u &&
++          static_cast<uint32_t>(ctx->r[3]) != 0u &&
++          ShouldExposeOnlineForSlot(slot) && buf_ptr && buf_len >= 4u && ks &&
++          ks->memory()) {
++        xe::store_and_swap<uint32_t>(ks->memory()->TranslateVirtual(buf_ptr),
++                                     1u);
++        ctx->r[3] = kXErrorSuccess;
++      }
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> all_cnt{0};
++        if (all_cnt.fetch_add(1) < 40) {
++          XELOGI("[UCH-HUD-TRACE] XMsgInProcessCall({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
++                 app_id, msg_id, buf_ptr, buf_len,
++                 static_cast<uint32_t>(ctx->r[3]), lr);
++        }
++      }
++      return;
++    }
++
++    case HookKind::kHudDiagTrace: {
++      const uint32_t a0 = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t a1 = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t a2 = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t a3 = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
++      static std::atomic<int> dcnt{0};
++      if (cvars::uch_live_trace_hud && dcnt.fetch_add(1) < 120) {
++        XELOGI("[UCH-HUD-TRACE] {}({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
++               slot->name, a0, a1, a2, a3, ret, lr);
 +      }
 +      return;
 +    }
@@ -2581,10 +3051,7 @@ index 0000000..30911d4
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      const bool allow_net =
-+          cvars::uch_live_override_signin_state ||
-+          (slot->is_hud_module && cvars::uch_live_guide_online_mode);
-+      if (allow_net && g_hub_connected.load()) {
++      if (ShouldExposeOnlineForSlot(slot) || g_hub_connected.load()) {
 +        ctx->r[3] = kXNetLinkUp;
 +      }
 +      return;
@@ -2696,6 +3163,18 @@ index 0000000..30911d4
 +  if (name == "XamUserGetSigninState") {
 +    return HookKind::kGetSigninState;
 +  }
++  if (name == "XamUserGetXUID") {
++    return HookKind::kGetXuid;
++  }
++  if (name == "XamUserGetIndexFromXUID") {
++    return HookKind::kGetIndexFromXuid;
++  }
++  if (name == "XamUserGetSigninInfo") {
++    return HookKind::kGetSigninInfo;
++  }
++  if ((is_hud || is_game) && name == "XMsgInProcessCall") {
++    return HookKind::kXMsgInProcessCall;
++  }
 +  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
 +    return HookKind::kXNetEthernetLinkStatus;
 +  }
@@ -2706,20 +3185,33 @@ index 0000000..30911d4
 +      uch_xnet::IsGameNetDllExportHookable(name)) {
 +    return HookKind::kXNetLanDispatch;
 +  }
++  if (is_hud && cvars::uch_live_trace_hud &&
++      (name == "XamUserGetGamerTag" || name == "XamUserIsPartialProfile" ||
++       name == "XamUserIsGuest" || name == "XamPartyGetUserList" ||
++       name == "XamGetOnlineSchema" || name == "XamQueryLiveHiveA" ||
++       name == "XamFeatureEnabled" || name == "XMsgSystemProcessCall" ||
++       name == "XMsgStartIORequest" || name == "XMsgStartIORequestEx" ||
++       name == "XamGetUserPresetPresenceState")) {
++    return HookKind::kHudDiagTrace;
++  }
 +  return HookKind::kNone;
 +}
 +
-+bool IsHudOrProfileSystemModule(const std::string& name) {
++bool IsHudSystemModule(const std::string& name) {
++  // Strictly scope Guide online-state hooks (XLiveBaseLogonGetHR=0x001510F0,
++  // online XUID, SignedInToLive) to Retail 17559 hud.xex only. Exposing
++  // XLiveBaseLogonGetHR to Xam.Community.xex or dash.xex triggers Microsoft
++  // community backend calls that fail with Status Code d000000f.
 +  return xe::utf8::equal_case(name, "hud") ||
-+         xe::utf8::equal_case(name, "hud.xex") ||
-+         xe::utf8::equal_case(name, "gamerprofile") ||
-+         xe::utf8::equal_case(name, "gamerprofile.xex");
++         xe::utf8::equal_case(name, "hud.xex");
 +}
 +
 +bool IsTargetSystemModule(const std::string& name) {
 +  return xe::utf8::equal_case(name, "dash") ||
 +         xe::utf8::equal_case(name, "dash.xex") ||
-+         IsHudOrProfileSystemModule(name) ||
++         IsHudSystemModule(name) ||
++         xe::utf8::equal_case(name, "gamerprofile") ||
++         xe::utf8::equal_case(name, "gamerprofile.xex") ||
 +         xe::utf8::equal_case(name, "Xam.Community") ||
 +         xe::utf8::equal_case(name, "Xam.Community.xex") ||
 +         xe::utf8::equal_case(name, "signin") ||
@@ -2770,6 +3262,34 @@ index 0000000..30911d4
 +bool IsHubConnected() { return g_hub_connected.load(); }
 +
 +bool IsVirtualGoldActive() { return g_is_gold.load(); }
++
++bool IsOnlineForGuide() {
++  return cvars::uch_live_enabled && cvars::uch_live_guide_online_mode &&
++         g_hub_connected.load() && g_live_connected.load() &&
++         g_user0_signed_in.load();
++}
++
++bool IsOnlineForGames() {
++  return cvars::uch_live_enabled && g_hub_connected.load() &&
++         g_live_connected.load() && g_user0_signed_in.load();
++}
++
++uint64_t GetActiveOnlineXuid() {
++  const uint64_t ox = g_online_xuid_u64.load();
++  if (ox != 0) return ox;
++  const uint64_t lx = g_local_xuid_u64.load();
++  return lx != 0 ? DeriveFallbackOnlineXuid(lx) : 0ull;
++}
++
++uint64_t GetActiveLocalXuid() { return g_local_xuid_u64.load(); }
++
++UchConnectionState GetConnectionStateSnapshot() {
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  UchConnectionState snap = g_state.conn;
++  snap.user0_signed_in = g_user0_signed_in.load();
++  snap.in_game = g_in_game.load();
++  return snap;
++}
 +
 +bool CheckAreUsersFriendsCached(uint64_t target_xuid) {
 +  if (target_xuid == 0) return false;
@@ -2889,9 +3409,15 @@ index 0000000..30911d4
 +  {
 +    std::lock_guard<std::mutex> lock(g_state.mu);
 +    g_state.emulator = emulator;
-+    g_state.active_title_id = title_id;
-+    g_state.active_title_name = clean_title;
-+    g_state.active_presence = next_state;
++    g_state.conn.in_game = !is_dash;
++    g_state.conn.active_title_id = title_id;
++    g_state.conn.active_title_name = clean_title;
++    g_state.conn.presence_state = next_state;
++    g_state.conn.game_connection_state =
++        g_state.conn.is_connected_to_universal_live
++            ? (is_dash ? "in_dashboard_online" : "in_game_online")
++            : "offline";
++    LogConnectionTransitionLocked(is_dash ? "title-dashboard" : "title-game");
 +  }
 +  uch_xnet::SetActiveTitle(title_id, clean_title);
 +  XELOGI("[UCH-Live] Title loaded {:08X} '{}' -> updating Hub presence '{}'",
@@ -2965,8 +3491,8 @@ index 0000000..30911d4
 +  if (!is_sys && !is_game) {
 +    return;
 +  }
-+  const bool is_hud = IsHudOrProfileSystemModule(mod_name) ||
-+                      IsHudOrProfileSystemModule(bound_name);
++  const bool is_hud = IsHudSystemModule(mod_name) ||
++                      IsHudSystemModule(bound_name);
 +  if (xe::utf8::equal_case(mod_name, "hud") ||
 +      xe::utf8::equal_case(mod_name, "hud.xex") ||
 +      xe::utf8::equal_case(bound_name, "hud.xex")) {
@@ -3077,8 +3603,8 @@ index 0000000..30911d4
 +        std::string title_now;
 +        {
 +          std::lock_guard<std::mutex> lock(g_state.mu);
-+          tid_now = g_state.active_title_id;
-+          title_now = g_state.active_title_name;
++          tid_now = g_state.conn.active_title_id;
++          title_now = g_state.conn.active_title_name;
 +        }
 +        const std::string pres_payload = fmt::format(
 +            "{{\"xuid\":{},\"presenceState\":\"playing\",\"activityText\":{},"
@@ -3094,6 +3620,7 @@ index 0000000..30911d4
 +            EscapeJsonString(ActiveXuidValue()));
 +        HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
 +      }
++      RefreshConnectionStateFromHub();
 +    }
 +
 +    const int base_interval =
@@ -3105,7 +3632,7 @@ index 0000000..30911d4
 +      const int effective_interval =
 +          consecutive_failures == 0
 +              ? (g_in_game.load() ? std::max(base_interval, 10) : base_interval)
-+              : std::min(base_interval * (consecutive_failures + 1), 18);
++              : std::min(base_interval * (consecutive_failures + 1), 12);
 +      for (int i = 0; i < effective_interval * 10 && !g_stop.load(); ++i) {
 +        xe::threading::Sleep(std::chrono::milliseconds(100));
 +      }
@@ -3130,8 +3657,15 @@ index 0000000..30911d4
 +        }
 +      }
 +
-+      // Periodically refresh friends cache for XamUserAreUsersFriends
-+      if ((++tick_count % 3u) == 0u) {
++      // Periodically refresh centralized connection state & friends cache
++      ++tick_count;
++      if ((tick_count % 2u) == 0u) {
++        if (!RefreshConnectionStateFromHub()) {
++          ++consecutive_failures;
++          continue;
++        }
++      }
++      if ((tick_count % 3u) == 0u) {
 +        RefreshFriendsCacheFromHub();
 +      }
 +
@@ -3139,7 +3673,7 @@ index 0000000..30911d4
 +          "GET", "/api/v1/console/notifications" + ActiveXuidQuery());
 +      if (!nr.ok) {
 +        if (nr.status == 0) {
-+          g_hub_connected.store(false);
++          MarkHubOffline("notifications-poll-disconnect");
 +          ++consecutive_failures;
 +        }
 +        continue;
@@ -3197,12 +3731,17 @@ index 0000000..30911d4
 +  g_blade_from_hud.store(false);
 +  g_hud_loaded.store(false);
 +  g_hub_connected.store(false);
++  g_live_connected.store(false);
 +  g_is_gold.store(false);
 +  g_user0_signed_in.store(false);
 +  g_signin_toast_sent.store(false);
 +  g_in_game.store(false);
++  g_local_xuid_u64.store(0);
++  g_online_xuid_u64.store(0);
 +  std::lock_guard<std::mutex> lock(g_state.mu);
 +  g_state.emulator = nullptr;
++  g_state.conn = UchConnectionState{};
++  g_state.last_logged_transition.clear();
 +  g_state.cached_friend_xuids.clear();
 +}
 +
@@ -3211,10 +3750,10 @@ index 0000000..30911d4
 +}  // namespace xe
 diff --git a/src/xenia/kernel/uch_live_bridge.h b/src/xenia/kernel/uch_live_bridge.h
 new file mode 100644
-index 0000000..03f7fd0
+index 0000000..ae84687
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,118 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -3269,9 +3808,48 @@ index 0000000..03f7fd0
 +                               const std::string& ach_desc,
 +                               uint32_t gamerscore);
 +
++// Authoritative single-source-of-truth snapshot of Universal Xbox Live
++// connectivity inside Xenia (synchronized with Hub's XboxLiveConnectionState
++// and shared identically across LLE hooks, HLE xam_user/xlivebase, and XNet).
++struct UchConnectionState {
++  bool hub_available = false;
++  bool profile_selected = false;
++  bool user0_signed_in = false;
++  bool auth_verified = false;
++  bool is_offline = true;
++  bool is_connected_to_universal_live = false;
++  bool virtual_gold_active = false;
++  bool lan_connected = false;
++  bool in_game = false;
++  uint32_t active_title_id = 0xFFFE07D1u;
++  int64_t gamerscore = 0;
++  int64_t lan_peers_paired_count = 0;
++  int64_t lan_peers_online_count = 0;
++  int64_t friends_online_count = 0;
++  int64_t unread_messages_count = 0;
++  int64_t open_sessions_count = 0;
++  uint64_t local_xuid_u64 = 0;
++  uint64_t online_xuid_u64 = 0;
++  std::string xuid;
++  std::string online_xuid;
++  std::string gamertag;
++  std::string presence_state = "offline";
++  std::string auth_state = "offline";
++  std::string social_service_state = "offline";
++  std::string sessions_service_state = "offline";
++  std::string achievements_service_state = "offline";
++  std::string game_connection_state = "offline";
++  std::string active_title_name = "Dashboard Xbox 360 (Metro 17559)";
++};
++
 +// Lock-free / cached state queries safe to invoke from XAM HLE/LLE hot paths.
 +bool IsHubConnected();
 +bool IsVirtualGoldActive();
++bool IsOnlineForGuide();
++bool IsOnlineForGames();
++uint64_t GetActiveOnlineXuid();
++uint64_t GetActiveLocalXuid();
++UchConnectionState GetConnectionStateSnapshot();
 +bool CheckAreUsersFriendsCached(uint64_t target_xuid);
 +
 +// Cleanly stops all background polling and dialog workers before PowerOff /
@@ -3296,10 +3874,10 @@ index 0000000..03f7fd0
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
 diff --git a/src/xenia/kernel/uch_xnet_lan.cc b/src/xenia/kernel/uch_xnet_lan.cc
 new file mode 100644
-index 0000000..f5f598b
+index 0000000..adc0fa7
 --- /dev/null
 +++ b/src/xenia/kernel/uch_xnet_lan.cc
-@@ -0,0 +1,2524 @@
+@@ -0,0 +1,3033 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — Real XNet + System Link UDP/VDP LAN Engine for Xenia
@@ -3604,6 +4182,7 @@ index 0000000..f5f598b
 +  uint16_t os_bound_port = 0;
 +  uint32_t event_handle = 0;
 +  uint32_t event_mask = 0;
++  uint32_t ready_events = 0;
 +};
 +
 +struct QosListenerEntry {
@@ -3611,6 +4190,25 @@ index 0000000..f5f598b
 +  std::vector<uint8_t> payload;
 +  uint32_t bits_per_sec = 0;
 +  bool enabled = true;
++};
++
++struct XNetTelemetryCounters {
++  std::atomic<uint64_t> tx_packets{0};
++  std::atomic<uint64_t> rx_packets{0};
++  std::atomic<uint64_t> tx_bytes{0};
++  std::atomic<uint64_t> rx_bytes{0};
++  std::atomic<uint64_t> broadcast_packets{0};
++  std::atomic<uint64_t> unicast_packets{0};
++  std::atomic<uint64_t> vdp_packets{0};
++  std::atomic<uint64_t> udp_packets{0};
++  std::atomic<uint64_t> tcp_packets{0};
++  std::atomic<uint64_t> qos_probes_sent{0};
++  std::atomic<uint64_t> qos_probes_recv{0};
++  std::atomic<uint64_t> qos_responses_sent{0};
++  std::atomic<uint32_t> last_qos_rtt_ms{0};
++  std::atomic<uint64_t> socket_errors{0};
++  std::atomic<uint64_t> timeouts{0};
++  std::atomic<uint64_t> pkt_log_count{0};
 +};
 +
 +struct XNetState {
@@ -3627,6 +4225,7 @@ index 0000000..f5f598b
 +  std::string active_title_name = "Xbox 360 Title";
 +
 +  std::chrono::steady_clock::time_point last_hub_sync{};
++  std::chrono::steady_clock::time_point last_telemetry_push{};
 +  std::vector<PeerEndpointInfo> hub_peers;
 +  std::vector<SyncedSessionInfo> hub_sessions;
 +
@@ -3644,10 +4243,25 @@ index 0000000..f5f598b
 +  SOCKET qos_socket = INVALID_SOCKET;
 +#endif
 +  std::thread qos_thread;
++  XNetTelemetryCounters telemetry;
 +};
 +
 +XNetState g_xnet;
 +thread_local uint32_t t_last_wsa_error = 0;
++
++std::string FormatMacColon(const std::array<uint8_t, 6>& mac) {
++  return fmt::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", mac[0],
++                     mac[1], mac[2], mac[3], mac[4], mac[5]);
++}
++
++bool ShouldEmitPacketLog(bool always_log) {
++  if (!cvars::uch_xnet_log_packets) return false;
++  const uint64_t n = g_xnet.telemetry.pkt_log_count.fetch_add(1);
++  if (always_log) return n < 512;
++  return n < 64 || (n % 100) == 0;
++}
++
++void ReportTelemetryToHub(bool force);
 +
 +void EnsureWsaStartedLocked() {
 +#if XE_PLATFORM_WIN32
@@ -4047,23 +4661,29 @@ index 0000000..f5f598b
 +      if (magic != kQosMagic) continue;
 +      std::array<uint8_t, 8> req_xnkid = {};
 +      std::memcpy(req_xnkid.data(), buf + 4, 8);
++      const bool is_diag_ping = std::all_of(
++          req_xnkid.begin(), req_xnkid.end(), [](uint8_t b) { return b == 0; });
 +      std::vector<uint8_t> reply;
 +      {
 +        std::lock_guard<std::mutex> lock(g_xnet.mu);
 +        auto it = g_xnet.qos_listeners.find(req_xnkid);
-+        if (it == g_xnet.qos_listeners.end() || !it->second.enabled) {
++        bool has_listener =
++            (it != g_xnet.qos_listeners.end() && it->second.enabled);
++        if (!has_listener) {
 +          // Respond with first active listener if wildcard probe
-+          bool found = false;
 +          for (const auto& kv : g_xnet.qos_listeners) {
 +            if (kv.second.enabled) {
 +              it = g_xnet.qos_listeners.find(kv.first);
-+              found = true;
++              has_listener = true;
 +              break;
 +            }
 +          }
-+          if (!found) continue;
 +        }
-+        const auto& payload = it->second.payload;
++        if (!has_listener && !is_diag_ping) {
++          continue;
++        }
++        const std::vector<uint8_t> empty_payload;
++        const auto& payload = has_listener ? it->second.payload : empty_payload;
 +        reply.reserve(14 + payload.size());
 +        reply.push_back('U');
 +        reply.push_back('C');
@@ -4077,6 +4697,14 @@ index 0000000..f5f598b
 +      ::sendto(s, reinterpret_cast<const char*>(reply.data()),
 +               static_cast<int>(reply.size()), 0,
 +               reinterpret_cast<const sockaddr*>(&from), from_len);
++      g_xnet.telemetry.qos_responses_sent.fetch_add(1);
++      if (ShouldEmitPacketLog(true)) {
++        XELOGI(
++            "[UCH-XNet-PKT] dir=TX proto=QOS_RESP dst={}:{} xnkid={} bytes={}",
++            HostOrderIpv4ToString(ntohl(from.sin_addr.s_addr)),
++            ntohs(from.sin_port), BytesToHex(req_xnkid.data(), 8),
++            reply.size());
++      }
 +    }
 +  });
 +#endif
@@ -4087,7 +4715,10 @@ index 0000000..f5f598b
 +                     uint16_t* out_rtt_ms, std::vector<uint8_t>* out_payload) {
 +#if XE_PLATFORM_WIN32
 +  SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-+  if (s == INVALID_SOCKET) return false;
++  if (s == INVALID_SOCKET) {
++    g_xnet.telemetry.socket_errors.fetch_add(1);
++    return false;
++  }
 +  DWORD rcv_to = 350;
 +  ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to),
 +               sizeof(rcv_to));
@@ -4098,11 +4729,14 @@ index 0000000..f5f598b
 +  probe[3] = 'Q';
 +  std::memcpy(probe + 4, xnkid.data(), 8);
 +
++  const uint16_t qos_dst_port =
++      static_cast<uint16_t>(target_sl_port + kQosPortOffset);
 +  sockaddr_in dst = {};
 +  dst.sin_family = AF_INET;
 +  dst.sin_addr.s_addr = htonl(target_ip_host);
-+  dst.sin_port = htons(static_cast<uint16_t>(target_sl_port + kQosPortOffset));
++  dst.sin_port = htons(qos_dst_port);
 +
++  g_xnet.telemetry.qos_probes_sent.fetch_add(1);
 +  auto t0 = std::chrono::steady_clock::now();
 +  ::sendto(s, reinterpret_cast<const char*>(probe), sizeof(probe), 0,
 +           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
@@ -4119,14 +4753,93 @@ index 0000000..f5f598b
 +                  std::chrono::steady_clock::now() - t0)
 +                  .count();
 +    *out_rtt_ms = static_cast<uint16_t>(std::clamp<int64_t>(dt, 1, 9999));
++    g_xnet.telemetry.qos_probes_recv.fetch_add(1);
++    g_xnet.telemetry.last_qos_rtt_ms.store(*out_rtt_ms);
 +    uint16_t plen = (static_cast<uint16_t>(resp[12]) << 8) | resp[13];
 +    if (14 + plen <= n && out_payload) {
 +      out_payload->assign(resp + 14, resp + 14 + plen);
 +    }
++    if (ShouldEmitPacketLog(true)) {
++      XELOGI(
++          "[UCH-XNet-PKT] dir=RX proto=QOS_REPLY src={}:{} xnkid={} rtt={}ms "
++          "payload={}B",
++          HostOrderIpv4ToString(target_ip_host), qos_dst_port,
++          BytesToHex(xnkid.data(), 8), *out_rtt_ms, plen);
++    }
 +    return true;
++  }
++  g_xnet.telemetry.timeouts.fetch_add(1);
++  if (ShouldEmitPacketLog(true)) {
++    XELOGI("[UCH-XNet-PKT] dir=RX proto=QOS_TIMEOUT dst={}:{} xnkid={}",
++           HostOrderIpv4ToString(target_ip_host), qos_dst_port,
++           BytesToHex(xnkid.data(), 8));
 +  }
 +#endif
 +  return false;
++}
++
++void ReportTelemetryToHub(bool force) {
++  if (!cvars::uch_xnet_log_packets) return;
++  const uint64_t tx_pkts = g_xnet.telemetry.tx_packets.load();
++  const uint64_t rx_pkts = g_xnet.telemetry.rx_packets.load();
++  const uint64_t qos_s = g_xnet.telemetry.qos_probes_sent.load();
++  const uint64_t qos_resp = g_xnet.telemetry.qos_responses_sent.load();
++  if (tx_pkts == 0 && rx_pkts == 0 && qos_s == 0 && qos_resp == 0) {
++    return;
++  }
++
++  std::string local_ip, local_mac, title_name;
++  uint16_t logical_port = 3074, os_port = 3074;
++  uint32_t title_id = 0, active_socks = 0, nat_cnt = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto now = std::chrono::steady_clock::now();
++    if (!force && g_xnet.last_telemetry_push.time_since_epoch().count() != 0 &&
++        std::chrono::duration_cast<std::chrono::seconds>(
++            now - g_xnet.last_telemetry_push)
++                .count() < 15) {
++      return;
++    }
++    g_xnet.last_telemetry_push = now;
++    local_ip = HostOrderIpv4ToString(g_xnet.local_lan_ip_host);
++    local_mac = FormatMacColon(g_xnet.local_mac);
++    logical_port = g_xnet.logical_system_link_port;
++    os_port = g_xnet.os_system_link_port;
++    title_id = g_xnet.active_title_id;
++    title_name = g_xnet.active_title_name;
++    active_socks = static_cast<uint32_t>(g_xnet.sockets.size());
++    nat_cnt = static_cast<uint32_t>(g_xnet.virt_to_nat.size());
++  }
++
++  const std::string body = fmt::format(
++      "{{\"localIp\":{},\"localMac\":{},\"logicalPort\":{},\"osPort\":{},"
++      "\"txPackets\":{},\"rxPackets\":{},\"txBytes\":{},\"rxBytes\":{},"
++      "\"broadcastPackets\":{},\"unicastPackets\":{},\"vdpPackets\":{},"
++      "\"udpPackets\":{},\"tcpPackets\":{},\"qosProbesSent\":{},"
++      "\"qosProbesRecv\":{},\"qosResponsesSent\":{},\"lastQosRttMs\":{},"
++      "\"socketErrors\":{},\"timeouts\":{},\"activeSockets\":{},\"natEntries\":{},"
++      "\"titleIdHex\":\"{:08X}\",\"gameTitle\":{}}}",
++      EscapeJson(local_ip), EscapeJson(local_mac), logical_port, os_port,
++      tx_pkts, rx_pkts, g_xnet.telemetry.tx_bytes.load(),
++      g_xnet.telemetry.rx_bytes.load(),
++      g_xnet.telemetry.broadcast_packets.load(),
++      g_xnet.telemetry.unicast_packets.load(),
++      g_xnet.telemetry.vdp_packets.load(), g_xnet.telemetry.udp_packets.load(),
++      g_xnet.telemetry.tcp_packets.load(), qos_s,
++      g_xnet.telemetry.qos_probes_recv.load(), qos_resp,
++      g_xnet.telemetry.last_qos_rtt_ms.load(),
++      g_xnet.telemetry.socket_errors.load(), g_xnet.telemetry.timeouts.load(),
++      active_socks, nat_cnt, title_id, EscapeJson(title_name));
++
++  if (force) {
++    HubHttpLoopback("POST", "/api/v1/console/systemlink/telemetry", body,
++                    nullptr);
++  } else {
++    std::thread([body]() {
++      HubHttpLoopback("POST", "/api/v1/console/systemlink/telemetry", body,
++                      nullptr);
++    }).detach();
++  }
 +}
 +
 +uint32_t TranslateWsaOptionLevel(uint32_t xbox_level) {
@@ -4179,6 +4892,7 @@ index 0000000..f5f598b
 +
 +  const bool is_broadcast =
 +      (dst_ip_host == 0xFFFFFFFFu) || ((dst_ip_host & 0xFFu) == 0xFFu);
++  const char* proto_tag = sock.is_vdp ? "VDP" : "UDP";
 +
 +  if (is_broadcast) {
 +    RefreshHubSystemLinkCache(false);
@@ -4197,20 +4911,29 @@ index 0000000..f5f598b
 +    // 2. Direct unicast fan-out to every paired Hub LAN peer (works across
 +    //    Wi-Fi broadcast filters AND dual same-machine Xenia instances!)
 +    std::vector<std::pair<uint32_t, uint16_t>> targets;
++    std::string local_mac_str;
++    uint16_t local_os_port = sock.os_bound_port;
 +    {
 +      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      local_mac_str = FormatMacColon(g_xnet.local_mac);
 +      for (const auto& p : g_xnet.hub_peers) {
 +        if (!p.is_online || p.real_ipv4_host == 0) continue;
 +        uint16_t peer_port =
 +            MapOsPortToPeerPortLocked(dst_port, p.system_link_port);
-+        // Never loop broadcast back to our own OS port on the same IP
-+        if (p.real_ipv4_host == g_xnet.local_lan_ip_host &&
-+            peer_port == sock.os_bound_port) {
++        const bool same_host = (p.real_ipv4_host == g_xnet.local_lan_ip_host ||
++                                p.real_ipv4_host == 0x7F000001u);
++        // Never loop broadcast back to our own OS port on the same host
++        if (same_host && (peer_port == sock.os_bound_port ||
++                          peer_port == g_xnet.os_system_link_port)) {
 +          continue;
 +        }
-+        targets.emplace_back(p.real_ipv4_host, peer_port);
++        // Use loopback 127.0.0.1 for same-PC dual-instance so Windows firewall
++        // never drops hairpin UDP packets on the physical NIC IP.
++        const uint32_t send_ip = same_host ? 0x7F000001u : p.real_ipv4_host;
++        targets.emplace_back(send_ip, peer_port);
 +      }
 +    }
++    int fanout_ok = 0;
 +    for (const auto& [tip, tport] : targets) {
 +      sockaddr_in u_addr = {};
 +      u_addr.sin_family = AF_INET;
@@ -4220,17 +4943,42 @@ index 0000000..f5f598b
 +                            len, flags,
 +                            reinterpret_cast<const sockaddr*>(&u_addr),
 +                            sizeof(u_addr));
-+      if (u_sent >= 0 && sent < 0) sent = u_sent;
++      if (u_sent >= 0) {
++        ++fanout_ok;
++        if (sent < 0) sent = u_sent;
++      }
 +    }
-+    if (sent == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    if (sent == SOCKET_ERROR && fanout_ok == 0) {
++      t_last_wsa_error = ::WSAGetLastError();
++      g_xnet.telemetry.socket_errors.fetch_add(1);
++    } else {
++      g_xnet.telemetry.tx_packets.fetch_add(1);
++      g_xnet.telemetry.tx_bytes.fetch_add(static_cast<uint64_t>(std::max(len, 0)));
++      g_xnet.telemetry.broadcast_packets.fetch_add(1);
++      if (sock.is_vdp) {
++        g_xnet.telemetry.vdp_packets.fetch_add(1);
++      } else {
++        g_xnet.telemetry.udp_packets.fetch_add(1);
++      }
++      if (ShouldEmitPacketLog(true)) {
++        XELOGI(
++            "[UCH-XNet-PKT] dir=TX proto={} mode=BCAST dst={}:{} "
++            "fanout_peers={} local_os_port={} mac={} bytes={}",
++            proto_tag, HostOrderIpv4ToString(dst_ip_host), dst_port, fanout_ok,
++            local_os_port, local_mac_str, len);
++      }
++      ReportTelemetryToHub(false);
++    }
 +    return sent >= 0 ? sent : len;
 +  }
 +
 +  // Unicast: resolve virtual IP (10.36.x.y) or paired peer IP to real (ip, port)
 +  uint32_t real_ip = dst_ip_host;
 +  uint16_t real_port = dst_port;
++  std::string local_mac_str;
 +  {
 +    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    local_mac_str = FormatMacColon(g_xnet.local_mac);
 +    auto it = g_xnet.virt_to_nat.find(dst_ip_host);
 +    if (it != g_xnet.virt_to_nat.end()) {
 +      real_ip = it->second.real_ip_host;
@@ -4245,6 +4993,11 @@ index 0000000..f5f598b
 +        }
 +      }
 +    }
++    if (real_ip == g_xnet.local_lan_ip_host &&
++        real_port != sock.os_bound_port &&
++        real_port != g_xnet.os_system_link_port) {
++      real_ip = 0x7F000001u;
++    }
 +  }
 +
 +  sockaddr_in nto = {};
@@ -4254,7 +5007,34 @@ index 0000000..f5f598b
 +  int sent = ::sendto(sock.native, reinterpret_cast<const char*>(data), len,
 +                      flags, reinterpret_cast<const sockaddr*>(&nto),
 +                      sizeof(nto));
-+  if (sent == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++  if (sent == SOCKET_ERROR) {
++    t_last_wsa_error = ::WSAGetLastError();
++    g_xnet.telemetry.socket_errors.fetch_add(1);
++    if (ShouldEmitPacketLog(true)) {
++      XELOGW(
++          "[UCH-XNet-PKT] dir=TX proto={} mode=UCAST dst={}:{} (logical={}:{}) "
++          "wsa_err={}",
++          proto_tag, HostOrderIpv4ToString(real_ip), real_port,
++          HostOrderIpv4ToString(dst_ip_host), dst_port, t_last_wsa_error);
++    }
++  } else {
++    g_xnet.telemetry.tx_packets.fetch_add(1);
++    g_xnet.telemetry.tx_bytes.fetch_add(static_cast<uint64_t>(sent));
++    g_xnet.telemetry.unicast_packets.fetch_add(1);
++    if (sock.is_vdp) {
++      g_xnet.telemetry.vdp_packets.fetch_add(1);
++    } else {
++      g_xnet.telemetry.udp_packets.fetch_add(1);
++    }
++    if (ShouldEmitPacketLog(false)) {
++      XELOGI(
++          "[UCH-XNet-PKT] dir=TX proto={} mode=UCAST dst={}:{} "
++          "(logical={}:{}) mac={} bytes={}",
++          proto_tag, HostOrderIpv4ToString(real_ip), real_port,
++          HostOrderIpv4ToString(dst_ip_host), dst_port, local_mac_str, sent);
++    }
++    ReportTelemetryToHub(false);
++  }
 +  return sent;
 +#else
 +  return -1;
@@ -4262,7 +5042,8 @@ index 0000000..f5f598b
 +}
 +
 +// Translates a received OS sockaddr_in back into guest XSOCKADDR_IN (reversing
-+// virtual IP & logical System Link port if sender is a known LAN peer).
++// virtual IP & logical System Link port if sender is a known NAT mapping OR a
++// paired Hub LAN peer discovered during initial System Link broadcasts).
 +void FillGuestFromAddr(const sockaddr_in& nfrom, GuestSockAddrIn* out_guest) {
 +  std::memset(out_guest, 0, sizeof(*out_guest));
 +  out_guest->sin_family = static_cast<uint16_t>(nfrom.sin_family);
@@ -4271,8 +5052,13 @@ index 0000000..f5f598b
 +
 +  {
 +    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    bool matched = false;
 +    for (const auto& kv : g_xnet.virt_to_nat) {
-+      if (kv.second.real_ip_host == src_ip_host &&
++      const bool ip_match =
++          (kv.second.real_ip_host == src_ip_host) ||
++          (src_ip_host == 0x7F000001u &&
++           kv.second.real_ip_host == g_xnet.local_lan_ip_host);
++      if (ip_match &&
 +          (kv.second.real_port == src_port ||
 +           MapOsPortToPeerPortLocked(1000u, kv.second.real_port) == src_port)) {
 +        src_ip_host = kv.first;
@@ -4282,7 +5068,31 @@ index 0000000..f5f598b
 +                   MapOsPortToPeerPortLocked(1000u, kv.second.real_port)) {
 +          src_port = 1000u;
 +        }
++        matched = true;
 +        break;
++      }
++    }
++    // Bug 1 fix: During initial System Link lobby discovery broadcasts (before
++    // XNetXnAddrToInAddr populates virt_to_nat), resolve paired Hub LAN peers so
++    // the guest sees the peer's real LAN IP & logical System Link port (3074/1000).
++    if (!matched) {
++      for (const auto& p : g_xnet.hub_peers) {
++        const bool ip_match =
++            (p.real_ipv4_host == src_ip_host) ||
++            (src_ip_host == 0x7F000001u &&
++             (p.real_ipv4_host == g_xnet.local_lan_ip_host ||
++              p.real_ipv4_host == 0x7F000001u));
++        const uint16_t p1000 =
++            MapOsPortToPeerPortLocked(1000u, p.system_link_port);
++        if (ip_match && (p.system_link_port == src_port || p1000 == src_port)) {
++          if (p.real_ipv4_host != 0) {
++            src_ip_host = p.real_ipv4_host;
++          }
++          src_port = (src_port == p.system_link_port)
++                         ? g_xnet.logical_system_link_port
++                         : 1000u;
++          break;
++        }
 +      }
 +    }
 +  }
@@ -4653,6 +5463,8 @@ index 0000000..f5f598b
 +    uint32_t target_ip = 0;
 +    uint16_t target_port = 3074;
 +    std::array<uint8_t, 8> target_kid = {};
++    std::array<uint8_t, 6> target_mac = {};
++    bool has_mac = false;
 +
 +    if (i < cxna && apxna_ptr) {
 +      const uint32_t xna_ptr = xe::load_and_swap<uint32_t>(
@@ -4665,6 +5477,9 @@ index 0000000..f5f598b
 +                    (static_cast<uint32_t>(xn.ina[2]) << 8) | xn.ina[3];
 +        target_port = static_cast<uint16_t>(xn.port_online);
 +        if (target_port == 0) target_port = 3074;
++        std::memcpy(target_mac.data(), xn.ab_enet, 6);
++        has_mac = std::any_of(target_mac.begin(), target_mac.end(),
++                              [](uint8_t b) { return b != 0; });
 +      }
 +      if (apxnkid_ptr) {
 +        const uint32_t kid_ptr = xe::load_and_swap<uint32_t>(
@@ -4681,11 +5496,53 @@ index 0000000..f5f598b
 +                  (static_cast<uint32_t>(raw[2]) << 8) | raw[3];
 +    }
 +
++    // Bug 2 fix: Resolve MAC / virtual 10.36.x.y IP / paired peer IP to the
++    // authoritative (real_ipv4, system_link_port) for BOTH cxna and cina entries!
++    uint32_t probe_ip = target_ip;
++    uint16_t probe_port = target_port;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      bool resolved = false;
++      if (has_mac) {
++        for (const auto& p : g_xnet.hub_peers) {
++          if (p.mac == target_mac && p.real_ipv4_host != 0) {
++            probe_ip = p.real_ipv4_host;
++            probe_port = p.system_link_port;
++            resolved = true;
++            break;
++          }
++        }
++      }
++      if (!resolved && target_ip != 0) {
++        auto nit = g_xnet.virt_to_nat.find(target_ip);
++        if (nit != g_xnet.virt_to_nat.end()) {
++          probe_ip = nit->second.real_ip_host;
++          probe_port = nit->second.real_port;
++          resolved = true;
++        }
++      }
++      if (!resolved && target_ip != 0) {
++        for (const auto& p : g_xnet.hub_peers) {
++          if (p.virtual_ipv4_host == target_ip ||
++              p.real_ipv4_host == target_ip) {
++            probe_ip = p.real_ipv4_host;
++            probe_port = p.system_link_port;
++            resolved = true;
++            break;
++          }
++        }
++      }
++      if (probe_ip == g_xnet.local_lan_ip_host &&
++          probe_port != g_xnet.os_system_link_port) {
++        probe_ip = 0x7F000001u;
++      }
++    }
++
 +    uint16_t rtt_ms = 2;
 +    std::vector<uint8_t> payload;
 +    bool contacted = false;
-+    if (target_ip != 0) {
-+      contacted = SendUdpQosProbe(target_ip, target_port, target_kid, &rtt_ms,
++    if (probe_ip != 0) {
++      contacted = SendUdpQosProbe(probe_ip, probe_port, target_kid, &rtt_ms,
 +                                  &payload);
 +    }
 +    if (!contacted) {
@@ -4695,6 +5552,7 @@ index 0000000..f5f598b
 +        if ((s.xnkid == target_kid &&
 +             std::any_of(target_kid.begin(), target_kid.end(),
 +                         [](uint8_t b) { return b != 0; })) ||
++            (probe_ip != 0 && s.host_ipv4_host == probe_ip) ||
 +            (target_ip != 0 && s.host_ipv4_host == target_ip)) {
 +          contacted = true;
 +          payload = s.qos_payload;
@@ -4702,6 +5560,7 @@ index 0000000..f5f598b
 +        }
 +      }
 +    }
++    ReportTelemetryToHub(false);
 +
 +    GuestXnqosInfo& qi = infos[i];
 +    qi.flags = kXNetQosInfoComplete;
@@ -4792,6 +5651,7 @@ index 0000000..f5f598b
 +      "NetDll_WSAWaitForMultipleEvents",
 +      "NetDll___WSAFDIsSet",
 +      "NetDll_WSAEventSelect",
++      "NetDll_WSAEnumNetworkEvents",
 +      "NetDll_XNetStartup",
 +      "NetDll_XNetStartupEx",
 +      "NetDll_XNetCleanup",
@@ -5046,10 +5906,123 @@ index 0000000..f5f598b
 +      ctx->r[3] = 0xFFFFFFFFu;
 +      return true;
 +    }
++    auto* handles = mem->TranslateVirtual<xe::be<uint32_t>*>(ev_ptr);
++
++#if XE_PLATFORM_WIN32
++    // Bug 4 fix: Poll any WSAEventSelect-bound sockets associated with the
++    // waited event handles so real incoming UDP/VDP packets wake the guest!
++    auto poll_bound_sockets = [&]() -> bool {
++      struct BoundItem {
++        uint32_t sock_h;
++        SOCKET native;
++        uint32_t ev_h;
++        uint32_t mask;
++      };
++      std::vector<BoundItem> items;
++      {
++        std::lock_guard<std::mutex> lock(g_xnet.mu);
++        for (uint32_t i = 0; i < count; ++i) {
++          const uint32_t h_ev = static_cast<uint32_t>(handles[i]);
++          for (const auto& kv : g_xnet.sockets) {
++            if (kv.second.event_handle == h_ev && kv.second.event_mask != 0 &&
++                kv.second.native != INVALID_SOCKET) {
++              items.push_back({kv.first, kv.second.native, h_ev,
++                               kv.second.event_mask});
++            }
++          }
++        }
++      }
++      if (items.empty()) return false;
++      fd_set rset, wset;
++      FD_ZERO(&rset);
++      FD_ZERO(&wset);
++      bool any_r = false, any_w = false;
++      for (const auto& it : items) {
++        if (it.mask & 0x01u) {  // FD_READ
++          FD_SET(it.native, &rset);
++          any_r = true;
++        }
++        if (it.mask & 0x02u) {  // FD_WRITE
++          FD_SET(it.native, &wset);
++          any_w = true;
++        }
++      }
++      timeval tv = {0, 0};
++      int ready = ::select(0, any_r ? &rset : nullptr, any_w ? &wset : nullptr,
++                           nullptr, &tv);
++      if (ready > 0) {
++        for (const auto& it : items) {
++          uint32_t fired = 0;
++          if (any_r && (it.mask & 0x01u) && FD_ISSET(it.native, &rset)) {
++            fired |= 0x01u;
++          }
++          if (any_w && (it.mask & 0x02u) && FD_ISSET(it.native, &wset)) {
++            fired |= 0x02u;
++          }
++          if (fired != 0) {
++            {
++              std::lock_guard<std::mutex> lock(g_xnet.mu);
++              auto sit = g_xnet.sockets.find(it.sock_h);
++              if (sit != g_xnet.sockets.end()) {
++                sit->second.ready_events |= fired;
++              }
++            }
++            if (auto ev = ks->object_table()->LookupObject<XEvent>(it.ev_h)) {
++              ev->Set(0, false);
++            }
++          }
++        }
++      }
++      return true;
++    };
++
++    const bool has_bound = poll_bound_sockets();
++    if (has_bound) {
++      const bool infinite = (timeout == 0xFFFFFFFFu);
++      const auto deadline =
++          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
++      X_STATUS st = X_STATUS_TIMEOUT;
++      for (;;) {
++        uint64_t slice_ms = 0;
++        if (infinite) {
++          slice_ms = 15u;
++        } else {
++          auto now = std::chrono::steady_clock::now();
++          if (now >= deadline) {
++            slice_ms = 0u;
++          } else {
++            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
++                           deadline - now)
++                           .count();
++            slice_ms = static_cast<uint64_t>(std::min<int64_t>(rem, 15));
++          }
++        }
++        st = xboxkrnl::xeNtWaitForMultipleObjectsEx(
++            count, handles, wait_all, 1, alertable, &slice_ms);
++        if (st != X_STATUS_TIMEOUT || g_xnet.qos_stop.load()) {
++          break;
++        }
++        if (!infinite && std::chrono::steady_clock::now() >= deadline) {
++          break;
++        }
++        poll_bound_sockets();
++      }
++      if (st == X_STATUS_TIMEOUT) {
++        ctx->r[3] = 0x00000102u;  // WSA_WAIT_TIMEOUT
++      } else if (XFAILED(st)) {
++        t_last_wsa_error = xboxkrnl::xeRtlNtStatusToDosError(st);
++        ctx->r[3] = 0xFFFFFFFFu;
++      } else {
++        ctx->r[3] = static_cast<uint32_t>(st);
++      }
++      return true;
++    }
++#endif
++
 +    uint64_t tw = static_cast<uint64_t>(timeout);
 +    X_STATUS st = xboxkrnl::xeNtWaitForMultipleObjectsEx(
-+        count, mem->TranslateVirtual<xe::be<uint32_t>*>(ev_ptr), wait_all, 1,
-+        alertable, timeout != 0xFFFFFFFFu ? &tw : nullptr);
++        count, handles, wait_all, 1, alertable,
++        timeout != 0xFFFFFFFFu ? &tw : nullptr);
 +    if (st == X_STATUS_TIMEOUT) {
 +      ctx->r[3] = 0x00000102u;  // WSA_WAIT_TIMEOUT
 +    } else if (XFAILED(st)) {
@@ -5260,9 +6233,40 @@ index 0000000..f5f598b
 +    }
 +    it->second.event_handle = ev;
 +    it->second.event_mask = mask;
++    it->second.ready_events = 0;
 +    u_long nb = 1;
 +    ::ioctlsocket(it->second.native, FIONBIO, &nb);
 +    it->second.non_blocking = true;
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_WSAEnumNetworkEvents") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t ev_h = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t out_ptr = static_cast<uint32_t>(ctx->r[6]);
++    uint32_t events = 0;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end()) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      events = it->second.ready_events;
++      it->second.ready_events = 0;
++    }
++    if (ev_h) {
++      if (auto ev = ks->object_table()->LookupObject<XEvent>(ev_h)) {
++        ev->Reset();
++      }
++    }
++    if (out_ptr) {
++      auto* dst = mem->TranslateVirtual<uint8_t*>(out_ptr);
++      std::memset(dst, 0, 44u);
++      xe::store_and_swap<uint32_t>(dst, events);
++    }
 +    ctx->r[3] = 0u;
 +    return true;
 +  }
@@ -5322,9 +6326,31 @@ index 0000000..f5f598b
 +      ctx->r[3] = 0xFFFFFFFFu;
 +      return true;
 +    }
++    // Bug 3 fix: If socket was implicitly bound (e.g. sendto before bind),
++    // query actual OS bound port and reverse-map back to logical System Link port.
++    uint16_t bound_logical = it->second.logical_bound_port;
++    if (bound_logical == 0) {
++      sockaddr_in actual = {};
++      int alen = sizeof(actual);
++      if (::getsockname(it->second.native,
++                        reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
++        const uint16_t actual_os = ntohs(actual.sin_port);
++        if (actual_os != 0) {
++          it->second.os_bound_port = actual_os;
++          if (actual_os == g_xnet.os_system_link_port) {
++            bound_logical = g_xnet.logical_system_link_port;
++          } else if (actual_os == MapLogicalPortToOsPortLocked(1000u)) {
++            bound_logical = 1000u;
++          } else {
++            bound_logical = actual_os;
++          }
++          it->second.logical_bound_port = bound_logical;
++        }
++      }
++    }
 +    GuestSockAddrIn g = {};
 +    g.sin_family = AF_INET;
-+    g.sin_port = it->second.logical_bound_port;
++    g.sin_port = bound_logical;
 +    const uint32_t ip = g_xnet.local_lan_ip_host;
 +    g.sin_addr[0] = static_cast<uint8_t>((ip >> 24) & 0xFF);
 +    g.sin_addr[1] = static_cast<uint8_t>((ip >> 16) & 0xFF);
@@ -5577,12 +6603,33 @@ index 0000000..f5f598b
 +                           reinterpret_cast<sockaddr*>(&nfrom), &nfrom_len);
 +    if (recvd == SOCKET_ERROR) {
 +      t_last_wsa_error = ::WSAGetLastError();
++      if (t_last_wsa_error != WSAEWOULDBLOCK) {
++        g_xnet.telemetry.socket_errors.fetch_add(1);
++      }
 +      ctx->r[3] = 0xFFFFFFFFu;
 +      return true;
 +    }
++    g_xnet.telemetry.rx_packets.fetch_add(1);
++    g_xnet.telemetry.rx_bytes.fetch_add(static_cast<uint64_t>(recvd));
++    if (ms.is_vdp) {
++      g_xnet.telemetry.vdp_packets.fetch_add(1);
++    } else {
++      g_xnet.telemetry.udp_packets.fetch_add(1);
++    }
++    GuestSockAddrIn gfrom = {};
++    FillGuestFromAddr(nfrom, &gfrom);
++    if (ShouldEmitPacketLog(false)) {
++      XELOGI(
++          "[UCH-XNet-PKT] dir=RX proto={} src={}:{} (logical={}.{}.{}.{}:{}) "
++          "bytes={}",
++          ms.is_vdp ? "VDP" : "UDP",
++          HostOrderIpv4ToString(ntohl(nfrom.sin_addr.s_addr)),
++          ntohs(nfrom.sin_port), gfrom.sin_addr[0], gfrom.sin_addr[1],
++          gfrom.sin_addr[2], gfrom.sin_addr[3],
++          static_cast<uint16_t>(gfrom.sin_port), recvd);
++    }
++    ReportTelemetryToHub(false);
 +    if (from_ptr) {
-+      GuestSockAddrIn gfrom = {};
-+      FillGuestFromAddr(nfrom, &gfrom);
 +      std::memcpy(mem->TranslateVirtual(from_ptr), &gfrom, sizeof(gfrom));
 +    }
 +    if (fromlen_ptr) {
@@ -5631,8 +6678,18 @@ index 0000000..f5f598b
 +                           reinterpret_cast<sockaddr*>(&nfrom), &nfrom_len);
 +    if (recvd == SOCKET_ERROR) {
 +      t_last_wsa_error = ::WSAGetLastError();
++      if (t_last_wsa_error != WSAEWOULDBLOCK) {
++        g_xnet.telemetry.socket_errors.fetch_add(1);
++      }
 +      ctx->r[3] = 0xFFFFFFFFu;
 +      return true;
++    }
++    g_xnet.telemetry.rx_packets.fetch_add(1);
++    g_xnet.telemetry.rx_bytes.fetch_add(static_cast<uint64_t>(recvd));
++    if (ms.is_vdp) {
++      g_xnet.telemetry.vdp_packets.fetch_add(1);
++    } else {
++      g_xnet.telemetry.udp_packets.fetch_add(1);
 +    }
 +    uint32_t offset = 0;
 +    for (uint32_t i = 0; i < buf_cnt && offset < static_cast<uint32_t>(recvd);
@@ -5650,9 +6707,20 @@ index 0000000..f5f598b
 +      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(num_recv_ptr),
 +                                   static_cast<uint32_t>(recvd));
 +    }
++    GuestSockAddrIn gfrom = {};
++    FillGuestFromAddr(nfrom, &gfrom);
++    if (ShouldEmitPacketLog(false)) {
++      XELOGI(
++          "[UCH-XNet-PKT] dir=RX proto={} (WSA) src={}:{} "
++          "(logical={}.{}.{}.{}:{}) bytes={}",
++          ms.is_vdp ? "VDP" : "UDP",
++          HostOrderIpv4ToString(ntohl(nfrom.sin_addr.s_addr)),
++          ntohs(nfrom.sin_port), gfrom.sin_addr[0], gfrom.sin_addr[1],
++          gfrom.sin_addr[2], gfrom.sin_addr[3],
++          static_cast<uint16_t>(gfrom.sin_port), recvd);
++    }
++    ReportTelemetryToHub(false);
 +    if (from_ptr) {
-+      GuestSockAddrIn gfrom = {};
-+      FillGuestFromAddr(nfrom, &gfrom);
 +      std::memcpy(mem->TranslateVirtual(from_ptr), &gfrom, sizeof(gfrom));
 +    }
 +    if (fromlen_ptr) {
@@ -5692,7 +6760,16 @@ index 0000000..f5f598b
 +    }
 +    int r = ::send(ms.native, mem->TranslateVirtual<const char*>(buf_ptr),
 +                   buf_len, flags);
-+    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    if (r == SOCKET_ERROR) {
++      t_last_wsa_error = ::WSAGetLastError();
++      if (t_last_wsa_error != WSAEWOULDBLOCK) {
++        g_xnet.telemetry.socket_errors.fetch_add(1);
++      }
++    } else if (r > 0) {
++      g_xnet.telemetry.tx_packets.fetch_add(1);
++      g_xnet.telemetry.tx_bytes.fetch_add(static_cast<uint64_t>(r));
++      g_xnet.telemetry.tcp_packets.fetch_add(1);
++    }
 +    ctx->r[3] = static_cast<uint32_t>(r);
 +    return true;
 +  }
@@ -5715,7 +6792,16 @@ index 0000000..f5f598b
 +    }
 +    int r = ::recv(ms.native, mem->TranslateVirtual<char*>(buf_ptr), buf_len,
 +                   flags);
-+    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    if (r == SOCKET_ERROR) {
++      t_last_wsa_error = ::WSAGetLastError();
++      if (t_last_wsa_error != WSAEWOULDBLOCK) {
++        g_xnet.telemetry.socket_errors.fetch_add(1);
++      }
++    } else if (r > 0) {
++      g_xnet.telemetry.rx_packets.fetch_add(1);
++      g_xnet.telemetry.rx_bytes.fetch_add(static_cast<uint64_t>(r));
++      g_xnet.telemetry.tcp_packets.fetch_add(1);
++    }
 +    ctx->r[3] = static_cast<uint32_t>(r);
 +    return true;
 +  }
@@ -5790,6 +6876,7 @@ index 0000000..f5f598b
 +}
 +
 +void Shutdown() {
++  ReportTelemetryToHub(true);
 +  g_xnet.qos_stop.store(true);
 +#if XE_PLATFORM_WIN32
 +  SOCKET qs = INVALID_SOCKET;
@@ -5973,6 +7060,50 @@ index c489a6f..31e4c24 100644
    if (!achievement) {
      // Something went really wrong!
      return;
+diff --git a/src/xenia/kernel/xam/apps/xlivebase_app.cc b/src/xenia/kernel/xam/apps/xlivebase_app.cc
+index a457266..badfa6f 100644
+--- a/src/xenia/kernel/xam/apps/xlivebase_app.cc
++++ b/src/xenia/kernel/xam/apps/xlivebase_app.cc
+@@ -10,6 +10,8 @@
+ #include "xenia/kernel/xam/apps/xlivebase_app.h"
+ 
+ #include "xenia/base/logging.h"
++#include "xenia/kernel/kernel_flags.h"
++#include "xenia/kernel/uch_live_bridge.h"
+ 
+ namespace xe {
+ namespace kernel {
+@@ -39,12 +41,13 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
+     }
+     case 0x00058003: {
+       /* Notes:
+-         - Called on startup of dashboard (netplay build)
+-         - used by other internet funtions to check if online (e.g.
+-         XamGetLiveHiveValueA)
+-         - Return is Saved elsewhere and used here
++         - Called on startup of dashboard / hud.xex Guide and games
++         - used by other internet functions to check if online
+       */
+-      XELOGD("XLiveBaseLogonGetHR, implemented in netplay");
++      if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames()) {
++        return 0x001510F0;  // XONLINE_S_LOGON_CONNECTION_ESTABLISHED
++      }
++      XELOGD("XLiveBaseLogonGetHR -> disconnected");
+       return 0x001510F1;  // X_ONLINE_S_LOGON_DISCONNECTED
+     }
+     case 0x00058004: {
+@@ -60,6 +63,11 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
+     case 0x00058006: {
+       // Buffer only set when online
+       assert_true(!buffer_length || buffer_length == 4);
++      if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames() &&
++          buffer) {
++        xe::store_and_swap<uint32_t>(buffer, 1u);  // XONLINE_NAT_OPEN
++        return X_E_SUCCESS;
++      }
+       XELOGD("XLiveBaseGetNatType({:08X})", buffer_ptr);
+       return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
+     }
 diff --git a/src/xenia/kernel/xam/xam_net.cc b/src/xenia/kernel/xam/xam_net.cc
 index 8174383..1ca7504 100644
 --- a/src/xenia/kernel/xam/xam_net.cc
@@ -6365,7 +7496,7 @@ index 8174383..1ca7504 100644
  }  // namespace xam
  }  // namespace kernel
 diff --git a/src/xenia/kernel/xam/xam_user.cc b/src/xenia/kernel/xam/xam_user.cc
-index 94ca0c2..185752b 100644
+index 94ca0c2..86e7b92 100644
 --- a/src/xenia/kernel/xam/xam_user.cc
 +++ b/src/xenia/kernel/xam/xam_user.cc
 @@ -11,7 +11,9 @@
@@ -6378,7 +7509,74 @@ index 94ca0c2..185752b 100644
  #include "xenia/kernel/util/shim_utils.h"
  #include "xenia/kernel/xam/user_profile.h"
  #include "xenia/kernel/xam/user_settings.h"
-@@ -425,6 +427,12 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
+@@ -52,6 +54,15 @@ X_HRESULT_result_t XamUserGetXUID_entry(dword_t user_index, dword_t type_mask,
+   uint32_t result = X_E_NO_SUCH_USER;
+   uint64_t xuid = 0;
+ 
++  if (cvars::uch_live_enabled && user_index == 0 &&
++      kernel::uch::IsOnlineForGames() && type_mask == 2u) {
++    const uint64_t online_xuid = kernel::uch::GetActiveOnlineXuid();
++    if (online_xuid != 0) {
++      *xuid_ptr = online_xuid;
++      return X_E_SUCCESS;
++    }
++  }
++
+   auto type = user_profile->type() & type_mask;
+   if (type & (2 | 4)) {
+     // maybe online profile?
+@@ -79,6 +90,14 @@ dword_result_t XamUserGetIndexFromXUID_entry(qword_t xuid, dword_t flags,
+                                  ->GetUserIndexAssignedToProfile(xuid);
+ 
+   if (user_index == XUserIndexAny) {
++    if (cvars::uch_live_enabled &&
++        kernel_state()->xam_state()->IsUserSignedIn(uint32_t(0)) &&
++        xuid != 0 &&
++        (xuid == kernel::uch::GetActiveOnlineXuid() ||
++         xuid == kernel::uch::GetActiveLocalXuid())) {
++      *index = 0;
++      return X_ERROR_SUCCESS;
++    }
+     return X_E_NO_SUCH_USER;
+   }
+ 
+@@ -98,6 +117,10 @@ dword_result_t XamUserGetSigninState_entry(dword_t user_index) {
+     const auto& user_profile =
+         kernel_state()->xam_state()->GetUserProfile(user_index);
+     signin_state = user_profile->signin_state();
++    if (cvars::uch_live_enabled && user_index == 0 && signin_state == 1u &&
++        kernel::uch::IsOnlineForGames()) {
++      signin_state = static_cast<uint32_t>(SignInState::SignedInToLive);
++    }
+   }
+   return signin_state;
+ }
+@@ -126,11 +149,23 @@ X_HRESULT_result_t XamUserGetSigninInfo_entry(
+   xe::string_util::copy_truncating(info->name, user_profile->name(),
+                                    xe::countof(info->name));
+ 
++  const bool uch_online = cvars::uch_live_enabled && user_index == 0 &&
++                          kernel::uch::IsOnlineForGames();
++  if (uch_online && !(flags & X_USER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY)) {
++    const uint64_t online_xuid = kernel::uch::GetActiveOnlineXuid();
++    info->xuid = online_xuid ? online_xuid : user_profile->xuid();
++    info->flags = 1u;
++    info->signin_state = static_cast<uint32_t>(SignInState::SignedInToLive);
++    return X_E_SUCCESS;
++  }
++
+   if (!flags || flags & X_USER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY) {
+     info->xuid = user_profile->xuid();
+   }
+ 
+-  info->signin_state = user_profile->signin_state();
++  info->signin_state = uch_online
++                           ? static_cast<uint32_t>(SignInState::SignedInToLive)
++                           : user_profile->signin_state();
+   return X_E_SUCCESS;
+ }
+ DECLARE_XAM_EXPORT1(XamUserGetSigninInfo, kUserProfiles, kImplemented);
+@@ -425,6 +460,12 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
      return X_ERROR_NO_SUCH_USER;
    }
  
@@ -6391,7 +7589,51 @@ index 94ca0c2..185752b 100644
    if (kernel_state()->xam_state()->GetUserProfile(user_index)->signin_state() !=
        static_cast<uint32_t>(SignInState::SignedInToLive)) {
      *out_value = 0;
-@@ -544,8 +552,18 @@ dword_result_t XamUserAreUsersFriends_entry(
+@@ -490,6 +531,11 @@ dword_result_t XamUserIsOnlineEnabled_entry(dword_t user_index) {
+     return 0;
+   }
+ 
++  if (cvars::uch_live_enabled && user_index == 0 &&
++      kernel::uch::IsOnlineForGames()) {
++    return 1;
++  }
++
+   return kernel_state()
+       ->xam_state()
+       ->GetUserProfile(user_index)
+@@ -506,6 +552,15 @@ dword_result_t XamUserGetMembershipTier_entry(dword_t user_index) {
+     return X_XAMACCOUNTINFO::AccountSubscriptionTier::kSubscriptionTierNone;
+   }
+ 
++  if (cvars::uch_live_enabled && user_index == 0 &&
++      kernel::uch::IsOnlineForGames()) {
++    return kernel::uch::IsVirtualGoldActive()
++               ? X_XAMACCOUNTINFO::AccountSubscriptionTier::
++                     kSubscriptionTierGold
++               : X_XAMACCOUNTINFO::AccountSubscriptionTier::
++                     kSubscriptionTierSilver;
++  }
++
+   return kernel_state()
+       ->xam_state()
+       ->GetUserProfile(user_index)
+@@ -514,6 +569,15 @@ dword_result_t XamUserGetMembershipTier_entry(dword_t user_index) {
+ DECLARE_XAM_EXPORT1(XamUserGetMembershipTier, kUserProfiles, kImplemented);
+ 
+ dword_result_t XamUserGetMembershipTierFromXUID_entry(qword_t xuid) {
++  if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames() && xuid != 0 &&
++      (xuid == kernel::uch::GetActiveOnlineXuid() ||
++       xuid == kernel::uch::GetActiveLocalXuid())) {
++    return kernel::uch::IsVirtualGoldActive()
++               ? X_XAMACCOUNTINFO::AccountSubscriptionTier::
++                     kSubscriptionTierGold
++               : X_XAMACCOUNTINFO::AccountSubscriptionTier::
++                     kSubscriptionTierSilver;
++  }
+   const auto profile = kernel_state()->xam_state()->GetUserProfile(xuid);
+   if (!profile) {
+     return X_XAMACCOUNTINFO::AccountSubscriptionTier::kSubscriptionTierNone;
+@@ -544,8 +608,18 @@ dword_result_t XamUserAreUsersFriends_entry(
        const auto& user_profile =
            kernel_state()->xam_state()->GetUserProfile(user_index);
  

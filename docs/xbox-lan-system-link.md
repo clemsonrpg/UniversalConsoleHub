@@ -1,6 +1,6 @@
-# Universal Xbox Live LAN Network & System Link Multiplayer (Fase 5)
+# Universal Xbox Live LAN Network, Xbox Guide Online & System Link Multiplayer (Fases 5 e 5.1)
 
-Este documento descreve a arquitetura, o protocolo de segurança, a camada **XNet / System Link** no fork do Xenia, a matriz honesta de compatibilidade e o guia prático de configuração em rede local (LAN) entre dois ou mais PCs executando **Universal Console Hub**.
+Este documento descreve a arquitetura, o protocolo de segurança, o **estado online centralizado do Xbox Guide 17559**, a camada **XNet / System Link** no fork do Xenia, a matriz honesta de compatibilidade e o guia prático de configuração em rede local (LAN) entre dois ou mais PCs executando **Universal Console Hub**.
 
 > **Regras Inegociáveis**: Zero conexão com servidores oficiais da Microsoft Xbox Live, zero login Microsoft, zero binários de emulador ou ativos proprietários/copyrighted versionados no repositório Git. Toda a experiência social, de pareamento LAN e de sessões acontece **dentro do Xbox 360 emulado** (Dashboard Metro 17559 + Xbox Guide `hud.xex`), controlada integralmente pelo controle Xbox 360.
 
@@ -65,10 +65,23 @@ Toda requisição Hub-to-Hub autenticada deve carregar e passar por 4 verificaç
   - `POST /api/v1/lan/sync/session` & `POST /api/v1/lan/sync/session-invite` & `POST /api/v1/lan/sync/session-invite-response` — sincronização de sessões LAN/System Link e convites.
   - `POST /api/v1/lan/sync/reconcile` — reconciliação sob demanda de estado entre peers pareados.
 - **Console Bridge Loopback (`127.0.0.1:36090`)**:
+  - `GET /api/v1/console/connection-state` — fonte única de verdade do estado conectado/offline do Universal Xbox Live (incluindo `onlineXuid` determinístico independente `00090000...`, contagem de peers pareados e amigos online), também embutido em `GET /api/v1/console/bootstrap`.
   - `GET /api/v1/console/lan/peers`, `POST /api/v1/console/lan/pair`, `POST /api/v1/console/lan/revoke`, `POST /api/v1/console/lan/rotate-pin`, `POST /api/v1/console/lan/reconcile`.
   - `POST /api/v1/console/sessions/join`, `POST /api/v1/console/sessions/leave`, `POST /api/v1/console/sessions/invite/respond`.
-  - `GET /api/v1/console/systemlink/peers`, `POST /api/v1/console/systemlink/announce`.
+  - `GET /api/v1/console/systemlink/peers`, `POST /api/v1/console/systemlink/announce`, `POST /api/v1/console/systemlink/telemetry` (persistência de telemetria de pacotes/QoS em `xbox_live_network_logs`).
   - Endpoints existentes (`/bootstrap`, `/friends`, `/messages`, `/sessions`, `/notifications`, `/presence`) fazem merge automático de dados locais + remotos LAN.
+
+---
+
+## 2.5 Estado Online Centralizado do Xbox Guide 17559 (Fase 5.1)
+
+A partir da Fase 5.1, tanto o **Xbox Guide Retail 17559 (`hud.xex`)** quanto os jogos compartilham uma fonte única de verdade (`XboxLiveConnectionState` no Hub Rust ↔ `UchConnectionState` no Xenia):
+- **Sem perfil ou com Hub desconectado**: `hud.xex` exibe coerentemente o estado desconectado (`Sign In` ou `Join Xbox Live`), sem simular conexão e sem travar.
+- **Com perfil autenticado e Hub conectado**: `hud.xex` (isolado estritamente em `IsHudSystemModule` para que `Xam.Community.xex` e `dash.xex` nunca tentem contactar servidores Microsoft ou disparar `d000000f`) recebe:
+  - `XamUserGetSigninState(0) = 2` (`SignedInToLive`) com debounce anti-flap de sign-out;
+  - `XamUserGetXUID(0, mask=4)` preservado como `0x80070525` (`E_NO_SUCH_USER` — não-Guest), fornecendo o XUID online independente `00090000...` exclusivamente em `mask=2` (`ONLINE_ONLY`) e `XamUserGetSigninInfo`;
+  - `XMsgInProcessCall(0xFC, 0x58003) = 0x001510F0` (`XONLINE_S_LOGON_CONNECTION_ESTABLISHED`) e `XamUserIsOnlineEnabled(0) = 1`.
+- **Resultado visual comprovado ao vivo**: o **Xbox Guide 17559 original** exibe nativamente **`Friends`**, **`Party`**, **`Messages`**, **`Beacons & Activity`** e **`Chat`** (sem `"Join Xbox Live"` / `"Connect to Xbox Live"`), e selecionar **`Friends`** no Guide abre diretamente a blade nativa **`Universal Xbox Live - Amigos`** com os amigos LAN pareados. Ao encerrar o Hub em execução, o Guide reverte para `Join Xbox Live`; ao reiniciar o Hub, o Xenia reconecta automaticamente com toast nativo **`Universal Xbox Live reconectado`** e restaura o Guide conectado.
 
 ---
 
@@ -76,7 +89,8 @@ Toda requisição Hub-to-Hub autenticada deve carregar e passar por 4 verificaç
 
 ### 3.1 Cobertura Dupla LLE (`xam.xex`) + HLE (`xam_net.cc` / `xsocket.cc`)
 Sob o Dashboard Retail 17559 com `lle_xam = "SYS:\\xam.xex"`, os jogos vinculam `NetDll_*` diretamente à `xam.xex` carregada em LLE. Para garantir funcionamento tanto em LLE quanto em HLE:
-- **`uch_live_bridge.cc`** arma **58 hooks `NetDll_*`** (`HookKind::kXNetLanDispatch`) em módulos de jogo (`is_game && --uch_xnet_lan_enabled=true`), totalizando **70 hooks** em títulos como `Minecraft` (`584111F7`), além de 26 hooks em `dash`, 14 em `hud` (incluindo `XamUserLogon` e `XamShowLiveUpsellUIEx`), 7 em `signin` e 6 em `Xam.Community`.
+- **`uch_live_bridge.cc`** arma **59 hooks `NetDll_*`** (`HookKind::kXNetLanDispatch`, incluindo `WSAEnumNetworkEvents`) em módulos de jogo (`is_game && --uch_xnet_lan_enabled=true`), totalizando **74 hooks** em títulos como `Minecraft` (`584111F7`), além de 29 hooks em `dash`, 17 em `hud` (28 com `--uch_live_trace_hud=true`), 9 em `signin` e 9 em `Xam.Community`.
+- **`uch_xnet_lan.cc` (Endurecimento Fase 5.1)**: corrigidos 5 bugs reais de rede (`FillGuestFromAddr` consultando `hub_peers` antes de `XNetXnAddrToInAddr`, `HleXNetQosLookup` resolvendo MACs `abEnet` e IPs virtuais `10.36.x.y` em `cxna` e `cina`, `NetDll_getsockname` para sockets UDP implícitos, `NetDll_WSAWaitForMultipleEvents` com polling ativo `::select` em fatias de 15ms + `NetDll_WSAEnumNetworkEvents`, e broadcast fan-out em loopback para testes multi-instância no mesmo host), além de telemetria estruturada `[UCH-XNet-PKT]` (`--uch_xnet_log_packets=true`) e envio para `/api/v1/console/systemlink/telemetry`.
 - **`xam_net.cc`** e **`xsocket.cc`** também delegam para `uch_xnet_lan` quando `uch_xnet_lan_enabled=true`, corrigindo a conversão big-endian de IPv4/porta em `XSocket::SendTo` e implementando `NetDll_WSARecvFrom` real.
 
 ### 3.2 Recursos Implementados em `uch_xnet_lan`
@@ -96,20 +110,23 @@ Sob o Dashboard Retail 17559 com `lle_xam = "SYS:\\xam.xex"`, os jogos vinculam 
 
 ---
 
-## 4. Matriz Honesta de Compatibilidade (Fase 5)
+## 4. Matriz Honesta de Compatibilidade (Fases 5 e 5.1)
 
 | Recurso | Camada Automatizada (Rust/Vitest/E2E) | Ao Vivo — 2 Processos Mesmo PC | Ao Vivo — 2 PCs Físicos na LAN |
 |---|---|---|---|
+| Estado centralizado `/connection-state` + XUID online independente `00090000...` | ✅ Verificado (`phase51_centralized_connection_state_lifecycle_and_systemlink_telemetry`) | ✅ Verificado (pré-perfil, autenticado, desconexão e reconexão) | ⏳ Pronto; depende de 2º PC físico |
+| Xbox Guide Retail 17559 (`hud.xex`) em estado **ONLINE** (`Friends`, `Party`, `Messages`, `Beacons & Activity`, `Chat`) | — (GUI real do emulador) | ✅ Verificado ao vivo + PNGs (`phase51_final_01/05/15`), zero `d000000f` | ⏳ Pronto; depende de 2º PC físico |
+| Abertura da blade nativa `Universal Xbox Live - Amigos` a partir de `Friends` no Guide | — (GUI real do emulador) | ✅ Verificado ao vivo + PNG (`phase51_final_02/03`, `BetaLive360 [online] 350G`) | ⏳ Pronto; depende de 2º PC físico |
+| Transição coerente Hub desconectado (`Join Xbox Live`) ↔ Hub reiniciado (`Universal Xbox Live reconectado` + Guide ONLINE) | ✅ Verificado (estado HTTP/SQLite) | ✅ Verificado ao vivo + PNGs (`phase51_final_10/13/15`) | ⏳ Pronto; depende de 2º PC físico |
 | Descoberta automática UDP multicast/broadcast | ✅ Verificado (`xbox_lan_network_integration.rs`) | ✅ Verificado (`2x universal-console-hub.exe`) | ⏳ Pronto; depende de 2º PC físico |
 | Pareamento mútuo PIN 6 dígitos + rejeição PIN inválido (`400`) | ✅ Verificado | ✅ Verificado (HTTP 400 + pareamento OK) | ⏳ Pronto; depende de 2º PC físico |
 | HMAC-SHA256 + Token expirável + Anti-replay (`409`) + Revogação | ✅ Verificado (Testes A–E) | ✅ Verificado | ⏳ Pronto; depende de 2º PC físico |
 | Pedidos de amizade & aceite mútuo cross-Hub | ✅ Verificado | ✅ Verificado + toast `XNotifyQueueUI` | ⏳ Pronto; depende de 2º PC físico |
-| Mensagens diretas cross-Hub com toast nativo no Xbox 360 | ✅ Verificado | ✅ Verificado + PNG (`Mensagem LAN de BetaLive360`) | ⏳ Pronto; depende de 2º PC físico |
+| Mensagens diretas cross-Hub com toast nativo no Xbox 360 | ✅ Verificado | ✅ Verificado + PNG (`Mensagem LAN de BetaLive360: Guia Online 5.1`) | ⏳ Pronto; depende de 2º PC físico |
 | Presença em tempo real (`playing` / `in_dashboard`) sem sobrescrita | ✅ Verificado | ✅ Verificado (`2x xenia_canary.exe` + Minecraft) | ⏳ Pronto; depende de 2º PC físico |
 | Sessões LAN & Convites no Xbox Guide (Criar / Entrar / Sair / Aceitar) | ✅ Verificado | ✅ Verificado (API + blades nativas) | ⏳ Pronto; depende de 2º PC físico |
-| Xbox Guide `Join Xbox Live` sem `d000000f` + Blade `Rede LAN` | — (GUI real do emulador) | ✅ Verificado ao vivo + PNGs (`v7_1..v7_14`) | ⏳ Pronto; depende de 2º PC físico |
-| Camada XNet / System Link UDP/VDP + QoS + 58 hooks `NetDll_*` | ✅ Compilado Release D3D12 (`/WX`, 0 warnings) | ✅ Verificado em `2x xenia_canary.exe` (MACs e portas QoS/SL distintos) | ⏳ Aguarda validação com 2 PCs físicos + título System Link |
-| Partida multiplayer real System Link entre dois PCs (ex.: Halo 3 / CoD / Gears) | — | ❌ Não executada neste ambiente (somente `Minecraft` XBLA disponível, que usa `XSession*` e não lobby System Link clássico) | ❌ Pendente de 2º PC físico + ISO System Link legal do usuário |
+| Camada XNet / System Link UDP/VDP + QoS + 59 hooks `NetDll_*` + telemetria `[UCH-XNet-PKT]` | ✅ Compilado Release D3D12 (`/WX`, 0 warnings) + `/systemlink/telemetry` SQLite | ✅ Verificado ao vivo em `2x xenia_canary.exe`: sondas UDP reais `UCHQ`/`UCHR` (`0.74ms` e `0.76ms` RTT em `:30850`/`:30851`), `[UCH-XNet-PKT]` e `/systemlink/peers` | ⏳ Aguarda validação com 2 PCs físicos + título System Link |
+| Partida multiplayer real System Link entre dois PCs (ex.: Halo 3 / CoD / Gears / Borderlands) | — | ❌ Não executada neste ambiente (somente `Minecraft` XBLA disponível, que usa `XSession*` e não lobby System Link clássico) | ❌ Pendente de 2º PC físico + ISO System Link legal do usuário |
 
 ---
 

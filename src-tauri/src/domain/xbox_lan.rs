@@ -216,6 +216,100 @@ pub struct XboxLanNetworkOverviewDto {
     pub system_link_peers: Vec<SystemLinkPeerEndpoint>,
 }
 
+/// Authoritative single source of truth for Universal Xbox Live connectivity across
+/// Universal Console Hub, the local loopback bridge, Xenia Guide HUD (`hud.xex`),
+/// Dashboard Metro 17559 (`dash.xex`), and running Xbox 360 titles.
+///
+/// Strictly independent local/LAN infrastructure — `official_microsoft_live` is ALWAYS `false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XboxLiveConnectionState {
+    pub profile_selected: bool,
+    pub profile_id: Option<String>,
+    pub gamertag: String,
+    pub xuid: String,
+    pub online_xuid: String,
+    pub auth_state: String,
+    pub auth_verified: bool,
+    pub hub_available: bool,
+    pub is_offline: bool,
+    pub is_connected_to_universal_live: bool,
+    pub virtual_gold_active: bool,
+    pub presence_state: String,
+    pub activity_text: String,
+    pub lan_connected: bool,
+    pub lan_installation_id: String,
+    pub lan_system_link_port: u16,
+    pub lan_peers_discovered_count: usize,
+    pub lan_peers_paired_count: usize,
+    pub lan_peers_online_count: usize,
+    pub social_service_state: String,
+    pub sessions_service_state: String,
+    pub achievements_service_state: String,
+    pub game_connection_state: String,
+    pub friends_total_count: usize,
+    pub friends_online_count: usize,
+    pub unread_messages_count: usize,
+    pub pending_requests_count: usize,
+    pub open_sessions_count: usize,
+    pub active_title_id_hex: Option<String>,
+    pub active_title_name: Option<String>,
+    pub official_microsoft_live: bool,
+    pub updated_at: String,
+}
+
+/// Real-time XNet / System Link packet telemetry reported by Xenia `uch_xnet_lan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemLinkTelemetryReport {
+    #[serde(default)]
+    pub local_ip: String,
+    #[serde(default)]
+    pub local_mac: String,
+    #[serde(default)]
+    pub logical_port: u16,
+    #[serde(default)]
+    pub os_port: u16,
+    #[serde(default)]
+    pub tx_packets: u64,
+    #[serde(default)]
+    pub rx_packets: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub broadcast_packets: u64,
+    #[serde(default)]
+    pub unicast_packets: u64,
+    #[serde(default)]
+    pub vdp_packets: u64,
+    #[serde(default)]
+    pub udp_packets: u64,
+    #[serde(default)]
+    pub tcp_packets: u64,
+    #[serde(default)]
+    pub qos_probes_sent: u64,
+    #[serde(default)]
+    pub qos_probes_recv: u64,
+    #[serde(default)]
+    pub qos_responses_sent: u64,
+    #[serde(default)]
+    pub last_qos_rtt_ms: u32,
+    #[serde(default)]
+    pub socket_errors: u64,
+    #[serde(default)]
+    pub timeouts: u64,
+    #[serde(default)]
+    pub active_sockets: u32,
+    #[serde(default)]
+    pub nat_entries: u32,
+    #[serde(default)]
+    pub title_id_hex: Option<String>,
+    #[serde(default)]
+    pub game_title: String,
+}
+
 /// Pure RFC 2104 HMAC-SHA256 implemented over `sha2::Sha256` (zero external dependencies).
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     const BLOCK_SIZE: usize = 64;
@@ -311,7 +405,8 @@ pub fn derive_pair_shared_secret(
     } else {
         (id_b, id_a, nonce_b, nonce_a)
     };
-    let material = format!("uch-lan-pair-v1|{pairing_code}|{first_id}|{second_id}|{first_n}|{second_n}");
+    let material =
+        format!("uch-lan-pair-v1|{pairing_code}|{first_id}|{second_id}|{first_n}|{second_n}");
     sha256_bytes_hex(material.as_bytes())
 }
 
@@ -341,6 +436,32 @@ pub fn derive_system_link_identity(installation_id: &str) -> (String, String) {
     (vip, mac)
 }
 
+/// Derives a deterministic, independent Universal Xbox Live online XUID (`00090000XXXXXXXX`)
+/// from a local Xbox 360 profile XUID (`E000...` / `E030...`) so Xbox 360 Guide (`hud.xex`),
+/// Dashboard, and titles querying `XamUserGetXUID(ONLINE_ONLY)` receive a consistent non-zero
+/// online XUID strictly scoped to our independent local/LAN ecosystem (NEVER Microsoft Xbox Live).
+pub fn derive_independent_online_xuid(local_xuid: &str) -> String {
+    let norm = local_xuid.trim().to_ascii_uppercase();
+    if norm.len() == 16
+        && norm.starts_with("0009")
+        && norm.chars().all(|c| c.is_ascii_hexdigit())
+        && norm != "0009000000000000"
+    {
+        return norm;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"uch-independent-online-xuid-v1:");
+    hasher.update(norm.as_bytes());
+    let d = hasher.finalize();
+    format!(
+        "00090000{:02X}{:02X}{:02X}{:02X}",
+        d[0],
+        d[1],
+        d[2],
+        d[3] | 0x01
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,8 +481,22 @@ mod tests {
         let s1 = derive_pair_shared_secret("482910", "inst-alpha", "inst-beta", "n1", "n2");
         let s2 = derive_pair_shared_secret("482910", "inst-beta", "inst-alpha", "n2", "n1");
         assert_eq!(s1, s2);
-        let sig_a = sign_lan_request(&s1, "POST", "/api/v1/lan/sync/message", 1_700_000_000, "abc", b"{}");
-        let sig_b = sign_lan_request(&s2, "POST", "/api/v1/lan/sync/message", 1_700_000_000, "abc", b"{}");
+        let sig_a = sign_lan_request(
+            &s1,
+            "POST",
+            "/api/v1/lan/sync/message",
+            1_700_000_000,
+            "abc",
+            b"{}",
+        );
+        let sig_b = sign_lan_request(
+            &s2,
+            "POST",
+            "/api/v1/lan/sync/message",
+            1_700_000_000,
+            "abc",
+            b"{}",
+        );
         assert!(constant_time_eq(&sig_a, &sig_b));
         assert!(!constant_time_eq(&sig_a, "0000"));
     }
@@ -373,5 +508,21 @@ mod tests {
         assert_ne!(ip1, ip2);
         assert_ne!(mac1, mac2);
         assert!(ip1.starts_with("10.36."));
+    }
+
+    #[test]
+    fn independent_online_xuid_is_deterministic_valid_and_distinct() {
+        let o1 = derive_independent_online_xuid("E030000077AD8650");
+        let o1_again = derive_independent_online_xuid("e030000077ad8650");
+        let o2 = derive_independent_online_xuid("E000000000005001");
+        assert_eq!(o1, o1_again);
+        assert_ne!(o1, o2);
+        assert_eq!(o1.len(), 16);
+        assert!(o1.starts_with("00090000"));
+        assert!(o1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            derive_independent_online_xuid("0009000012345678"),
+            "0009000012345678"
+        );
     }
 }

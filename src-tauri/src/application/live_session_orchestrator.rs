@@ -358,6 +358,7 @@ impl LiveSessionOrchestrator {
         };
         let mut extra_args = vec![
             "--uch_live_enabled=true".to_string(),
+            "--uch_live_guide_online_mode=true".to_string(),
             format!("--uch_live_api_url={url}"),
         ];
         if let Some(sl_port) = hooks.xbox_lan_system_link_port {
@@ -600,12 +601,11 @@ impl LiveSessionOrchestrator {
             active_xuid_for_bridge.as_deref(),
         );
 
-        let xenia_watched_logs = WatchedXeniaLog::snapshot_pre_launch(
-            XeniaCanaryAdapter::resolve_candidate_log_paths(
+        let xenia_watched_logs =
+            WatchedXeniaLog::snapshot_pre_launch(XeniaCanaryAdapter::resolve_candidate_log_paths(
                 &install.executable_path,
                 &install.root_dir,
-            ),
-        );
+            ));
         let console_shutdown_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
         let intercept_guide = self.should_intercept_guide_button("xbox360");
         let RuntimeHooks {
