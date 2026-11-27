@@ -1,0 +1,1825 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30febc4..0a0f167 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -36,6 +36,16 @@ message(STATUS "Target architecture: XE_TARGET_AARCH64=${XE_TARGET_AARCH64} XE_T
+ # Options
+ option(XENIA_BUILD_TESTS "Build test suites" OFF)
+ option(XENIA_BUILD_MISC "Build misc subprojects (trace viewers, shader compiler, vfs-dump, demos)" OFF)
++if(APPLE)
++  option(XENIA_ENABLE_VULKAN "Build Vulkan graphics backend" OFF)
++else()
++  option(XENIA_ENABLE_VULKAN "Build Vulkan graphics backend" ON)
++endif()
++if(XENIA_ENABLE_VULKAN)
++  add_compile_definitions(XE_ENABLE_VULKAN=1)
++else()
++  add_compile_definitions(XE_ENABLE_VULKAN=0)
++endif()
+ 
+ # Toggle profiler
+ add_compile_definitions(XE_OPTION_PROFILING=0)
+diff --git a/src/xenia/CMakeLists.txt b/src/xenia/CMakeLists.txt
+index e410c0e..44a4213 100644
+--- a/src/xenia/CMakeLists.txt
++++ b/src/xenia/CMakeLists.txt
+@@ -22,7 +22,7 @@ add_subdirectory(apu)
+ add_subdirectory(apu/nop)
+ add_subdirectory(gpu)
+ add_subdirectory(gpu/null)
+-if(NOT APPLE)
++if(XENIA_ENABLE_VULKAN)
+   add_subdirectory(gpu/vulkan)
+ endif()
+ add_subdirectory(hid)
+@@ -31,7 +31,7 @@ add_subdirectory(hid/portal)
+ add_subdirectory(kernel)
+ add_subdirectory(patcher)
+ add_subdirectory(ui)
+-if(NOT APPLE)
++if(XENIA_ENABLE_VULKAN)
+   add_subdirectory(ui/vulkan)
+ endif()
+ add_subdirectory(vfs)
+diff --git a/src/xenia/app/CMakeLists.txt b/src/xenia/app/CMakeLists.txt
+index 4551bbe..eb3286d 100644
+--- a/src/xenia/app/CMakeLists.txt
++++ b/src/xenia/app/CMakeLists.txt
+@@ -78,8 +78,8 @@ target_link_libraries(xenia-app PRIVATE
+   xxhash
+ )
+ 
+-# Vulkan/SPIR-V backends (not macOS)
+-if(NOT APPLE)
++# Vulkan/SPIR-V backends
++if(XENIA_ENABLE_VULKAN)
+   target_link_libraries(xenia-app PRIVATE
+     xenia-gpu-vulkan
+     xenia-ui-vulkan
+diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
+index c8966e1..c0cc35b 100644
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -57,7 +57,7 @@
+ 
+ // Available graphics systems:
+ #include "xenia/gpu/null/null_graphics_system.h"
+-#if !XE_PLATFORM_MAC
++#if XE_ENABLE_VULKAN
+ #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
+ #endif
+ #if XE_PLATFORM_WIN32
+@@ -469,7 +469,7 @@ std::unique_ptr<gpu::GraphicsSystem> EmulatorApp::CreateGraphicsSystem() {
+ #if XE_PLATFORM_WIN32
+   factory.Add<gpu::d3d12::D3D12GraphicsSystem>("d3d12");
+ #endif  // XE_PLATFORM_WIN32
+-#if !XE_PLATFORM_MAC
++#if XE_ENABLE_VULKAN
+   factory.Add<gpu::vulkan::VulkanGraphicsSystem>("vulkan");
+ #endif
+   std::unique_ptr<gpu::GraphicsSystem> gpu_implementation =
+diff --git a/src/xenia/emulator.cc b/src/xenia/emulator.cc
+index 01989d2..e5f3a57 100644
+--- a/src/xenia/emulator.cc
++++ b/src/xenia/emulator.cc
+@@ -70,6 +70,7 @@
+ #include "xenia/cpu/ppc/ppc_context.h"
+ #include "xenia/cpu/xex_module.h"
+ #include "xenia/kernel/power_reset.h"
++#include "xenia/kernel/uch_live_bridge.h"
+ #include "xenia/kernel/xthread.h"
+ #include "xenia/kernel/xam/achievement_manager.h"
+ #include "xenia/kernel/xam/xam_module.h"
+@@ -1024,6 +1025,7 @@ void kernel::ResetModuleStateForPowerOff() {
+ void Emulator::PowerOff() {
+   XELOGI("Power: powering off (title open: {})", is_title_open());
+   awaiting_power_on_ = false;
++  kernel::uch::Shutdown();
+   kernel::xboxkrnl::GuidePaintThreadStop();
+   // Every guest thread - title, LLE xam, hud, the boot animation - the way a
+   // title switch stops title threads. Not KernelState::TerminateTitle: its
+@@ -7999,6 +8001,17 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+                 XELOGI("GuideInput: pad Guide button");
+                 on_guide_button_pressed(0);
+               }
++              if (cvars::uch_live_enabled) {
++                constexpr uint32_t kUchPortalChord =
++                    hid::X_INPUT_GAMEPAD_LEFT_SHOULDER |
++                    hid::X_INPUT_GAMEPAD_RIGHT_SHOULDER |
++                    hid::X_INPUT_GAMEPAD_BACK;
++                if ((bits & kUchPortalChord) == kUchPortalChord &&
++                    (pressed & kUchPortalChord) != 0) {
++                  XELOGI("[UCH-Live] Controller chord LB+RB+Back -> Universal Xbox Live Portal");
++                  kernel::uch::OpenHubPortal(this);
++                }
++              }
+               gpad.buttons = uint16_t(gpad.buttons) &
+                              uint16_t(~hid::X_INPUT_GAMEPAD_GUIDE);
+               push(gpad);
+@@ -8234,6 +8247,17 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+   if (cvars::guide_game_library_cover_art) {
+     InstallCoverArtHooks(kernel_state_.get());
+   }
++  if (cvars::uch_live_enabled) {
++    auto prev_hook = kernel_state_->user_module_loaded_hook;
++    kernel_state_->user_module_loaded_hook =
++        [this, prev_hook](xe::kernel::UserModule* mod) {
++          if (prev_hook) {
++            prev_hook(mod);
++          }
++          kernel::uch::InstallModuleXamHooks(this, mod);
++        };
++    kernel::uch::StartBackgroundBridge(this);
++  }
+   if (cvars::guide_trace_dash_lua) {
+     // Guest hooks apply to code translated afterwards: add them before the
+     // title module loads.
+@@ -10181,6 +10205,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+               // Phase 1055 menus: the fix hooks on hud's xam imports (always)
+               // and the call trace (guide_trace_xam_imports).
+               GuideInstallXamImportTrace(hud.get());
++              if (cvars::uch_live_enabled) {
++                kernel::uch::InstallModuleXamHooks(this, hud.get());
++              }
+               auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
+               // DllMain's first argument is the module's hmodule, not a
+               // kernel object handle. hud keeps it and later hands it to
+diff --git a/src/xenia/gpu/CMakeLists.txt b/src/xenia/gpu/CMakeLists.txt
+index 8c85102..8b83b3a 100644
+--- a/src/xenia/gpu/CMakeLists.txt
++++ b/src/xenia/gpu/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ add_library(xenia-gpu STATIC)
+ xe_platform_sources(xenia-gpu ${CMAKE_CURRENT_SOURCE_DIR})
+-if(APPLE)
+-  # No Vulkan/SPIR-V backend on macOS — remove spirv_* sources
++if(NOT XENIA_ENABLE_VULKAN)
++  # No Vulkan/SPIR-V backend — remove spirv_* sources
+   get_target_property(_gpu_srcs xenia-gpu SOURCES)
+   list(FILTER _gpu_srcs EXCLUDE REGEX "spirv_")
+   set_target_properties(xenia-gpu PROPERTIES SOURCES "${_gpu_srcs}")
+diff --git a/src/xenia/gpu/null/CMakeLists.txt b/src/xenia/gpu/null/CMakeLists.txt
+index 0cd9672..9f3e171 100644
+--- a/src/xenia/gpu/null/CMakeLists.txt
++++ b/src/xenia/gpu/null/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ add_library(xenia-gpu-null STATIC)
+ xe_platform_sources(xenia-gpu-null ${CMAKE_CURRENT_SOURCE_DIR})
+-if(APPLE)
++if(NOT XENIA_ENABLE_VULKAN)
+   target_link_libraries(xenia-gpu-null PUBLIC xenia-base xenia-gpu xenia-ui xxhash)
+ else()
+   target_include_directories(xenia-gpu-null PRIVATE
+diff --git a/src/xenia/gpu/null/null_graphics_system.cc b/src/xenia/gpu/null/null_graphics_system.cc
+index b5059db..33934b8 100644
+--- a/src/xenia/gpu/null/null_graphics_system.cc
++++ b/src/xenia/gpu/null/null_graphics_system.cc
+@@ -10,7 +10,7 @@
+ #include "xenia/gpu/null/null_graphics_system.h"
+ 
+ #include "xenia/gpu/null//null_command_processor.h"
+-#if !XE_PLATFORM_MAC
++#if XE_ENABLE_VULKAN
+ #include "xenia/ui/vulkan/vulkan_provider.h"
+ #endif
+ #include "xenia/xbox.h"
+@@ -27,7 +27,7 @@ X_STATUS NullGraphicsSystem::Setup(cpu::Processor* processor,
+                                    kernel::KernelState* kernel_state,
+                                    ui::WindowedAppContext* app_context,
+                                    bool with_presentation) {
+-#if XE_PLATFORM_MAC
++#if !XE_ENABLE_VULKAN
+   provider_ = nullptr;
+ #else
+   // This is a null graphics system, but we still setup vulkan because UI needs
+diff --git a/src/xenia/kernel/CMakeLists.txt b/src/xenia/kernel/CMakeLists.txt
+index 452ae48..45c18bc 100644
+--- a/src/xenia/kernel/CMakeLists.txt
++++ b/src/xenia/kernel/CMakeLists.txt
+@@ -18,6 +18,9 @@ endif()
+ target_link_libraries(xenia-kernel PUBLIC
+   aes_128 fmt zlib-ng pugixml xenia-apu xenia-base xenia-cpu xenia-hid xenia-vfs
+ )
++if(WIN32)
++  target_link_libraries(xenia-kernel PUBLIC winhttp)
++endif()
+ xe_target_defaults(xenia-kernel)
+ 
+ if(XENIA_BUILD_TESTS)
+diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
+index 16c4b0b..dfb62ec 100644
+--- a/src/xenia/kernel/kernel_flags.cc
++++ b/src/xenia/kernel/kernel_flags.cc
+@@ -3187,3 +3187,28 @@ DEFINE_bool(kernel_oobe_force, false,
+             "later guest xconfig write persists the whole block, so point it "
+             "at a scratch run folder, never the user's own (phase 1099z165).",
+             "Kernel");
++
++DEFINE_bool(uch_live_enabled, false,
++            "Enable Universal Console Hub in-console Xbox Live bridge "
++            "(strictly local loopback 127.0.0.1, never contacts Microsoft).",
++            "Guide");
++
++DEFINE_string(uch_live_api_url, "http://127.0.0.1:36090",
++              "Loopback HTTP URL of Universal Console Hub local Xbox Live API "
++              "(127.0.0.1 / localhost only).",
++              "Guide");
++
++DEFINE_string(uch_live_profile_xuid, "",
++              "Active Xbox Live profile XUID synchronized from Universal "
++              "Console Hub.",
++              "Guide");
++
++DEFINE_bool(uch_live_override_signin_state, false,
++            "Override XamUserGetSigninState to SignedInToLive(2) when "
++            "Universal Console Hub reports online.",
++            "Guide");
++
++DEFINE_int32(uch_live_poll_interval_seconds, 6,
++             "Polling interval in seconds for Universal Console Hub console "
++             "notifications.",
++             "Guide");
+diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
+index 7f0d4c0..2a0276f 100644
+--- a/src/xenia/kernel/kernel_flags.h
++++ b/src/xenia/kernel/kernel_flags.h
+@@ -424,5 +424,10 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+ DECLARE_bool(guide_watch_write_early);
+ DECLARE_bool(kernel_oobe_on_fresh_console);
+ DECLARE_bool(kernel_oobe_force);
++DECLARE_bool(uch_live_enabled);
++DECLARE_string(uch_live_api_url);
++DECLARE_string(uch_live_profile_xuid);
++DECLARE_bool(uch_live_override_signin_state);
++DECLARE_int32(uch_live_poll_interval_seconds);
+ 
+ #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
+diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
+new file mode 100644
+index 0000000..f4acc5f
+--- /dev/null
++++ b/src/xenia/kernel/uch_live_bridge.cc
+@@ -0,0 +1,1500 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
++ ******************************************************************************
++ * Bridges real Xbox 360 Metro 17559 Dashboard (`dash.xex`), Xbox Guide
++ * (`hud.xex`), and `Xam.Community.xex` directly to Universal Console Hub's
++ * independent local loopback server (`http://127.0.0.1:<port>`).
++ *
++ * Non-negotiable guardrails:
++ *   1. Loopback-only HTTP (`127.0.0.1` / `localhost`). NEVER contacts
++ *      Microsoft Xbox Live servers.
++ *   2. Native Xbox 360 UI only (`XNotifyQueueUI` 0x290, `XamShowMessageBoxUI`
++ *      0x2CA, `XamShowKeyboardUI` 0x2C1 via real LLE `xam.xex`).
++ *   3. All traffic is logged with `[UCH-Live]` in xenia.log and audited in
++ *      Universal Console Hub SQLite under `layer = 'xenia_process'`.
++ ******************************************************************************
++ */
++
++#include "xenia/kernel/uch_live_bridge.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "third_party/fmt/include/fmt/format.h"
++
++#define RAPIDJSON_HAS_STDSTRING 1
++#include "third_party/rapidjson/include/rapidjson/document.h"
++#include "third_party/rapidjson/include/rapidjson/stringbuffer.h"
++#include "third_party/rapidjson/include/rapidjson/writer.h"
++
++#include "xenia/base/byte_order.h"
++#include "xenia/base/logging.h"
++#include "xenia/base/platform.h"
++#include "xenia/base/string.h"
++#include "xenia/base/threading.h"
++#include "xenia/cpu/export_resolver.h"
++#include "xenia/cpu/function.h"
++#include "xenia/cpu/ppc/ppc_context.h"
++#include "xenia/cpu/processor.h"
++#include "xenia/cpu/symbol.h"
++#include "xenia/cpu/xex_module.h"
++#include "xenia/emulator.h"
++#include "xenia/kernel/kernel_flags.h"
++#include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/user_module.h"
++#include "xenia/kernel/xboxkrnl/xboxkrnl_video.h"
++#include "xenia/kernel/xthread.h"
++#include "xenia/memory.h"
++
++#if XE_PLATFORM_WIN32
++#include "xenia/base/platform_win.h"
++#include <winhttp.h>
++#endif
++
++namespace xe {
++namespace kernel {
++namespace uch {
++
++namespace {
++
++constexpr uint32_t kOrdXNotifyQueueUI = 0x290u;
++constexpr uint32_t kOrdXamShowMessageBoxUI = 0x2CAu;
++constexpr uint32_t kOrdXamShowKeyboardUI = 0x2C1u;
++
++constexpr uint32_t kXErrorSuccess = 0x00000000u;
++constexpr uint32_t kXErrorIoPending = 0x000003E5u;
++constexpr uint32_t kXStatusPending = 0x00000103u;
++constexpr uint32_t kXSubscriptionTierGold = 6u;
++constexpr uint32_t kXNetLinkUp = 0x00000025u;  // ACTIVE | 100MBPS | FULL_DUPLEX
++
++struct BridgeState {
++  std::mutex mu;
++  xe::Emulator* emulator = nullptr;
++  bool hub_connected = false;
++  bool is_gold = false;
++  std::string active_xuid;
++  std::string active_gamertag;
++  int64_t active_gamerscore = 0;
++  std::set<std::string> delivered_notification_ids;
++};
++
++BridgeState g_state;
++std::atomic<bool> g_stop{false};
++std::atomic<int> g_active_workers{0};
++std::atomic<bool> g_bridge_started{false};
++std::atomic<bool> g_dialog_open{false};
++std::atomic<bool> g_hud_loaded{false};
++std::atomic<bool> g_hub_connected{false};
++std::atomic<bool> g_is_gold{false};
++std::atomic<bool> g_user0_signed_in{false};
++std::atomic<bool> g_signin_toast_sent{false};
++
++kernel::object_ref<kernel::XModule> ResolveRealXam(
++    kernel::KernelState* ks) {
++  if (!ks) return nullptr;
++  if (auto m = ks->GetModule("\\SYS\\xam.xex", true)) {
++    return m;
++  }
++  return ks->GetModule("xam.xex", true);
++}
++
++struct WorkerGuard {
++  WorkerGuard() { ++g_active_workers; }
++  ~WorkerGuard() { --g_active_workers; }
++};
++
++bool IsLoopbackHost(const std::wstring& host) {
++  return host == L"127.0.0.1" || host == L"localhost" || host == L"LOCALHOST" ||
++         host == L"::1";
++}
++
++std::string NormalizeBaseUrl() {
++  std::string base = cvars::uch_live_api_url;
++  while (!base.empty() && base.back() == '/') {
++    base.pop_back();
++  }
++  return base;
++}
++
++std::string ActiveXuidQuery() {
++  std::string xuid = cvars::uch_live_profile_xuid;
++  if (xuid.empty()) {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    xuid = g_state.active_xuid;
++  }
++  if (xuid.empty()) {
++    return "";
++  }
++  return "?xuid=" + xuid;
++}
++
++std::string ActiveXuidValue() {
++  if (!cvars::uch_live_profile_xuid.empty()) {
++    return cvars::uch_live_profile_xuid;
++  }
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  return g_state.active_xuid;
++}
++
++struct HttpResult {
++  bool ok = false;
++  uint32_t status = 0;
++  std::string body;
++  std::string error;
++};
++
++#if XE_PLATFORM_WIN32
++HttpResult HttpRequestLocalHub(const std::string& method,
++                               const std::string& path_and_query,
++                               const std::string& json_body = "") {
++  HttpResult res;
++  const std::string base = NormalizeBaseUrl();
++  if (base.empty()) {
++    res.error = "uch_live_api_url vazio";
++    return res;
++  }
++  const std::string full_url = base + path_and_query;
++  const std::u16string url16 = xe::to_utf16(full_url);
++  const auto* wurl = reinterpret_cast<const wchar_t*>(url16.c_str());
++
++  URL_COMPONENTS parts = {};
++  parts.dwStructSize = sizeof(parts);
++  parts.dwHostNameLength = DWORD(-1);
++  parts.dwUrlPathLength = DWORD(-1);
++  parts.dwExtraInfoLength = DWORD(-1);
++  if (!WinHttpCrackUrl(wurl, 0, 0, &parts)) {
++    res.error = "URL invalida: " + full_url;
++    return res;
++  }
++  if (parts.nScheme != INTERNET_SCHEME_HTTP) {
++    res.error = "apenas http:// loopback permitido";
++    return res;
++  }
++  const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
++  if (!IsLoopbackHost(host)) {
++    XELOGW("[UCH-Live] BLOCKED non-loopback URL request: {}", full_url);
++    res.error = "host nao loopback bloqueado";
++    return res;
++  }
++  std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
++  if (parts.lpszExtraInfo && parts.dwExtraInfoLength > 0) {
++    path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
++  }
++  const std::u16string method16 = xe::to_utf16(method);
++  const auto* wmethod = reinterpret_cast<const wchar_t*>(method16.c_str());
++
++  HINTERNET session = WinHttpOpen(L"UCH-Xenia-Live-Bridge/1.0",
++                                  WINHTTP_ACCESS_TYPE_NO_PROXY,
++                                  WINHTTP_NO_PROXY_NAME,
++                                  WINHTTP_NO_PROXY_BYPASS, 0);
++  HINTERNET conn = nullptr;
++  HINTERNET req = nullptr;
++  if (session) {
++    WinHttpSetTimeouts(session, 1500, 1500, 3000, 5000);
++    conn = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
++  }
++  if (conn) {
++    req = WinHttpOpenRequest(conn, wmethod, path.c_str(), nullptr,
++                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
++                             0);
++  }
++  const std::wstring headers =
++      L"X-UCH-Console-Bridge: xenia-guide-hud\r\n"
++      L"Content-Type: application/json\r\n";
++  const void* body_ptr =
++      json_body.empty() ? WINHTTP_NO_REQUEST_DATA
++                        : static_cast<const void*>(json_body.data());
++  const DWORD body_len = static_cast<DWORD>(json_body.size());
++
++  if (req &&
++      WinHttpSendRequest(req, headers.c_str(),
++                         static_cast<DWORD>(headers.size()),
++                         const_cast<void*>(body_ptr), body_len, body_len, 0) &&
++      WinHttpReceiveResponse(req, nullptr)) {
++    DWORD status = 0;
++    DWORD status_sz = sizeof(status);
++    WinHttpQueryHeaders(
++        req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz,
++        WINHTTP_NO_HEADER_INDEX);
++    res.status = static_cast<uint32_t>(status);
++    for (;;) {
++      DWORD avail = 0;
++      if (!WinHttpQueryDataAvailable(req, &avail) || !avail) {
++        break;
++      }
++      const size_t off = res.body.size();
++      res.body.resize(off + avail);
++      DWORD read_n = 0;
++      if (!WinHttpReadData(req, res.body.data() + off, avail, &read_n)) {
++        break;
++      }
++      res.body.resize(off + read_n);
++    }
++    res.ok = (res.status >= 200 && res.status < 300);
++    XELOGI("[UCH-Live] {} {} -> HTTP {} ({} bytes)", method, path_and_query,
++           res.status, res.body.size());
++  } else {
++    res.error = fmt::format("WinHTTP falhou ({})", GetLastError());
++    XELOGW("[UCH-Live] {} {} falhou: {}", method, path_and_query, res.error);
++  }
++  if (req) WinHttpCloseHandle(req);
++  if (conn) WinHttpCloseHandle(conn);
++  if (session) WinHttpCloseHandle(session);
++  return res;
++}
++#else
++HttpResult HttpRequestLocalHub(const std::string&, const std::string&,
++                               const std::string& = "") {
++  HttpResult res;
++  res.error = "WinHTTP indisponivel nesta plataforma";
++  return res;
++}
++#endif
++
++std::string JsonString(const rapidjson::Value& obj, const char* key,
++                       const std::string& fallback = "") {
++  if (obj.IsObject() && obj.HasMember(key) && obj[key].IsString()) {
++    return obj[key].GetString();
++  }
++  return fallback;
++}
++
++int64_t JsonInt64(const rapidjson::Value& obj, const char* key,
++                  int64_t fallback = 0) {
++  if (obj.IsObject() && obj.HasMember(key) && obj[key].IsInt64()) {
++    return obj[key].GetInt64();
++  }
++  return fallback;
++}
++
++bool JsonBool(const rapidjson::Value& obj, const char* key,
++              bool fallback = false) {
++  if (obj.IsObject() && obj.HasMember(key) && obj[key].IsBool()) {
++    return obj[key].GetBool();
++  }
++  return fallback;
++}
++
++std::string EscapeJsonString(const std::string& value) {
++  rapidjson::StringBuffer sb;
++  rapidjson::Writer<rapidjson::StringBuffer> w(sb);
++  w.String(value.c_str(), static_cast<rapidjson::SizeType>(value.size()));
++  return sb.GetString();
++}
++
++uint32_t AllocGuestUtf16(xe::Memory* mem, const std::string& utf8_text) {
++  if (!mem) return 0;
++  const std::u16string u16 = xe::to_utf16(utf8_text);
++  const uint32_t bytes = static_cast<uint32_t>((u16.size() + 1) * 2);
++  const uint32_t ptr = mem->SystemHeapAlloc(bytes);
++  if (!ptr) return 0;
++  auto* dst = mem->TranslateVirtual<uint8_t*>(ptr);
++  for (size_t i = 0; i < u16.size(); ++i) {
++    xe::store_and_swap<uint16_t>(dst + i * 2, static_cast<uint16_t>(u16[i]));
++  }
++  xe::store_and_swap<uint16_t>(dst + u16.size() * 2, 0u);
++  return ptr;
++}
++
++std::string ReadGuestUtf16(xe::Memory* mem, uint32_t ptr,
++                           size_t max_chars = 256) {
++  if (!mem || !ptr) return "";
++  auto* src = mem->TranslateVirtual<const uint8_t*>(ptr);
++  if (!src) return "";
++  std::u16string out;
++  for (size_t i = 0; i < max_chars; ++i) {
++    const uint16_t ch = xe::load_and_swap<uint16_t>(src + i * 2);
++    if (ch == 0) break;
++    out.push_back(static_cast<char16_t>(ch));
++  }
++  return xe::to_utf8(out);
++}
++
++// Invokes real xam.xex XamShowMessageBoxUI (0x2CA) on a guest XHostThread and
++// waits for the player's Xbox 360 controller selection.
++// Returns button index (0..N-1) or -1 if cancelled/failed.
++int ShowNativeMessageBoxBlocking(xe::Emulator* emulator,
++                                 const std::string& title_utf8,
++                                 const std::string& body_utf8,
++                                 const std::vector<std::string>& buttons_utf8) {
++  if (g_stop.load() || !emulator || !emulator->kernel_state()) {
++    return -1;
++  }
++  auto* ks = emulator->kernel_state();
++  auto real_xam = ResolveRealXam(ks);
++  const uint32_t fn =
++      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXamShowMessageBoxUI) : 0;
++  if (!fn) {
++    XELOGW("[UCH-Live] real xam XamShowMessageBoxUI (0x2CA) indisponivel");
++    return -1;
++  }
++
++  auto* mem = ks->memory();
++  const uint32_t title_ptr = AllocGuestUtf16(mem, title_utf8);
++  const uint32_t body_ptr = AllocGuestUtf16(mem, body_utf8);
++  const uint32_t btn_count =
++      static_cast<uint32_t>(std::min<size_t>(buttons_utf8.size(), 3));
++  std::vector<uint32_t> btn_str_ptrs;
++  btn_str_ptrs.reserve(btn_count);
++  for (uint32_t i = 0; i < btn_count; ++i) {
++    btn_str_ptrs.push_back(AllocGuestUtf16(mem, buttons_utf8[i]));
++  }
++  const uint32_t btn_array_ptr =
++      btn_count > 0 ? mem->SystemHeapAlloc(btn_count * 4u) : 0;
++  if (btn_array_ptr) {
++    auto* arr = mem->TranslateVirtual<uint8_t*>(btn_array_ptr);
++    for (uint32_t i = 0; i < btn_count; ++i) {
++      xe::store_and_swap<uint32_t>(arr + i * 4u, btn_str_ptrs[i]);
++    }
++  }
++  const uint32_t result_ptr = mem->SystemHeapAlloc(16u);
++  const uint32_t ovl_ptr = mem->SystemHeapAlloc(0x20u);
++  if (!title_ptr || !body_ptr || !btn_array_ptr || !result_ptr || !ovl_ptr) {
++    if (title_ptr) mem->SystemHeapFree(title_ptr);
++    if (body_ptr) mem->SystemHeapFree(body_ptr);
++    for (uint32_t p : btn_str_ptrs) {
++      if (p) mem->SystemHeapFree(p);
++    }
++    if (btn_array_ptr) mem->SystemHeapFree(btn_array_ptr);
++    if (result_ptr) mem->SystemHeapFree(result_ptr);
++    if (ovl_ptr) mem->SystemHeapFree(ovl_ptr);
++    return -1;
++  }
++
++  int chosen = -1;
++  uint32_t rc = 0xFFFFFFFFu;
++  // Wait for any previous XUI modal close animation (~250-450ms) when chaining
++  // Portal -> Friends / Marketplace / Messages blades over fast 0ms loopback.
++  for (int attempt = 0; attempt < 8 && !g_stop.load(); ++attempt) {
++    std::memset(mem->TranslateVirtual(result_ptr), 0, 16u);
++    std::memset(mem->TranslateVirtual(ovl_ptr), 0, 0x20u);
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr),
++                                 kXErrorIoPending);
++
++    auto done_flag = std::make_shared<std::atomic<bool>>(false);
++    auto call_rc = std::make_shared<std::atomic<uint32_t>>(0xFFFFFFFFu);
++
++    const uint32_t user_idx = g_user0_signed_in.load() ? 0u : 0xFFu;
++    auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
++        ks, 256 * 1024, 0,
++        [ks, fn, user_idx, title_ptr, body_ptr, btn_count, btn_array_ptr,
++         result_ptr, ovl_ptr, done_flag, call_rc]() -> int {
++          auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
++          uint64_t args[] = {
++              user_idx,       // dwUserIndex (0 when signed in, 0xFF = ANY)
++              title_ptr,      // wszTitle
++              body_ptr,       // wszText
++              btn_count,      // cButtons
++              btn_array_ptr,  // pwszButtons
++              0u,             // dwFocusButton
++              0u,             // dwFlags (XMBox_NOICON)
++              result_ptr,     // pResult
++              ovl_ptr,        // pOverlapped
++          };
++          const uint64_t r =
++              ks->processor()->Execute(ts, fn, args, xe::countof(args));
++          call_rc->store(static_cast<uint32_t>(r));
++          done_flag->store(true);
++          return 0;
++        }));
++    t->set_name("UCH-MsgBox");
++    t->Create();
++
++    for (int i = 0; i < 200 && !done_flag->load() && !g_stop.load(); ++i) {
++      xe::threading::Sleep(std::chrono::milliseconds(15));
++    }
++
++    rc = call_rc->load();
++    XELOGI("[UCH-Live] XamShowMessageBoxUI('{}') attempt {} -> {:08X}",
++           title_utf8, attempt + 1, rc);
++    if (rc != 0x00000005u) {
++      break;
++    }
++    xe::threading::Sleep(std::chrono::milliseconds(220));
++  }
++
++  if (rc == kXErrorSuccess) {
++    chosen = static_cast<int>(
++        xe::load_and_swap<uint32_t>(mem->TranslateVirtual(result_ptr)));
++  } else if (rc == kXErrorIoPending) {
++    // Poll XOVERLAPPED.InternalLow until user picks a button with controller.
++    for (int i = 0; i < 3000 && !g_stop.load(); ++i) {
++      const uint32_t st =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr));
++      if (st != kXErrorIoPending && st != kXStatusPending) {
++        if (st == kXErrorSuccess) {
++          chosen = static_cast<int>(
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(result_ptr)));
++        }
++        XELOGI("[UCH-Live] XamShowMessageBoxUI completed status={:08X} btn={}",
++               st, chosen);
++        break;
++      }
++      xe::threading::Sleep(std::chrono::milliseconds(40));
++    }
++  }
++
++  if (!g_stop.load()) {
++    mem->SystemHeapFree(title_ptr);
++    mem->SystemHeapFree(body_ptr);
++    for (uint32_t p : btn_str_ptrs) {
++      if (p) mem->SystemHeapFree(p);
++    }
++    mem->SystemHeapFree(btn_array_ptr);
++    mem->SystemHeapFree(result_ptr);
++    mem->SystemHeapFree(ovl_ptr);
++  }
++  return chosen;
++}
++
++// Invokes real xam.xex XamShowKeyboardUI (0x2C1) so the user can enter text
++// with the authentic Xbox 360 virtual keyboard via controller.
++bool ShowNativeKeyboardBlocking(xe::Emulator* emulator,
++                                const std::string& title_utf8,
++                                const std::string& desc_utf8,
++                                const std::string& default_utf8,
++                                std::string* out_text) {
++  if (g_stop.load() || !emulator || !emulator->kernel_state() || !out_text) {
++    return false;
++  }
++  auto* ks = emulator->kernel_state();
++  auto real_xam = ResolveRealXam(ks);
++  const uint32_t fn =
++      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXamShowKeyboardUI) : 0;
++  if (!fn) {
++    return false;
++  }
++  auto* mem = ks->memory();
++  constexpr uint32_t kMaxChars = 128u;
++  const uint32_t def_ptr = AllocGuestUtf16(mem, default_utf8);
++  const uint32_t title_ptr = AllocGuestUtf16(mem, title_utf8);
++  const uint32_t desc_ptr = AllocGuestUtf16(mem, desc_utf8);
++  const uint32_t buf_ptr = mem->SystemHeapAlloc(kMaxChars * 2u);
++  const uint32_t ovl_ptr = mem->SystemHeapAlloc(0x20u);
++  if (!def_ptr || !title_ptr || !desc_ptr || !buf_ptr || !ovl_ptr) {
++    if (def_ptr) mem->SystemHeapFree(def_ptr);
++    if (title_ptr) mem->SystemHeapFree(title_ptr);
++    if (desc_ptr) mem->SystemHeapFree(desc_ptr);
++    if (buf_ptr) mem->SystemHeapFree(buf_ptr);
++    if (ovl_ptr) mem->SystemHeapFree(ovl_ptr);
++    return false;
++  }
++  uint32_t rc = 0xFFFFFFFFu;
++  for (int attempt = 0; attempt < 8 && !g_stop.load(); ++attempt) {
++    std::memset(mem->TranslateVirtual(buf_ptr), 0, kMaxChars * 2u);
++    std::memset(mem->TranslateVirtual(ovl_ptr), 0, 0x20u);
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr),
++                                 kXErrorIoPending);
++
++    auto done_flag = std::make_shared<std::atomic<bool>>(false);
++    auto call_rc = std::make_shared<std::atomic<uint32_t>>(0xFFFFFFFFu);
++
++    auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
++        ks, 256 * 1024, 0,
++        [ks, fn, def_ptr, title_ptr, desc_ptr, buf_ptr, ovl_ptr, done_flag,
++         call_rc]() -> int {
++          auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
++          uint64_t args[] = {
++              0u,         // dwUserIndex
++              0u,         // dwFlags
++              def_ptr,    // wszDefaultText
++              title_ptr,  // wszTitleText
++              desc_ptr,   // wszDescriptionText
++              buf_ptr,    // wszResultText
++              kMaxChars,  // cchResultText
++              ovl_ptr,    // pOverlapped
++          };
++          const uint64_t r =
++              ks->processor()->Execute(ts, fn, args, xe::countof(args));
++          call_rc->store(static_cast<uint32_t>(r));
++          done_flag->store(true);
++          return 0;
++        }));
++    t->set_name("UCH-Keyboard");
++    t->Create();
++
++    for (int i = 0; i < 200 && !done_flag->load() && !g_stop.load(); ++i) {
++      xe::threading::Sleep(std::chrono::milliseconds(15));
++    }
++
++    rc = call_rc->load();
++    XELOGI("[UCH-Live] XamShowKeyboardUI('{}') attempt {} -> {:08X}",
++           title_utf8, attempt + 1, rc);
++    if (rc != 0x00000005u) {
++      break;
++    }
++    xe::threading::Sleep(std::chrono::milliseconds(220));
++  }
++
++  bool ok = false;
++  if (rc == kXErrorSuccess) {
++    *out_text = ReadGuestUtf16(mem, buf_ptr, kMaxChars);
++    ok = !out_text->empty();
++  } else if (rc == kXErrorIoPending) {
++    for (int i = 0; i < 3000 && !g_stop.load(); ++i) {
++      const uint32_t st =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr));
++      if (st != kXErrorIoPending && st != kXStatusPending) {
++        if (st == kXErrorSuccess) {
++          *out_text = ReadGuestUtf16(mem, buf_ptr, kMaxChars);
++          ok = !out_text->empty();
++        }
++        break;
++      }
++      xe::threading::Sleep(std::chrono::milliseconds(40));
++    }
++  }
++
++  if (!g_stop.load()) {
++    mem->SystemHeapFree(def_ptr);
++    mem->SystemHeapFree(title_ptr);
++    mem->SystemHeapFree(desc_ptr);
++    mem->SystemHeapFree(buf_ptr);
++    mem->SystemHeapFree(ovl_ptr);
++  }
++  return ok;
++}
++
++bool RefreshBootstrapFromHub(std::string* out_welcome_toast = nullptr) {
++  const HttpResult r =
++      HttpRequestLocalHub("GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++  if (!r.ok) {
++    g_hub_connected.store(false);
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.hub_connected = false;
++    return false;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return false;
++  }
++  bool is_gold = false;
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.hub_connected = true;
++    if (doc.HasMember("profile") && doc["profile"].IsObject()) {
++      const auto& p = doc["profile"];
++      g_state.active_xuid = JsonString(p, "xuid");
++      g_state.active_gamertag = JsonString(p, "gamertag");
++      g_state.active_gamerscore = JsonInt64(p, "gamerscore");
++      g_state.is_gold = JsonBool(p, "isGold");
++      is_gold = g_state.is_gold;
++    }
++  }
++  g_hub_connected.store(true);
++  g_is_gold.store(is_gold);
++  if (out_welcome_toast) {
++    *out_welcome_toast = JsonString(doc, "welcomeToast");
++  }
++  return true;
++}
++
++// Forward declarations for interactive console blades
++void RunFriendsBlade(xe::Emulator* emulator);
++void RunMessagesBlade(xe::Emulator* emulator);
++void RunMarketplaceBlade(xe::Emulator* emulator);
++void RunSessionsBlade(xe::Emulator* emulator);
++void RunHubPortalBlade(xe::Emulator* emulator);
++
++void RunFriendsBlade(xe::Emulator* emulator) {
++  for (int refresh_loop = 0; refresh_loop < 8 && !g_stop.load();
++       ++refresh_loop) {
++    const HttpResult r =
++        HttpRequestLocalHub("GET", "/api/v1/console/friends" + ActiveXuidQuery());
++    if (!r.ok) {
++      QueueNativeToast(emulator, 12u,
++                       "Universal Live: servidor do Hub indisponivel");
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject()) {
++      return;
++    }
++    const int64_t online_cnt = JsonInt64(doc, "onlineCount");
++    const int64_t total_cnt = JsonInt64(doc, "totalCount");
++    const int64_t req_cnt = JsonInt64(doc, "pendingRequestsCount");
++    std::string body =
++        fmt::format("Universal Xbox Live (Servidor Local Hub)\n"
++                    "Amigos: {} online / {} total | Pedidos pendentes: {}\n\n",
++                    online_cnt, total_cnt, req_cnt);
++    std::string first_friend_gt;
++    if (doc.HasMember("friends") && doc["friends"].IsArray()) {
++      const auto& arr = doc["friends"].GetArray();
++      if (arr.Empty()) {
++        body += "Nenhum amigo cadastrado ainda neste perfil.";
++      } else {
++        size_t shown = 0;
++        for (const auto& f : arr) {
++          const std::string gt = JsonString(f, "gamertag", "Jogador");
++          const std::string pres = JsonString(f, "presenceState", "offline");
++          const std::string act = JsonString(f, "currentActivity");
++          const int64_t gs = JsonInt64(f, "gamerscore");
++          if (first_friend_gt.empty()) {
++            first_friend_gt = gt;
++          }
++          body += fmt::format("- {} [{}] {}G", gt, pres, gs);
++          if (!act.empty()) {
++            body += " - " + act;
++          }
++          body += "\n";
++          if (++shown >= 6) break;
++        }
++      }
++    }
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Amigos", body,
++        {"Enviar Mensagem", "Atualizar", "Fechar"});
++    if (btn == 0) {
++      std::string typed;
++      const std::string target_gt =
++          first_friend_gt.empty() ? "Amigo" : first_friend_gt;
++      if (!ShowNativeKeyboardBlocking(
++              emulator, "Nova Mensagem (" + target_gt + ")",
++              "Digite a mensagem para enviar via Universal Xbox Live:",
++              "Bora jogar no Xbox 360!", &typed)) {
++        typed = "Oi! Convite enviado pelo Xbox 360 Guide.";
++      }
++      const std::string payload = fmt::format(
++          "{{\"senderXuid\":{},\"recipientGamertag\":{},\"subject\":\"Xbox "
++          "360 Guide\",\"body\":{}}}",
++          EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target_gt),
++          EscapeJsonString(typed));
++      const HttpResult send_res =
++          HttpRequestLocalHub("POST", "/api/v1/console/messages/send", payload);
++      if (send_res.ok) {
++        QueueNativeToast(emulator, 3u,
++                         "Mensagem enviada para " + target_gt);
++      }
++      return;
++    } else if (btn == 1) {
++      continue;  // Refresh live list from Hub!
++    } else {
++      if (btn < 0) {
++        QueueNativeToast(
++            emulator, 1u,
++            fmt::format("Universal Live: {} de {} amigos online", online_cnt,
++                        total_cnt));
++      }
++      return;
++    }
++  }
++}
++
++void RunMessagesBlade(xe::Emulator* emulator) {
++  const HttpResult r =
++      HttpRequestLocalHub("GET", "/api/v1/console/messages" + ActiveXuidQuery());
++  if (!r.ok) {
++    QueueNativeToast(emulator, 12u,
++                     "Universal Live: erro ao carregar mensagens");
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return;
++  }
++  const int64_t unread = JsonInt64(doc, "unreadCount");
++  const int64_t total = JsonInt64(doc, "totalCount");
++  std::string body = fmt::format(
++      "Caixa de Mensagens Universal Xbox Live ({} nao lidas / {} total)\n\n",
++      unread, total);
++  std::string reply_to;
++  if (doc.HasMember("messages") && doc["messages"].IsArray()) {
++    const auto& arr = doc["messages"].GetArray();
++    if (arr.Empty()) {
++      body += "Nenhuma mensagem recebida ainda.";
++    } else {
++      size_t shown = 0;
++      for (const auto& m : arr) {
++        const std::string sender = JsonString(m, "senderGamertag", "Hub");
++        const std::string subj = JsonString(m, "subject", "Mensagem");
++        const std::string text = JsonString(m, "body");
++        const bool is_read = JsonBool(m, "isRead", false);
++        if (reply_to.empty()) reply_to = sender;
++        body += fmt::format("{} {}: {} - {}\n", is_read ? "[Lida]" : "[NOVA]",
++                            sender, subj, text.substr(0, 64));
++        if (++shown >= 4) break;
++      }
++    }
++  }
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Universal Xbox Live - Mensagens", body,
++      {"Marcar Lidas", "Responder", "Fechar"});
++  if (btn == 0) {
++    const std::string payload =
++        fmt::format("{{\"xuid\":{}}}", EscapeJsonString(ActiveXuidValue()));
++    const HttpResult mr =
++        HttpRequestLocalHub("POST", "/api/v1/console/messages/read-all", payload);
++    if (mr.ok) {
++      QueueNativeToast(emulator, 3u, "Mensagens marcadas como lidas");
++    }
++  } else if (btn == 1) {
++    std::string typed;
++    const std::string target = reply_to.empty() ? "UniversalHub" : reply_to;
++    if (!ShowNativeKeyboardBlocking(emulator, "Responder para " + target,
++                                    "Mensagem enviada direto do Xbox 360:",
++                                    "Recebido no Xbox 360!", &typed)) {
++      typed = "Recebido no Xbox 360 Guide!";
++    }
++    const std::string payload = fmt::format(
++        "{{\"senderXuid\":{},\"recipientGamertag\":{},\"subject\":\"Resposta "
++        "Xbox 360\",\"body\":{}}}",
++        EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target),
++        EscapeJsonString(typed));
++    const HttpResult sr =
++        HttpRequestLocalHub("POST", "/api/v1/console/messages/send", payload);
++    if (sr.ok) {
++      QueueNativeToast(emulator, 3u, "Resposta enviada para " + target);
++    }
++  } else if (btn < 0) {
++    QueueNativeToast(
++        emulator, 3u,
++        fmt::format("Universal Live: {} mensagem(ns) nao lida(s)", unread));
++  }
++}
++
++void RunMarketplaceBlade(xe::Emulator* emulator) {
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", "/api/v1/console/marketplace" + ActiveXuidQuery());
++  if (!r.ok) {
++    QueueNativeToast(emulator, 12u,
++                     "Universal Live: Marketplace do Hub indisponivel");
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("items") ||
++      !doc["items"].IsArray() || doc["items"].Empty()) {
++    QueueNativeToast(emulator, 12u, "Marketplace: catalogo vazio");
++    return;
++  }
++  const auto& items = doc["items"].GetArray();
++  size_t index = 0;
++  for (int steps = 0; steps < 20 && !g_stop.load(); ++steps) {
++    const auto& it = items[static_cast<rapidjson::SizeType>(index)];
++    const std::string item_id = JsonString(it, "id");
++    const std::string slug = JsonString(it, "slug");
++    const std::string title = JsonString(it, "title", "Conteudo Hub");
++    const std::string subtitle = JsonString(it, "subtitle");
++    const std::string category = JsonString(it, "category", "Catalogo");
++    const std::string version = JsonString(it, "version", "1.0");
++    const std::string note = JsonString(it, "xeniaCompatibilityNote");
++    const bool acquired = JsonBool(it, "acquired", false);
++
++    const std::string body = fmt::format(
++        "Item {} de {} — Universal Marketplace (Hub Local)\n\n"
++        "{}\n{}\nCategoria: {} | Versao: {} | Status: {}\n\n{}",
++        index + 1, items.Size(), title, subtitle, category, version,
++        acquired ? "Adquirido" : "Disponivel", note.substr(0, 140));
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Marketplace", body,
++        {"Baixar e Instalar", "Proximo Item", "Fechar"});
++    if (btn == 0) {
++      QueueNativeToast(emulator, 12u, "Baixando " + title + "...");
++      const std::string payload = fmt::format(
++          "{{\"xuid\":{},\"itemId\":{},\"slug\":{}}}",
++          EscapeJsonString(ActiveXuidValue()), EscapeJsonString(item_id),
++          EscapeJsonString(slug));
++      const HttpResult dl = HttpRequestLocalHub(
++          "POST", "/api/v1/console/marketplace/download", payload);
++      if (dl.ok) {
++        rapidjson::Document dldoc;
++        dldoc.Parse(dl.body.c_str(), dl.body.size());
++        const std::string toast =
++            JsonString(dldoc, "toast", "Download concluido: " + title);
++        QueueNativeToast(emulator, 3u, toast);
++      } else {
++        QueueNativeToast(emulator, 12u, "Falha no download de " + title);
++      }
++      return;
++    } else if (btn == 1) {
++      index = (index + 1) % items.Size();
++      continue;
++    } else {
++      if (btn < 0) {
++        QueueNativeToast(
++            emulator, 12u,
++            fmt::format("Marketplace Universal: {} itens prontos", items.Size()));
++      }
++      return;
++    }
++  }
++}
++
++void RunSessionsBlade(xe::Emulator* emulator) {
++  for (int loop = 0; loop < 6 && !g_stop.load(); ++loop) {
++    const HttpResult r =
++        HttpRequestLocalHub("GET", "/api/v1/console/sessions");
++    if (!r.ok) {
++      QueueNativeToast(emulator, 12u,
++                       "Universal Live: servico de sessoes indisponivel");
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject()) {
++      return;
++    }
++    const int64_t open_cnt = JsonInt64(doc, "openCount");
++    std::string body = fmt::format(
++        "Grupos e Sessoes Locais (Universal Xbox Live)\n"
++        "Salas abertas: {}\n\n",
++        open_cnt);
++    if (doc.HasMember("sessions") && doc["sessions"].IsArray()) {
++      const auto& arr = doc["sessions"].GetArray();
++      if (arr.Empty()) {
++        body += "Nenhuma sala ativa no momento. Crie um grupo abaixo!";
++      } else {
++        size_t shown = 0;
++        for (const auto& s : arr) {
++          const std::string title = JsonString(s, "gameTitle", "Sessao");
++          const std::string host = JsonString(s, "hostGamertag", "Host");
++          const std::string code = JsonString(s, "joinCode");
++          const std::string st = JsonString(s, "status", "open");
++          body += fmt::format("- {} (Host: {}, Cod: {}, {})\n", title, host,
++                              code, st);
++          if (++shown >= 5) break;
++        }
++      }
++    }
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Grupos", body,
++        {"Criar Grupo", "Atualizar", "Fechar"});
++    if (btn == 0) {
++      const std::string payload = fmt::format(
++          "{{\"hostXuid\":{},\"gameTitle\":\"Grupo Xbox 360 "
++          "Live\",\"maxPlayers\":8}}",
++          EscapeJsonString(ActiveXuidValue()));
++      const HttpResult cr = HttpRequestLocalHub(
++          "POST", "/api/v1/console/sessions/create", payload);
++      if (cr.ok) {
++        rapidjson::Document cdoc;
++        cdoc.Parse(cr.body.c_str(), cr.body.size());
++        const std::string toast =
++            JsonString(cdoc, "toast", "Grupo local criado no Universal Live");
++        QueueNativeToast(emulator, 3u, toast);
++      }
++      return;
++    } else if (btn == 1) {
++      continue;
++    } else {
++      if (btn < 0) {
++        QueueNativeToast(
++            emulator, 1u,
++            fmt::format("Universal Live: {} sala(s) aberta(s)", open_cnt));
++      }
++      return;
++    }
++  }
++}
++
++void RunHubPortalBlade(xe::Emulator* emulator) {
++  const HttpResult r =
++      HttpRequestLocalHub("GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++  if (!r.ok) {
++    g_hub_connected.store(false);
++    QueueNativeToast(emulator, 12u,
++                     "Universal Xbox Live: inicie o servidor local do Hub");
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  std::string welcome;
++  std::string gt = "Jogador";
++  std::string xuid = ActiveXuidValue();
++  int64_t gs = 0;
++  bool is_gold = false;
++  int64_t friends_on = 0;
++  int64_t unread_msgs = 0;
++  int64_t mkt_cnt = 0;
++  if (!doc.HasParseError() && doc.IsObject()) {
++    g_hub_connected.store(true);
++    if (doc.HasMember("profile") && doc["profile"].IsObject()) {
++      gt = JsonString(doc["profile"], "gamertag", "Jogador");
++      xuid = JsonString(doc["profile"], "xuid");
++      gs = JsonInt64(doc["profile"], "gamerscore");
++      is_gold = JsonBool(doc["profile"], "isGold");
++      g_is_gold.store(is_gold);
++      std::lock_guard<std::mutex> lock(g_state.mu);
++      g_state.hub_connected = true;
++      g_state.active_xuid = xuid;
++      g_state.active_gamertag = gt;
++      g_state.active_gamerscore = gs;
++      g_state.is_gold = is_gold;
++    }
++    welcome = JsonString(doc, "welcomeToast");
++    friends_on = JsonInt64(doc, "friendsOnlineCount");
++    unread_msgs = JsonInt64(doc, "unreadMessagesCount");
++    mkt_cnt = JsonInt64(doc, "marketplaceItemsCount");
++  }
++  const std::string body = fmt::format(
++      "CONECTADO AO UNIVERSAL XBOX LIVE (Rede Independente Local)\n"
++      "Servidor: {} (Zero servidores Microsoft)\n\n"
++      "Perfil: {} ({})\n"
++      "XUID: {} | Gamerscore: {}G\n"
++      "Amigos online: {} | Mensagens nao lidas: {} | Catalogo: {} itens",
++      NormalizeBaseUrl(), gt, is_gold ? "Gold Virtual" : "Conta Local", xuid,
++      gs, friends_on, unread_msgs, mkt_cnt);
++
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Universal Xbox Live - Conectado", body,
++      {"Amigos", "Marketplace", "Mensagens"});
++  if (btn == 0) {
++    RunFriendsBlade(emulator);
++  } else if (btn == 1) {
++    RunMarketplaceBlade(emulator);
++  } else if (btn == 2) {
++    RunMessagesBlade(emulator);
++  } else if (btn < 0 && !welcome.empty()) {
++    QueueNativeToast(emulator, 3u, welcome);
++  }
++}
++
++void SpawnConsoleBlade(void (*fn)(xe::Emulator*)) {
++  bool expected = false;
++  if (!g_dialog_open.compare_exchange_strong(expected, true)) {
++    return;
++  }
++  xe::Emulator* emu = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    emu = g_state.emulator;
++  }
++  if (!emu) {
++    g_dialog_open.store(false);
++    return;
++  }
++  std::thread([emu, fn]() {
++    WorkerGuard wg;
++    xe::threading::set_name("UCH-ConsoleBlade");
++    fn(emu);
++    g_dialog_open.store(false);
++  }).detach();
++}
++
++// ============================================================================
++// Trampoline Table for Intercepting LLE xam.xex Import Thunks
++// ============================================================================
++
++enum class HookKind : uint8_t {
++  kNone = 0,
++  kShowFriendsUI,
++  kShowMessagesUI,
++  kShowMarketplaceUI,
++  kShowPartyUI,
++  kShowLivePortalUI,
++  kGetMembershipTier,
++  kGetMembershipTierFromXuid,
++  kGetSubscriptionType,
++  kCheckPrivilege,
++  kIsOnlineEnabled,
++  kGetSigninState,
++  kXNetEthernetLinkStatus,
++  kXHttpConnectBlockMicrosoft,
++};
++
++struct ThunkHookSlot {
++  HookKind kind = HookKind::kNone;
++  uint32_t real_addr = 0;
++  std::string name;
++};
++
++constexpr size_t kMaxHookSlots = 256;
++ThunkHookSlot g_slots[kMaxHookSlots];
++std::atomic<size_t> g_slots_used{0};
++
++void DispatchThunkHook(xe::cpu::ppc::PPCContext* ctx,
++                       kernel::KernelState* ks, ThunkHookSlot* slot) {
++  switch (slot->kind) {
++    case HookKind::kShowFriendsUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Friends",
++             slot->name);
++      SpawnConsoleBlade(&RunFriendsBlade);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowMessagesUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Messages",
++             slot->name);
++      SpawnConsoleBlade(&RunMessagesBlade);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowMarketplaceUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Marketplace",
++             slot->name);
++      SpawnConsoleBlade(&RunMarketplaceBlade);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowPartyUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Sessions",
++             slot->name);
++      SpawnConsoleBlade(&RunSessionsBlade);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowLivePortalUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Universal Live Portal",
++             slot->name);
++      SpawnConsoleBlade(&RunHubPortalBlade);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kGetMembershipTier:
++    case HookKind::kGetMembershipTierFromXuid:
++    case HookKind::kGetSubscriptionType: {
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (g_hub_connected.load() && g_is_gold.load() &&
++          g_user0_signed_in.load()) {
++        ctx->r[3] = kXSubscriptionTierGold;
++      }
++      return;
++    }
++
++    case HookKind::kCheckPrivilege: {
++      const uint32_t out_ptr = static_cast<uint32_t>(ctx->r[5]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (g_hub_connected.load() && g_is_gold.load() &&
++          g_user0_signed_in.load() && out_ptr && ks && ks->memory()) {
++        auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(out_ptr);
++        if (dst) {
++          xe::store_and_swap<uint32_t>(dst, 1u);
++          ctx->r[3] = kXErrorSuccess;
++        }
++      }
++      return;
++    }
++
++    case HookKind::kIsOnlineEnabled: {
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (cvars::uch_live_override_signin_state && g_hub_connected.load() &&
++          user_idx == 0u && g_user0_signed_in.load()) {
++        ctx->r[3] = 1u;
++      }
++      return;
++    }
++
++    case HookKind::kGetSigninState: {
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (user_idx == 0u) {
++        const uint32_t st = static_cast<uint32_t>(ctx->r[3]);
++        const bool signed_in = (st >= 1u);
++        const bool prev = g_user0_signed_in.exchange(signed_in);
++        if (!prev && signed_in && g_hub_connected.load()) {
++          bool expected = false;
++          if (g_signin_toast_sent.compare_exchange_strong(expected, true)) {
++            xe::Emulator* emu = nullptr;
++            std::string gt;
++            int64_t gs = 0;
++            {
++              std::lock_guard<std::mutex> lock(g_state.mu);
++              emu = g_state.emulator;
++              gt = g_state.active_gamertag;
++              gs = g_state.active_gamerscore;
++            }
++            if (emu) {
++              const std::string msg = fmt::format(
++                  "Universal Xbox Live: {} conectado ({}G)",
++                  gt.empty() ? "Perfil" : gt, gs);
++              XELOGI("[UCH-Live] User 0 signed in inside Xbox 360 -> toast '{}'",
++                     msg);
++              std::thread([emu, msg]() {
++                WorkerGuard wg;
++                xe::threading::Sleep(std::chrono::milliseconds(1800));
++                if (!g_stop.load()) {
++                  QueueNativeToast(emu, 3u, msg);
++                }
++              }).detach();
++            }
++          }
++        }
++        if (cvars::uch_live_override_signin_state && st == 1u &&
++            g_hub_connected.load()) {
++          ctx->r[3] = 2u;  // eXUserSigninState_SignedInToLive
++        }
++      }
++      return;
++    }
++
++    case HookKind::kXNetEthernetLinkStatus: {
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (cvars::uch_live_override_signin_state && g_hub_connected.load()) {
++        ctx->r[3] = kXNetLinkUp;
++      }
++      return;
++    }
++
++    case HookKind::kXHttpConnectBlockMicrosoft: {
++      // NetDll_XHttpConnect(caller, hSession, pcszServerName, nServerPort, dwFlags)
++      // Strictly prevents any external Microsoft Xbox Live traffic and audits
++      // the intercepted host to Universal Console Hub's local API.
++      const uint32_t host_ptr = static_cast<uint32_t>(ctx->r[5]);
++      std::string host = "unknown";
++      if (host_ptr && ks && ks->memory()) {
++        const char* s = ks->memory()->TranslateVirtual<const char*>(host_ptr);
++        if (s) {
++          host.assign(s, strnlen(s, 128));
++        }
++      }
++      XELOGI("[UCH-Live] Blocked external XHttpConnect host='{}' (zero Microsoft traffic)",
++             host);
++      std::thread([host]() {
++        WorkerGuard wg;
++        const std::string body =
++            fmt::format("{{\"host\":{},\"path\":\"/xhttp-connect\"}}",
++                        EscapeJsonString(host));
++        HttpRequestLocalHub("POST", "/api/v1/console/xhttp-log", body);
++      }).detach();
++      ctx->r[3] = 0u;  // NULL handle -> no official Microsoft request leaves Xenia
++      return;
++    }
++
++    case HookKind::kNone:
++    default:
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++  }
++}
++
++template <size_t I>
++void ThunkTrampoline(xe::cpu::ppc::PPCContext* ctx, kernel::KernelState* ks) {
++  DispatchThunkHook(ctx, ks, &g_slots[I]);
++}
++
++template <size_t... I>
++constexpr std::array<xe::cpu::GuestFunction::ExternHandler, sizeof...(I)>
++MakeTrampolineTable(std::index_sequence<I...>) {
++  return {{&ThunkTrampoline<I>...}};
++}
++
++const auto g_trampolines =
++    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
++
++HookKind ClassifyXamExport(const std::string& name) {
++  if (name == "XamShowFriendsUI" || name == "XamShowFriendsUIp" ||
++      name == "XamShowFriendRequestUI" || name == "XamShowSocialPostUI") {
++    return HookKind::kShowFriendsUI;
++  }
++  if (name == "XamShowMessagesUI" || name == "XamShowMessagesUIEx" ||
++      name == "XamShowMessageComposeUI" || name == "XamShowNuiMessagesUI" ||
++      name == "XamShowQuickChatUI") {
++    return HookKind::kShowMessagesUI;
++  }
++  if (name == "XamShowMarketplaceUIEx" || name == "XamShowMarketplaceUI") {
++    return HookKind::kShowMarketplaceUI;
++  }
++  if (name == "XamShowPartyUI" || name == "XamShowCommunitySessionsUI" ||
++      name == "XamShowPartyInviteUI" || name == "XamShowBeaconsUI" ||
++      name == "XamShowJoinSessionInProgressUI") {
++    return HookKind::kShowPartyUI;
++  }
++  if (name == "XamShowLiveSignupUI" || name == "XamShowLiveUpsellUIEx" ||
++      name == "XamShowGoldUpgradeUI") {
++    return HookKind::kShowLivePortalUI;
++  }
++  if (name == "XamUserGetMembershipTier") {
++    return HookKind::kGetMembershipTier;
++  }
++  if (name == "XamUserGetMembershipTierFromXUID") {
++    return HookKind::kGetMembershipTierFromXuid;
++  }
++  if (name == "XamUserGetSubscriptionType") {
++    return HookKind::kGetSubscriptionType;
++  }
++  if (name == "XamUserCheckPrivilege") {
++    return HookKind::kCheckPrivilege;
++  }
++  if (name == "XamUserIsOnlineEnabled") {
++    return HookKind::kIsOnlineEnabled;
++  }
++  if (name == "XamUserGetSigninState") {
++    return HookKind::kGetSigninState;
++  }
++  if (name == "NetDll_XNetGetEthernetLinkStatus") {
++    return HookKind::kXNetEthernetLinkStatus;
++  }
++  if (name == "NetDll_XHttpConnect") {
++    return HookKind::kXHttpConnectBlockMicrosoft;
++  }
++  return HookKind::kNone;
++}
++
++bool IsTargetSystemModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "dash") ||
++         xe::utf8::equal_case(name, "dash.xex") ||
++         xe::utf8::equal_case(name, "hud") ||
++         xe::utf8::equal_case(name, "hud.xex") ||
++         xe::utf8::equal_case(name, "Xam.Community") ||
++         xe::utf8::equal_case(name, "Xam.Community.xex") ||
++         xe::utf8::equal_case(name, "gamerprofile") ||
++         xe::utf8::equal_case(name, "gamerprofile.xex");
++}
++
++}  // namespace
++
++void QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
++                      const std::string& text_utf8) {
++  if (g_stop.load() || !emulator || !emulator->kernel_state() ||
++      text_utf8.empty()) {
++    return;
++  }
++  auto* ks = emulator->kernel_state();
++  auto real_xam = ResolveRealXam(ks);
++  const uint32_t fn =
++      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXNotifyQueueUI) : 0;
++  if (!fn) {
++    XELOGW("[UCH-Live] real xam XNotifyQueueUI (0x290) indisponivel");
++    return;
++  }
++  const uint32_t text_ptr = AllocGuestUtf16(ks->memory(), text_utf8);
++  if (!text_ptr) {
++    return;
++  }
++  auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
++      ks, 256 * 1024, 0, [ks, fn, text_ptr, notify_type, text_utf8]() -> int {
++        auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
++        const uint32_t types[] = {notify_type, 3u, 12u, 0u};
++        const uint32_t users[] = {0xFFu, 0u};
++        const uint64_t areas[] = {0ull, 0xFFFFFFFFFFFFFFFFull};
++        bool sent = false;
++        for (uint32_t tp : types) {
++          for (uint32_t u : users) {
++            for (uint64_t a : areas) {
++              uint64_t args[] = {tp, u, a, text_ptr, 0u};
++              const uint64_t r =
++                  ks->processor()->Execute(ts, fn, args, xe::countof(args));
++              XELOGI("[UCH-Live] XNotifyQueueUI({:08X}) type={} user={:X} "
++                     "areas={:X} -> {:08X}",
++                     fn, tp, u, a, static_cast<uint32_t>(r));
++              if (static_cast<uint32_t>(r) == 0u) {
++                XELOGI("[UCH-Live] Native XNotifyQueueUI delivered: '{}'",
++                       text_utf8);
++                sent = true;
++                break;
++              }
++            }
++            if (sent) break;
++          }
++          if (sent) break;
++        }
++        return 0;
++      }));
++  t->set_name("UCH-Toast");
++  t->Create();
++}
++
++void OpenHubPortal(xe::Emulator* emulator) {
++  if (!cvars::uch_live_enabled || !emulator || g_stop.load()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++  }
++  XELOGI("[UCH-Live] Opening interactive Universal Xbox Live Portal inside Xbox 360");
++  SpawnConsoleBlade(&RunHubPortalBlade);
++}
++
++void InstallModuleXamHooks(xe::Emulator* emulator,
++                           xe::kernel::UserModule* module) {
++  if (!cvars::uch_live_enabled || !emulator || !module) {
++    return;
++  }
++  if (!IsTargetSystemModule(module->name()) &&
++      !IsTargetSystemModule(module->bounding_filename())) {
++    return;
++  }
++  if (xe::utf8::equal_case(module->name(), "hud") ||
++      xe::utf8::equal_case(module->name(), "hud.xex") ||
++      xe::utf8::equal_case(module->bounding_filename(), "hud.xex")) {
++    g_hud_loaded.store(true);
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++  }
++  auto* xm = module->xex_module();
++  auto* er = emulator->export_resolver();
++  auto* mem = emulator->memory();
++  if (!xm || !er || !mem) {
++    return;
++  }
++
++  int installed = 0;
++  std::string armed_names;
++  for (const auto& lib : *xm->import_libraries()) {
++    if (lib.name.find("xam") == std::string::npos) continue;
++    for (const auto& fn : lib.imports) {
++      if (!fn.thunk_address || !fn.value_address) continue;
++      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
++      if (!ex || !ex->name) continue;
++      const std::string exp_name(ex->name);
++      const HookKind kind = ClassifyXamExport(exp_name);
++      if (kind == HookKind::kNone) continue;
++
++      const uint32_t w0 = xe::load_and_swap<uint32_t>(
++          mem->TranslateVirtual(fn.thunk_address));
++      const uint32_t w1 = xe::load_and_swap<uint32_t>(
++          mem->TranslateVirtual(fn.thunk_address + 4u));
++      if ((w0 & 0xFFFF0000u) != 0x3D600000u ||
++          (w1 & 0xFFFF0000u) != 0x616B0000u) {
++        continue;
++      }
++      const uint32_t real_addr =
++          ((w0 & 0xFFFFu) << 16) | (w1 & 0xFFFFu);
++
++      auto* sym = xm->LookupSymbol(fn.thunk_address, false);
++      auto* gf = (sym && sym->type() == xe::cpu::Symbol::Type::kFunction)
++                     ? static_cast<xe::cpu::GuestFunction*>(sym)
++                     : nullptr;
++      if (!gf) continue;
++
++      const size_t slot_idx = g_slots_used.fetch_add(1);
++      if (slot_idx >= kMaxHookSlots) break;
++
++      g_slots[slot_idx].kind = kind;
++      g_slots[slot_idx].real_addr = real_addr;
++      g_slots[slot_idx].name = exp_name;
++
++      if (!kernel::xboxkrnl::GuidePatchWord(fn.thunk_address, w0, 0x44000042u,
++                                            "UchLiveHook") ||
++          !kernel::xboxkrnl::GuidePatchWord(fn.thunk_address + 4u, w1,
++                                            0x4E800020u, "UchLiveHook")) {
++        continue;
++      }
++      gf->SetupExtern(g_trampolines[slot_idx], nullptr);
++      if (!armed_names.empty()) armed_names += ", ";
++      armed_names += exp_name;
++      ++installed;
++    }
++  }
++  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on module '{}': [{}]",
++         installed, module->name(), armed_names);
++}
++
++void StartBackgroundBridge(xe::Emulator* emulator) {
++  if (!cvars::uch_live_enabled || !emulator) {
++    return;
++  }
++  bool expected = false;
++  if (!g_bridge_started.compare_exchange_strong(expected, true)) {
++    return;
++  }
++  g_stop.store(false);
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++    g_state.delivered_notification_ids.clear();
++  }
++
++  std::thread([emulator]() {
++    WorkerGuard wg;
++    xe::threading::set_name("UCH-LiveBridge");
++    XELOGI("[UCH-Live] Bridge thread started (api='{}', xuid='{}')",
++           NormalizeBaseUrl(), cvars::uch_live_profile_xuid);
++
++    // Wait until xam.xex finishes bootanim and loads hud.xex so we NEVER call
++    // guest XNotifyQueueUI before xam's notification subsystem is ready.
++    for (int i = 0; i < 300 && !g_hud_loaded.load() && !g_stop.load(); ++i) {
++      xe::threading::Sleep(std::chrono::milliseconds(100));
++    }
++    if (g_stop.load()) return;
++
++    std::string welcome_toast;
++    if (RefreshBootstrapFromHub(&welcome_toast)) {
++      const std::string pres_payload = fmt::format(
++          "{{\"xuid\":{},\"presenceState\":\"online\",\"activityText\":"
++          "\"Dashboard Xbox 360 (Metro 17559)\"}}",
++          EscapeJsonString(ActiveXuidValue()));
++      HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
++    }
++
++    const int interval_sec = std::clamp(cvars::uch_live_poll_interval_seconds, 3, 60);
++    while (!g_stop.load()) {
++      for (int i = 0; i < interval_sec * 10 && !g_stop.load(); ++i) {
++        xe::threading::Sleep(std::chrono::milliseconds(100));
++      }
++      if (g_stop.load()) break;
++
++      const HttpResult nr = HttpRequestLocalHub(
++          "GET", "/api/v1/console/notifications" + ActiveXuidQuery());
++      if (!nr.ok) continue;
++
++      rapidjson::Document doc;
++      doc.Parse(nr.body.c_str(), nr.body.size());
++      if (doc.HasParseError() || !doc.IsObject() ||
++          !doc.HasMember("notifications") || !doc["notifications"].IsArray()) {
++        continue;
++      }
++      for (const auto& n : doc["notifications"].GetArray()) {
++        const std::string id = JsonString(n, "id");
++        const std::string text = JsonString(n, "text");
++        const uint32_t ntype = static_cast<uint32_t>(JsonInt64(n, "notifyType", 3));
++        if (id.empty() || text.empty()) continue;
++
++        bool is_new = false;
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          is_new = g_state.delivered_notification_ids.insert(id).second;
++        }
++        if (is_new && !g_stop.load()) {
++          QueueNativeToast(emulator, ntype, text);
++          // Space out multiple toasts cleanly so Xbox 360 displays each one.
++          for (int k = 0; k < 35 && !g_stop.load(); ++k) {
++            xe::threading::Sleep(std::chrono::milliseconds(100));
++          }
++        }
++      }
++    }
++    XELOGI("[UCH-Live] Bridge thread exited cleanly");
++  }).detach();
++}
++
++void Shutdown() {
++  g_stop.store(true);
++  for (int i = 0; i < 200 && g_active_workers.load() > 0; ++i) {
++    xe::threading::Sleep(std::chrono::milliseconds(15));
++  }
++  g_bridge_started.store(false);
++  g_dialog_open.store(false);
++  g_hud_loaded.store(false);
++  g_hub_connected.store(false);
++  g_is_gold.store(false);
++  g_user0_signed_in.store(false);
++  g_signin_toast_sent.store(false);
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  g_state.emulator = nullptr;
++}
++
++}  // namespace uch
++}  // namespace kernel
++}  // namespace xe
+diff --git a/src/xenia/kernel/uch_live_bridge.h b/src/xenia/kernel/uch_live_bridge.h
+new file mode 100644
+index 0000000..8590344
+--- /dev/null
++++ b/src/xenia/kernel/uch_live_bridge.h
+@@ -0,0 +1,57 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
++ ******************************************************************************
++ * Strictly local loopback (127.0.0.1 / localhost) integration connecting real
++ * Xbox 360 Dashboard (dash.xex), Xbox Guide (hud.xex), and Xam.Community.xex
++ * directly to Universal Console Hub's independent local services.
++ *
++ * NEVER connects to official Microsoft Xbox Live servers.
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
++#define XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
++
++#include <cstdint>
++#include <string>
++
++namespace xe {
++class Emulator;
++namespace kernel {
++class UserModule;
++}  // namespace kernel
++}  // namespace xe
++
++namespace xe {
++namespace kernel {
++namespace uch {
++
++// Installs Universal Console Hub xam.xex import thunk hooks on a loaded Xbox
++// 360 system module (dash.xex, hud.xex, Xam.Community.xex, gamerprofile.xex).
++// Preserves original LLE xam.xex entry addresses for every intercepted thunk.
++void InstallModuleXamHooks(xe::Emulator* emulator,
++                           xe::kernel::UserModule* module);
++
++// Starts the background Hub bootstrap handshake and periodic notification
++// poller (strictly loopback-only, never contacts Microsoft).
++void StartBackgroundBridge(xe::Emulator* emulator);
++
++// Cleanly stops all background polling and dialog workers before PowerOff /
++// emulator shutdown so no thread touches guest memory after teardown.
++void Shutdown();
++
++// Queues a native Xbox 360 system notification toast via real xam.xex
++// XNotifyQueueUI (ordinal 0x290).
++void QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
++                      const std::string& text_utf8);
++
++// Opens the interactive Universal Xbox Live Portal blade natively inside the
++// Xbox 360 console via real xam.xex UI (controller-driven).
++void OpenHubPortal(xe::Emulator* emulator);
++
++}  // namespace uch
++}  // namespace kernel
++}  // namespace xe
++
++#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_

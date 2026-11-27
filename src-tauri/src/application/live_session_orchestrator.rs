@@ -232,6 +232,7 @@ struct RuntimeHooks {
     window_hook: Arc<dyn WindowLifecycleHook>,
     event_sink: Arc<dyn SessionEventSink>,
     gamepad_monitor: Option<Arc<WindowsGamepadMonitor>>,
+    xbox_live_api_base_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -295,6 +296,7 @@ impl LiveSessionOrchestrator {
                 window_hook,
                 event_sink,
                 gamepad_monitor: None,
+                xbox_live_api_base_url: None,
             })),
             idle_notify: Arc::new(Notify::new()),
         }
@@ -318,6 +320,45 @@ impl LiveSessionOrchestrator {
         }
     }
 
+    pub fn set_xbox_live_api_base_url(&self, base_url: Option<String>) {
+        if let Ok(mut guard) = self.hooks.lock() {
+            guard.xbox_live_api_base_url = base_url;
+        }
+    }
+
+    fn append_uch_live_bridge_args(
+        &self,
+        cmd: &mut crate::domain::emulator::LaunchCommand,
+        exe_path: &Path,
+        active_xuid: Option<&str>,
+    ) {
+        if !XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(exe_path)) {
+            return;
+        }
+        let api_url = self
+            .current_hooks()
+            .xbox_live_api_base_url
+            .filter(|s| !s.trim().is_empty());
+        let Some(url) = api_url else {
+            return;
+        };
+        let extra_args = vec![
+            "--uch_live_enabled=true".to_string(),
+            format!("--uch_live_api_url={url}"),
+        ];
+        for arg in extra_args {
+            if !cmd.args.contains(&arg) {
+                cmd.args.push(arg);
+            }
+        }
+        if let Some(xuid) = active_xuid.filter(|s| !s.trim().is_empty()) {
+            let xuid_arg = format!("--uch_live_profile_xuid={xuid}");
+            if !cmd.args.contains(&xuid_arg) {
+                cmd.args.push(xuid_arg);
+            }
+        }
+    }
+
     fn current_hooks(&self) -> RuntimeHooks {
         if let Ok(guard) = self.hooks.lock() {
             guard.clone()
@@ -326,6 +367,7 @@ impl LiveSessionOrchestrator {
                 window_hook: Arc::new(NoopWindowHook),
                 event_sink: Arc::new(NoopSessionEventSink),
                 gamepad_monitor: None,
+                xbox_live_api_base_url: None,
             }
         }
     }
@@ -501,16 +543,23 @@ impl LiveSessionOrchestrator {
         let wants_fs = self.wants_fullscreen_promotion("xbox360");
         let mut cmd =
             adapter.build_game_boot_command_with_options(&install, &avatar_editor_xex, wants_fs)?;
+        let mut active_xuid_for_bridge: Option<String> = None;
         if let Ok(Some(binding)) = self
             .xbox_live
             .prepare_xenia_launch_profile(&install.root_dir)
         {
+            active_xuid_for_bridge = Some(binding.xuid);
             for arg in binding.cli_args {
                 if !cmd.args.contains(&arg) {
                     cmd.args.push(arg);
                 }
             }
         }
+        self.append_uch_live_bridge_args(
+            &mut cmd,
+            &install.executable_path,
+            active_xuid_for_bridge.as_deref(),
+        );
 
         let xenia_watched_logs = WatchedXeniaLog::snapshot_pre_launch(
             XeniaCanaryAdapter::resolve_candidate_log_paths(
@@ -524,6 +573,7 @@ impl LiveSessionOrchestrator {
             window_hook,
             event_sink,
             gamepad_monitor,
+            ..
         } = self.current_hooks();
         if let Some(gp) = gamepad_monitor.as_ref() {
             gp.set_intercept_guide_button(intercept_guide);
@@ -1029,16 +1079,23 @@ impl LiveSessionOrchestrator {
             wants_fs,
         )?;
         if emu.slug == "xenia-canary" {
+            let mut active_xuid_for_bridge: Option<String> = None;
             if let Ok(Some(binding)) = self
                 .xbox_live
                 .prepare_xenia_launch_profile(&install.root_dir)
             {
+                active_xuid_for_bridge = Some(binding.xuid);
                 for arg in binding.cli_args {
                     if !cmd.args.contains(&arg) {
                         cmd.args.push(arg);
                     }
                 }
             }
+            self.append_uch_live_bridge_args(
+                &mut cmd,
+                &install.executable_path,
+                active_xuid_for_bridge.as_deref(),
+            );
         }
         let boot_title = adapter.system_boot_display_title().to_string();
 
@@ -1080,6 +1137,7 @@ impl LiveSessionOrchestrator {
             window_hook,
             event_sink,
             gamepad_monitor,
+            ..
         } = self.current_hooks();
         if let Some(gp) = gamepad_monitor.as_ref() {
             gp.set_intercept_guide_button(intercept_guide);
@@ -1280,16 +1338,23 @@ impl LiveSessionOrchestrator {
         let mut cmd =
             adapter.build_game_boot_command_with_options(&install, target_file, wants_fs)?;
         if emu.slug == "xenia-canary" {
+            let mut active_xuid_for_bridge: Option<String> = None;
             if let Ok(Some(binding)) = self
                 .xbox_live
                 .prepare_xenia_launch_profile(&install.root_dir)
             {
+                active_xuid_for_bridge = Some(binding.xuid);
                 for arg in binding.cli_args {
                     if !cmd.args.contains(&arg) {
                         cmd.args.push(arg);
                     }
                 }
             }
+            self.append_uch_live_bridge_args(
+                &mut cmd,
+                &install.executable_path,
+                active_xuid_for_bridge.as_deref(),
+            );
         }
 
         let (xenia_watched_logs, wait_for_first_frame) = if emu.slug == "xenia-canary" {
@@ -1338,6 +1403,7 @@ impl LiveSessionOrchestrator {
             window_hook,
             event_sink,
             gamepad_monitor,
+            ..
         } = self.current_hooks();
         if let Some(gp) = gamepad_monitor.as_ref() {
             gp.set_intercept_guide_button(intercept_guide);
@@ -1636,6 +1702,7 @@ impl LiveSessionOrchestrator {
             window_hook,
             event_sink,
             gamepad_monitor,
+            ..
         } = self.current_hooks();
         let hub_return_ok = window_hook.on_emulator_exited().is_ok();
         if let Some(gp) = gamepad_monitor.as_ref() {

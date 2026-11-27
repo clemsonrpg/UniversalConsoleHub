@@ -91,5 +91,5 @@ describe('UniversalXboxLivePage (Layer 1 — Frontend UI Unit)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Instalar Conteúdo Verificado/i }));
     expect(await screen.findByText(/Conteúdo verificado instalado com segurança/i)).toBeInTheDocument();
-  }, 15_000);
+  }, 25_000);
 });

@@ -497,7 +497,15 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
                 </span>
                 {connected?.network.localApiRunning ? (
                   <span className={styles.badgeGreen}>
-                    API Local {connected.network.localApiBaseUrl ?? '127.0.0.1'}
+                    Servidor Local {connected.network.localApiBaseUrl ?? '127.0.0.1'}
+                  </span>
+                ) : null}
+                {overview.netplayCapabilities.supportsUchLiveBridge ? (
+                  <span
+                    className={styles.badgeGreen}
+                    title="Dashboard Metro 17559 e Xbox Guide comunicam diretamente com este servidor local"
+                  >
+                    In-Console Bridge Ativo
                   </span>
                 ) : null}
               </>
@@ -525,6 +533,11 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
                 <span>{activeProfile.saveCount} save(s) no HDD</span>
               </div>
               {activeProfile.motto ? <p className={styles.motto}>"{activeProfile.motto}"</p> : null}
+              <p className={styles.muted}>
+                Painel de Infraestrutura &amp; Servidor Local (Universal Xbox Live) — a experiência
+                principal de uso acontece diretamente dentro da Dashboard Xbox 360 (Metro 17559) e
+                do Xbox Guide usando o controle.
+              </p>
             </>
           ) : (
             <p className={styles.muted}>

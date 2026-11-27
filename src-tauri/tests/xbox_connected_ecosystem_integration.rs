@@ -656,3 +656,181 @@ fn avatar_persistence_native_avatar_editor_detection_friend_requests_favorites_p
 
     services2.xbox_connected_service().shutdown_local_api();
 }
+
+#[test]
+fn console_bridge_http_endpoints_and_binary_detection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("console_bridge.db")).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    // 1. Verify binary detection distinguishes stock Xenia vs UCH-Live-Bridge-enabled Xenia
+    let stock_exe = tmp.path().join("xenia_stock.exe");
+    fs::write(&stock_exe, b"MZstock-xenia-canary-without-bridge").unwrap();
+    assert!(!XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(&stock_exe)));
+
+    let bridge_exe = tmp.path().join("xenia_uch_bridge.exe");
+    fs::write(&bridge_exe, b"MZxenia-canary\0uch_live_api_url\0uch_live_enabled\0").unwrap();
+    assert!(XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(&bridge_exe)));
+
+    let prof = services
+        .xbox_live_service()
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "ConsoleHero360".to_string(),
+            custom_xuid: None,
+            motto: Some("Jogando dentro do Xbox 360".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create profile");
+
+    let port = services
+        .xbox_connected_service()
+        .local_api_port()
+        .expect("local api port");
+
+    // 2. GET /api/v1/console/bootstrap with X-UCH-Console-Bridge header
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/bootstrap?xuid={}", prof.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let boot: serde_json::Value = serde_json::from_str(&body).expect("bootstrap json");
+    assert_eq!(boot["officialMicrosoftLive"], false);
+    assert_eq!(boot["profile"]["gamertag"], "ConsoleHero360");
+    assert_eq!(boot["profile"]["isGold"], true);
+    assert!(boot["welcomeToast"]
+        .as_str()
+        .unwrap_or("")
+        .contains("ConsoleHero360"));
+
+    // 3. POST /api/v1/console/presence updates real SQLite presence
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/presence",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(
+            r#"{{"xuid":"{}","presenceState":"in_game","activityText":"Dashboard Metro 17559"}}"#,
+            prof.xuid
+        )),
+    );
+    assert_eq!(status, 200);
+    let pres: serde_json::Value = serde_json::from_str(&body).expect("presence json");
+    assert_eq!(pres["activityText"], "Dashboard Metro 17559");
+
+    // 4. POST /api/v1/console/messages/send -> GET /api/v1/console/messages -> POST read-all
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/messages/send",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(
+            r#"{{"senderXuid":"{}","recipientGamertag":"ConsoleHero360","subject":"Convite Guide","body":"Bora jogar Minecraft 360!"}}"#,
+            prof.xuid
+        )),
+    );
+    assert_eq!(status, 201);
+    assert!(body.contains("Mensagem enviada"));
+
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/messages?xuid={}", prof.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let msgs: serde_json::Value = serde_json::from_str(&body).expect("messages json");
+    assert_eq!(msgs["unreadCount"], 1);
+
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/notifications?xuid={}", prof.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let notifs: serde_json::Value = serde_json::from_str(&body).expect("notifs json");
+    assert!(!notifs["notifications"].as_array().unwrap().is_empty());
+
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/messages/read-all",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(r#"{{"xuid":"{}"}}"#, prof.xuid)),
+    );
+    assert_eq!(status, 200);
+
+    // 5. GET /api/v1/console/marketplace + POST /api/v1/console/marketplace/download (real SHA-256 install!)
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/marketplace?xuid={}", prof.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let mkt: serde_json::Value = serde_json::from_str(&body).expect("marketplace json");
+    assert!(mkt["totalCount"].as_u64().unwrap_or(0) >= 5);
+
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/marketplace/download",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(
+            r#"{{"xuid":"{}","slug":"avatar-visor-nxe"}}"#,
+            prof.xuid
+        )),
+    );
+    assert_eq!(status, 200);
+    let dl: serde_json::Value = serde_json::from_str(&body).expect("download json");
+    assert_eq!(dl["ok"], true);
+    assert_eq!(dl["integrityVerified"], true);
+    assert_eq!(dl["status"], "installed");
+
+    // 6. POST /api/v1/console/sessions/create -> GET /api/v1/console/sessions
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/sessions/create",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(
+            r#"{{"hostXuid":"{}","gameTitle":"Minecraft Xbox 360","maxPlayers":8}}"#,
+            prof.xuid
+        )),
+    );
+    assert_eq!(status, 201);
+    assert!(body.contains("UCH-"));
+
+    // 7. Verify SQLite audit logs recorded real `xenia_process` layer traffic!
+    let eco = services
+        .xbox_connected_service()
+        .get_ecosystem_snapshot(Some(&prof.id), None, false)
+        .expect("ecosystem");
+    assert!(
+        eco.network
+            .recent_logs
+            .iter()
+            .any(|l| l.layer == universal_console_hub_lib::domain::xbox_connected::NetworkLayerKind::XeniaProcess
+                && l.endpoint == "/api/v1/console/bootstrap"
+                && l.outcome == "ok"),
+        "real console HTTP requests must be recorded under layer 'xenia_process'"
+    );
+
+    services.xbox_connected_service().shutdown_local_api();
+}

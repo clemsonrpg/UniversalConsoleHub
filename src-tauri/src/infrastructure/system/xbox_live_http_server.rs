@@ -9,17 +9,26 @@ use tokio::sync::oneshot;
 
 use crate::domain::error::DomainError;
 use crate::domain::xbox_connected::NetworkLayerKind;
-use crate::domain::xbox_live::XboxSessionMode;
+use crate::domain::xbox_live::{
+    XboxLiveProfile, XboxMessageType, XboxPresenceState, XboxSessionMode,
+};
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::xbox_connected_repo::{
     build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
 };
-use crate::infrastructure::db::xbox_live_repo::{CreateXboxSessionInput, XboxLiveRepository};
+use crate::infrastructure::db::xbox_live_repo::{
+    CreateXboxSessionInput, SendXboxMessageInput, XboxLiveRepository,
+};
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Callback invoked when the Xbox 360 console triggers a Marketplace download/install
+/// directly via `POST /api/v1/console/marketplace/download`.
+pub type ConsoleMarketplaceDownloadFn =
+    Arc<dyn Fn(&str, &str) -> Result<serde_json::Value, DomainError> + Send + Sync>;
 
 struct ServerInner {
     addr: SocketAddr,
@@ -39,6 +48,14 @@ impl XboxLiveHttpServer {
     /// to an ephemeral loopback port `127.0.0.1:0` if `preferred_port` is busy).
     /// Works seamlessly whether called inside an active Tokio runtime or from synchronous code.
     pub fn start(db: DatabaseManager, preferred_port: u16) -> Result<Self, DomainError> {
+        Self::start_with_console_downloader(db, preferred_port, None)
+    }
+
+    pub fn start_with_console_downloader(
+        db: DatabaseManager,
+        preferred_port: u16,
+        console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+    ) -> Result<Self, DomainError> {
         let std_listener = std::net::TcpListener::bind(("127.0.0.1", preferred_port))
             .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
             .map_err(|e| {
@@ -66,13 +83,14 @@ impl XboxLiveHttpServer {
                 DomainError::Io(format!("falha TcpListener::from_std: {e}"))
             })?;
             handle.spawn(async move {
-                run_accept_loop(listener, db, inner_bg, shutdown_rx).await;
+                run_accept_loop(listener, db, inner_bg, console_downloader, shutdown_rx).await;
             });
         } else {
             std::thread::Builder::new()
                 .name("uch-xbox-live-http".to_string())
                 .spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
                         .enable_all()
                         .build()
                     {
@@ -87,7 +105,8 @@ impl XboxLiveHttpServer {
                             inner_bg.running.store(false, Ordering::Release);
                             return;
                         };
-                        run_accept_loop(listener, db, inner_bg, shutdown_rx).await;
+                        run_accept_loop(listener, db, inner_bg, console_downloader, shutdown_rx)
+                            .await;
                     });
                 })
                 .map_err(|e| {
@@ -124,6 +143,7 @@ async fn run_accept_loop(
     listener: TcpListener,
     db: DatabaseManager,
     inner: Arc<ServerInner>,
+    console_downloader: Option<ConsoleMarketplaceDownloadFn>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     loop {
@@ -134,8 +154,9 @@ async fn run_accept_loop(
                     Ok((stream, _peer)) => {
                         let db_conn = db.clone();
                         let port = inner.addr.port();
+                        let dl_cb = console_downloader.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, db_conn, port).await;
+                            let _ = handle_connection(stream, db_conn, port, dl_cb).await;
                         });
                     }
                     Err(_) => {
@@ -311,6 +332,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     db: DatabaseManager,
     port: u16,
+    console_downloader: Option<ConsoleMarketplaceDownloadFn>,
 ) -> Result<(), std::io::Error> {
     let started = Instant::now();
     let Some(req) = read_http_request(&mut stream).await else {
@@ -319,7 +341,18 @@ async fn handle_connection(
 
     let method = req.method.clone();
     let path = req.path.clone();
-    let resp = dispatch_request(&req, &db, port);
+    let from_console = req.path.starts_with("/api/v1/console/")
+        || req.header("x-uch-console-bridge").is_some();
+    let caller_header = req
+        .header("x-uch-console-bridge")
+        .unwrap_or("xenia-console")
+        .to_string();
+    let db_for_dispatch = db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        dispatch_request(&req, &db_for_dispatch, port, console_downloader.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| HttpResponse::error(500, "Internal Server Error", "worker panic"));
     let status = resp.status;
     let latency_ms = started.elapsed().as_millis() as i64;
 
@@ -327,27 +360,475 @@ async fn handle_connection(
     let _ = tokio::time::timeout(CONNECTION_IO_TIMEOUT, stream.write_all(&bytes)).await;
     let _ = stream.shutdown().await;
 
-    // Persist audit log for real HTTP traffic
+    // Persist audit log for real HTTP traffic, clearly distinguishing real Xenia console
+    // traffic (`xenia_process`) from Hub companion/self probes (`hub_local_api`).
     let connected_repo = XboxConnectedRepository::new(db);
     let outcome = if status < 400 { "ok" } else { "error" };
+    let layer = if from_console {
+        NetworkLayerKind::XeniaProcess
+    } else {
+        NetworkLayerKind::HubLocalApi
+    };
+    let detail = if from_console {
+        format!("HTTP {status} via {caller_header} (Console Xbox 360 -> 127.0.0.1:{port})")
+    } else {
+        format!("HTTP {status} em 127.0.0.1:{port}")
+    };
     let _ = connected_repo.record_network_log(
-        NetworkLayerKind::HubLocalApi,
+        layer,
         &method,
         &path,
         Some(i64::from(status)),
         Some(latency_ms),
         outcome,
-        &format!("HTTP {status} em 127.0.0.1:{port}"),
+        &detail,
     );
 
     Ok(())
 }
 
-fn dispatch_request(req: &ParsedRequest, db: &DatabaseManager, port: u16) -> HttpResponse {
+fn resolve_console_profile(
+    live_repo: &XboxLiveRepository,
+    xuid_opt: Option<&str>,
+) -> Option<XboxLiveProfile> {
+    if let Some(xuid) = xuid_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(p)) = live_repo.get_profile_by_xuid(xuid) {
+            return Some(p);
+        }
+    }
+    live_repo
+        .get_active_profile()
+        .ok()
+        .flatten()
+        .or_else(|| live_repo.list_profiles().ok().and_then(|v| v.into_iter().next()))
+}
+
+fn dispatch_request(
+    req: &ParsedRequest,
+    db: &DatabaseManager,
+    port: u16,
+    console_downloader: Option<&ConsoleMarketplaceDownloadFn>,
+) -> HttpResponse {
     let live_repo = XboxLiveRepository::new(db.clone());
     let connected_repo = XboxConnectedRepository::new(db.clone());
 
     match (req.method.as_str(), req.path.as_str()) {
+        // =====================================================================
+        // In-Console Xbox 360 Bridge Endpoints (Xenia `uch_live_bridge` -> Hub)
+        // Strictly local 127.0.0.1 — ZERO Microsoft Xbox Live connections!
+        // =====================================================================
+        ("GET", "/api/v1/console/bootstrap") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(
+                    404,
+                    "Not Found",
+                    "nenhum perfil Universal Xbox Live disponível no Hub",
+                );
+            };
+            let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
+            let friends_online = friends
+                .iter()
+                .filter(|f| f.presence_state.as_str() != "offline")
+                .count();
+            let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
+            let unread_messages = messages
+                .iter()
+                .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
+                .count();
+            let open_sessions = live_repo
+                .list_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.status.as_str() != "closed")
+                .count();
+            let catalog_count = connected_repo
+                .list_marketplace_items(Some(&profile.id), None, None)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let is_gold = profile.subscription_state.enables_social_features();
+            let tier_label = if is_gold { "Gold" } else { "Local" };
+            let welcome_toast = format!(
+                "Universal Live: {} ({}) - {} amigos",
+                profile.gamertag, tier_label, friends_online
+            );
+
+            HttpResponse::ok_json(&serde_json::json!({
+                "service": "universal-xbox-live",
+                "hubVersion": env!("CARGO_PKG_VERSION"),
+                "officialMicrosoftLive": false,
+                "port": port,
+                "profile": {
+                    "id": profile.id,
+                    "xuid": profile.xuid,
+                    "gamertag": profile.gamertag,
+                    "gamerscore": profile.gamerscore,
+                    "motto": profile.motto,
+                    "bio": profile.bio,
+                    "gamerZone": profile.gamer_zone,
+                    "subscriptionState": profile.subscription_state,
+                    "isGold": is_gold,
+                    "presenceState": profile.presence_state,
+                    "activityText": profile.presence_activity_text,
+                },
+                "friendsOnlineCount": friends_online,
+                "friendsTotalCount": friends.len(),
+                "unreadMessagesCount": unread_messages,
+                "openSessionsCount": open_sessions,
+                "marketplaceItemsCount": catalog_count,
+                "welcomeToast": welcome_toast,
+            }))
+        }
+
+        ("GET", "/api/v1/console/friends") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
+            let requests = connected_repo
+                .list_friend_requests(&profile.id)
+                .unwrap_or_default();
+            let friends_json: Vec<serde_json::Value> = friends
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "id": f.id,
+                        "xuid": f.friend_xuid,
+                        "gamertag": f.friend_gamertag,
+                        "gamerscore": f.gamerscore,
+                        "presenceState": f.presence_state,
+                        "currentActivity": f.current_activity,
+                        "isFavorite": f.is_favorite,
+                        "recentGames": f.recent_games,
+                    })
+                })
+                .collect();
+            let online_count = friends
+                .iter()
+                .filter(|f| f.presence_state.as_str() != "offline")
+                .count();
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "gamertag": profile.gamertag,
+                "onlineCount": online_count,
+                "totalCount": friends.len(),
+                "pendingRequestsCount": requests.iter().filter(|r| r.status == "pending").count(),
+                "friends": friends_json,
+                "requests": requests,
+            }))
+        }
+
+        ("GET", "/api/v1/console/messages") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
+            let unread = messages
+                .iter()
+                .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
+                .count();
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "gamertag": profile.gamertag,
+                "unreadCount": unread,
+                "totalCount": messages.len(),
+                "messages": messages,
+            }))
+        }
+
+        ("POST", "/api/v1/console/messages/send") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para envio de mensagem");
+            };
+            let sender_xuid = payload.get("senderXuid").and_then(|v| v.as_str());
+            let Some(sender) = resolve_console_profile(&live_repo, sender_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil remetente não encontrado");
+            };
+            let recipient_gt = payload
+                .get("recipientGamertag")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sender.gamertag);
+            let subject = payload
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Mensagem do Xbox 360");
+            let body = payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Oi do Xbox 360 Guide!");
+            let profiles = live_repo.list_profiles().unwrap_or_default();
+            let recipient_id = profiles
+                .iter()
+                .find(|p| p.gamertag.eq_ignore_ascii_case(recipient_gt))
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| sender.id.clone());
+
+            match live_repo.send_message(&SendXboxMessageInput {
+                sender_profile_id: Some(sender.id.clone()),
+                sender_gamertag: sender.gamertag.clone(),
+                recipient_profile_id: recipient_id,
+                recipient_gamertag: recipient_gt.to_string(),
+                subject: subject.to_string(),
+                body: body.to_string(),
+                message_type: XboxMessageType::Text,
+            }) {
+                Ok(msg) => HttpResponse::json(
+                    201,
+                    "Created",
+                    &serde_json::json!({
+                        "ok": true,
+                        "message": msg,
+                        "toast": format!("Mensagem enviada para {}", recipient_gt),
+                    }),
+                ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/messages/read-all") => {
+            let payload = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
+            let xuid_q = payload
+                .as_ref()
+                .and_then(|p| p.get("xuid").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "perfil não encontrado");
+            };
+            let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
+            let mut marked = 0usize;
+            for msg in messages {
+                if !msg.is_read
+                    && msg.recipient_profile_id == profile.id
+                    && live_repo.mark_message_read(&profile.id, &msg.id).is_ok()
+                {
+                    marked += 1;
+                }
+            }
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "markedRead": marked,
+            }))
+        }
+
+        ("GET", "/api/v1/console/marketplace") => {
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            match connected_repo.list_marketplace_items(
+                profile.as_ref().map(|p| p.id.as_str()),
+                None,
+                None,
+            ) {
+                Ok(items) => HttpResponse::ok_json(&serde_json::json!({
+                    "xuid": profile.as_ref().map(|p| p.xuid.clone()),
+                    "totalCount": items.len(),
+                    "items": items,
+                })),
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/marketplace/download") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para download");
+            };
+            let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let item_key = payload
+                .get("itemId")
+                .or_else(|| payload.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let items = connected_repo
+                .list_marketplace_items(Some(&profile.id), None, None)
+                .unwrap_or_default();
+            let target = match item_key {
+                Some(k) => items
+                    .into_iter()
+                    .find(|i| i.id == k || i.slug.eq_ignore_ascii_case(k)),
+                None => items.into_iter().next(),
+            };
+            let Some(item) = target else {
+                return HttpResponse::error(404, "Not Found", "item do catálogo não encontrado");
+            };
+
+            if let Some(cb) = console_downloader {
+                match cb(&profile.id, &item.id) {
+                    Ok(result_json) => HttpResponse::ok_json(&result_json),
+                    Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+                }
+            } else {
+                let _ = connected_repo.acquire_entitlement(&profile.id, &item.id);
+                HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "itemId": item.id,
+                    "slug": item.slug,
+                    "title": item.title,
+                    "status": "acquired",
+                    "toast": format!("Adquirido no Hub: {}", item.title),
+                }))
+            }
+        }
+
+        ("GET", "/api/v1/console/sessions") => {
+            let sessions = live_repo.list_sessions().unwrap_or_default();
+            let open_count = sessions
+                .iter()
+                .filter(|s| s.status.as_str() != "closed")
+                .count();
+            HttpResponse::ok_json(&serde_json::json!({
+                "openCount": open_count,
+                "totalCount": sessions.len(),
+                "sessions": sessions,
+            }))
+        }
+
+        ("POST", "/api/v1/console/sessions/create") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para sessão");
+            };
+            let host_xuid = payload.get("hostXuid").and_then(|v| v.as_str());
+            let Some(host_profile) = resolve_console_profile(&live_repo, host_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil host não encontrado");
+            };
+            let game_title = payload
+                .get("gameTitle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Grupo Xbox 360 (Universal Live)")
+                .to_string();
+            let max_players = payload
+                .get("maxPlayers")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(8);
+            let join_code = format!(
+                "UCH-{}",
+                uuid::Uuid::new_v4().simple().to_string()[..5].to_uppercase()
+            );
+            match live_repo.create_session(&CreateXboxSessionInput {
+                host_profile_id: host_profile.id.clone(),
+                title_id_hex: None,
+                game_title: game_title.clone(),
+                session_mode: XboxSessionMode::LocalParty,
+                max_players,
+                join_code: join_code.clone(),
+                endpoint_hint: format!("http://127.0.0.1:{port}"),
+                participants: vec![host_profile.gamertag.clone()],
+                notes: "Sessão criada diretamente de dentro do Xbox 360 Guide".to_string(),
+            }) {
+                Ok(sess) => HttpResponse::json(
+                    201,
+                    "Created",
+                    &serde_json::json!({
+                        "ok": true,
+                        "session": sess,
+                        "toast": format!("Grupo criado ({}) - Codigo {}", game_title, join_code),
+                    }),
+                ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/presence") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para presença");
+            };
+            let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                return HttpResponse::error(404, "Not Found", "perfil não encontrado");
+            };
+            let state_raw = payload
+                .get("presenceState")
+                .and_then(|v| v.as_str())
+                .unwrap_or("online");
+            let state = XboxPresenceState::parse(state_raw).unwrap_or(XboxPresenceState::Online);
+            let activity = payload
+                .get("activityText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Dashboard Xbox 360");
+            match live_repo.set_presence_state(&profile.id, state, activity) {
+                Ok(updated) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "xuid": updated.xuid,
+                    "presenceState": updated.presence_state,
+                    "activityText": updated.presence_activity_text,
+                })),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/notifications") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::ok_json(&serde_json::json!({ "notifications": [] }));
+            };
+            let mut notifications = Vec::<serde_json::Value>::new();
+            let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
+            for m in messages
+                .iter()
+                .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
+                .take(3)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("msg:{}", m.id),
+                    "notifyType": 3,
+                    "text": format!("Mensagem de {}: {}", m.sender_gamertag, m.subject),
+                }));
+            }
+            let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
+            for f in friends
+                .iter()
+                .filter(|f| f.presence_state.as_str() != "offline")
+                .take(2)
+            {
+                let act = if f.current_activity.trim().is_empty() {
+                    "Online no Universal Live".to_string()
+                } else {
+                    f.current_activity.clone()
+                };
+                notifications.push(serde_json::json!({
+                    "id": format!("friend_online:{}:{}", f.friend_xuid, f.presence_state.as_str()),
+                    "notifyType": 1,
+                    "text": format!("{} esta online - {}", f.friend_gamertag, act),
+                }));
+            }
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "notifications": notifications,
+            }))
+        }
+
+        ("POST", "/api/v1/console/xhttp-log") => {
+            let payload = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
+            let host = payload
+                .as_ref()
+                .and_then(|v| v.get("host").and_then(|s| s.as_str()))
+                .unwrap_or("unknown");
+            let url_path = payload
+                .as_ref()
+                .and_then(|v| v.get("path").and_then(|s| s.as_str()))
+                .unwrap_or("/");
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "interceptedHost": host,
+                "interceptedPath": url_path,
+                "redirectedToLocalHub": true,
+                "officialMicrosoftContacted": false,
+            }))
+        }
+
         ("GET", "/health") => {
             let profiles = live_repo.list_profiles().unwrap_or_default();
             let active = profiles

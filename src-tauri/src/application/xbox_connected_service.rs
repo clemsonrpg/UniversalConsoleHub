@@ -112,16 +112,48 @@ impl XboxConnectedService {
     ) -> Self {
         let connected_repo = XboxConnectedRepository::new(db.clone());
         let _ = connected_repo.seed_default_hub_catalog();
-        let server = XboxLiveHttpServer::start(db.clone(), DEFAULT_XBOX_LIVE_HTTP_PORT).ok();
-        Self {
+        let http_server: Arc<Mutex<Option<XboxLiveHttpServer>>> = Arc::new(Mutex::new(None));
+        let download_controls: Arc<Mutex<HashMap<String, Arc<AtomicU8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let svc = Self {
             connected_repo,
             live_repo: XboxLiveRepository::new(db.clone()),
-            repos: SqliteRepositories::new(db),
+            repos: SqliteRepositories::new(db.clone()),
             theme_service,
             downloads_dir,
-            http_server: Arc::new(Mutex::new(server)),
-            download_controls: Arc::new(Mutex::new(HashMap::new())),
+            http_server,
+            download_controls,
+        };
+        let svc_for_console = svc.clone();
+        let console_dl_cb: crate::infrastructure::system::xbox_live_http_server::ConsoleMarketplaceDownloadFn =
+            Arc::new(move |profile_id: &str, item_id: &str| {
+                let dl = svc_for_console.start_download(profile_id, item_id)?;
+                let final_dl = if dl.status == DownloadStatus::Completed && dl.integrity_verified {
+                    svc_for_console.install_download(&dl.id).unwrap_or(dl)
+                } else {
+                    dl
+                };
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "downloadId": final_dl.id,
+                    "title": final_dl.title,
+                    "status": final_dl.status,
+                    "integrityVerified": final_dl.integrity_verified,
+                    "sha256": final_dl.actual_sha256,
+                    "installedPath": final_dl.installed_path,
+                    "toast": format!("Download concluido: {}", final_dl.title),
+                }))
+            });
+        let server = XboxLiveHttpServer::start_with_console_downloader(
+            db,
+            DEFAULT_XBOX_LIVE_HTTP_PORT,
+            Some(console_dl_cb),
+        )
+        .ok();
+        if let Ok(mut guard) = svc.http_server.lock() {
+            *guard = server;
         }
+        svc
     }
 
     pub fn local_api_base_url(&self) -> Option<String> {
@@ -252,13 +284,14 @@ impl XboxConnectedService {
         // Layer 3: Real Loopback HTTP GET /health against Hub's own local API
         let hub_local_api = self.probe_hub_local_api_http();
 
-        // Layer 2: Real Xenia Process & Network ABI inspection
-        let xenia_process = Self::evaluate_xenia_process_layer(&netplay, live_session);
+        // Layer 2: Real Xenia Process & In-Console UCH Bridge inspection
+        let recent_logs = self.connected_repo.list_network_logs(40)?;
+        let xenia_process =
+            Self::evaluate_xenia_process_layer(&netplay, live_session, &recent_logs);
 
         // Layer 4: Peer / LAN Console Connectivity (honest differentiation)
         let peer_lan = self.evaluate_peer_lan_layer(&netplay);
 
-        let recent_logs = self.connected_repo.list_network_logs(40)?;
         let local_api_base_url = self.local_api_base_url();
         let local_api_running = hub_local_api.connected;
 
@@ -312,7 +345,8 @@ impl XboxConnectedService {
             }
         };
 
-        let xenia_process = Self::evaluate_xenia_process_layer(netplay, live_session);
+        let xenia_process =
+            Self::evaluate_xenia_process_layer(netplay, live_session, &recent_logs);
         let peer_lan = self.evaluate_peer_lan_layer(netplay);
         let local_api_base_url = self.local_api_base_url();
 
@@ -441,10 +475,14 @@ impl XboxConnectedService {
     fn evaluate_xenia_process_layer(
         netplay: &crate::domain::xbox_live::XeniaNetplayCapabilityReport,
         live_session: Option<&ActiveSessionSnapshot>,
+        recent_logs: &[crate::domain::xbox_connected::XboxNetworkLogEntry],
     ) -> NetworkLayerProbe {
         let xenia_running = live_session.is_some_and(|s| {
             s.phase == ActiveSessionPhase::Running && s.console_slug.as_deref() == Some("xbox360")
         });
+        let last_console_log = recent_logs
+            .iter()
+            .find(|l| l.layer == NetworkLayerKind::XeniaProcess && l.outcome == "ok");
         if !netplay.xenia_configured {
             return NetworkLayerProbe {
                 layer: NetworkLayerKind::XeniaProcess,
@@ -454,6 +492,34 @@ impl XboxConnectedService {
                 endpoint: None,
                 latency_ms: None,
                 detail: "Configure xenia_canary.exe na página do Xbox 360 para auditar o suporte de rede do emulador.".to_string(),
+            };
+        }
+        if netplay.supports_uch_live_bridge {
+            let live_confirmed = last_console_log.is_some();
+            return NetworkLayerProbe {
+                layer: NetworkLayerKind::XeniaProcess,
+                title: "2. Conectividade do Processo Xenia (In-Console Bridge)".to_string(),
+                connected: xenia_running || live_confirmed,
+                status_label: if xenia_running && live_confirmed {
+                    "Conectado DENTRO do Xbox 360 (UCH Live Bridge)".to_string()
+                } else if live_confirmed {
+                    "Integrado e verificado (UCH Live Bridge)".to_string()
+                } else {
+                    "Pronto para boot (UCH Live Bridge)".to_string()
+                },
+                endpoint: last_console_log.map(|l| l.endpoint.clone()),
+                latency_ms: last_console_log.and_then(|l| l.latency_ms),
+                detail: if let Some(log) = last_console_log {
+                    format!(
+                        "Build '{}' comunicando diretamente com o Hub de dentro do Xbox 360 (última chamada: {} {} em {}).",
+                        netplay.build_variant, log.method, log.endpoint, log.timestamp
+                    )
+                } else {
+                    format!(
+                        "Build '{}' compilado com UCH Live Bridge: ao iniciar o Xbox 360, Dashboard Metro 17559 e Xbox Guide consultam o Hub em 127.0.0.1 automaticamente.",
+                        netplay.build_variant
+                    )
+                },
             };
         }
         if netplay.supports_netplay_api {
@@ -1471,13 +1537,23 @@ impl XboxConnectedService {
             ),
             item(
                 "xenia_xonline_marketplace",
-                "XOnline / XLiveBaseLogonGetHR / XSessionCreate e Loja Interna do Console no Build Guide LLE",
-                if netplay.supports_netplay_api {
+                "Universal Xbox Live Dentro do Xbox 360 (Guide Amigos, Mensagens, Marketplace, Notificações XNotifyQueueUI)",
+                if (netplay.supports_uch_live_bridge && local_api_running)
+                    || netplay.supports_netplay_api
+                {
                     ConnectedFeatureStatus::HubIntegration
                 } else {
                     ConnectedFeatureStatus::BlockedByXenia
                 },
-                "O binário Xenia Guide LLE atual declara 'implemented in netplay' para XOnline/XSession e bloqueia XamShowMarketplaceUI. Para matchmaking via API HTTP, é necessário um build Xenia Canary Netplay com `api_address`.".to_string(),
+                if netplay.supports_uch_live_bridge {
+                    format!(
+                        "Integrado diretamente no binário '{}' (uch_live_bridge): Dashboard Metro 17559 e Xbox Guide (hud.xex) exibem notificações nativas XNotifyQueueUI, Amigos, Mensagens, Sessões e Marketplace do Hub em {}.",
+                        netplay.build_variant,
+                        local_api_url.unwrap_or("http://127.0.0.1:36090")
+                    )
+                } else {
+                    "O binário Xenia Guide LLE padrão declara 'implemented in netplay' para XOnline/XSession e bloqueia XamShowMarketplaceUI. Use o build Xenia Guide LLE + UCH Live Bridge para experiência Xbox Live integrada dentro do console.".to_string()
+                },
             ),
             item(
                 "remote_cloud_voip_sync",

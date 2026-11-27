@@ -1349,6 +1349,7 @@ export function createStatefulTestTransport(): HubTransport {
                 upnpEnabled: null,
                 supportsSystemLinkLan: false,
                 supportsNativeGuideLle: true,
+                supportsUchLiveBridge: true,
                 avatarAssetPackDetected: true,
                 avatarAssetPackPath: 'C:\\Xenia\\systems\\17559\\_packages\\FFFE07DF00000002',
                 configuredSlot0Xuid: active?.xuid ?? null,

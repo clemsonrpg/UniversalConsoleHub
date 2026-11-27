@@ -191,6 +191,7 @@ impl AppServices {
             XboxLiveService::new(db.clone(), cover_cache_dir.clone(), backup_dir.clone());
         let xbox_connected =
             XboxConnectedService::new(db.clone(), downloads_dir, themes.clone());
+        live_sessions.set_xbox_live_api_base_url(xbox_connected.local_api_base_url());
         Self {
             repos: SqliteRepositories::new(db),
             adapters,

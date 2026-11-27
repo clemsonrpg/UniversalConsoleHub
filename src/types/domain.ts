@@ -1034,6 +1034,7 @@ export interface XeniaNetplayCapabilityReport {
   upnpEnabled: boolean | null;
   supportsSystemLinkLan: boolean;
   supportsNativeGuideLle: boolean;
+  supportsUchLiveBridge?: boolean;
   avatarAssetPackDetected: boolean;
   avatarAssetPackPath: string | null;
   configuredSlot0Xuid: string | null;

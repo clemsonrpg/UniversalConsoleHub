@@ -511,6 +511,8 @@ pub struct XeniaNetplayCapabilityReport {
     pub upnp_enabled: Option<bool>,
     pub supports_system_link_lan: bool,
     pub supports_native_guide_lle: bool,
+    #[serde(default)]
+    pub supports_uch_live_bridge: bool,
     pub avatar_asset_pack_detected: bool,
     pub avatar_asset_pack_path: Option<String>,
     pub configured_slot_0_xuid: Option<String>,

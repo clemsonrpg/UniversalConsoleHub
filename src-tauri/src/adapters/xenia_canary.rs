@@ -1239,8 +1239,44 @@ impl XeniaCanaryAdapter {
         })
     }
 
+    /// Detects whether the Xenia executable was compiled with the Universal Console Hub
+    /// in-console Xbox Live bridge (`uch_live_api_url` cvar inside `uch_live_bridge`).
+    /// Never assumes support on stock Xenia binaries so unknown CLI flags are never passed.
+    pub fn detect_uch_live_bridge_support(exe_path: Option<&Path>) -> bool {
+        let Some(path) = exe_path.filter(|p| p.is_file()) else {
+            return false;
+        };
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        const NEEDLE: &[u8] = b"uch_live_api_url";
+        const CHUNK_SIZE: usize = 256 * 1024;
+        let mut buf = vec![0u8; CHUNK_SIZE + NEEDLE.len()];
+        let mut carry = 0usize;
+        let mut total_read = 0usize;
+        const MAX_SCAN_BYTES: usize = 96 * 1024 * 1024;
+        while total_read < MAX_SCAN_BYTES {
+            let Ok(n) = file.read(&mut buf[carry..carry + CHUNK_SIZE]) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let valid_len = carry + n;
+            if buf[..valid_len].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+                return true;
+            }
+            total_read += n;
+            let keep = NEEDLE.len().saturating_sub(1).min(valid_len);
+            buf.copy_within(valid_len - keep..valid_len, 0);
+            carry = keep;
+        }
+        false
+    }
+
     /// Honestly detects Xenia Canary Netplay (`api_address` / System Link), Guide LLE (`xam.xex` /
-    /// `hud.xex`), Avatar Asset Pack (`FFFE07DF00000002`), and configured slot-0 XUID read-only.
+    /// `hud.xex`), UCH In-Console Live Bridge (`uch_live_api_url`), Avatar Asset Pack (`FFFE07DF00000002`),
+    /// and configured slot-0 XUID read-only.
     pub fn detect_netplay_and_avatar_capabilities(
         root_dir: Option<&Path>,
         exe_path: Option<&Path>,
@@ -1255,6 +1291,7 @@ impl XeniaCanaryAdapter {
                 upnp_enabled: None,
                 supports_system_link_lan: false,
                 supports_native_guide_lle: false,
+                supports_uch_live_bridge: false,
                 avatar_asset_pack_detected: false,
                 avatar_asset_pack_path: None,
                 configured_slot_0_xuid: None,
@@ -1294,12 +1331,15 @@ impl XeniaCanaryAdapter {
             .and_then(|r| Self::parse_toml_string_key(r, "logged_profile_slot_0_xuid"))
             .map(|s| s.to_ascii_uppercase());
 
+        let supports_uch_live_bridge = Self::detect_uch_live_bridge_support(exe_path);
         let exe_lower = exe_path
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let build_variant = if is_guide_lle {
+        let build_variant = if is_guide_lle && supports_uch_live_bridge {
+            "Xenia Guide LLE + UCH Live Bridge".to_string()
+        } else if is_guide_lle {
             "Xenia Guide LLE".to_string()
         } else if has_api_address_key {
             "Xenia Canary Netplay".to_string()
@@ -1338,6 +1378,11 @@ impl XeniaCanaryAdapter {
         let avatar_asset_pack_detected = avatar_pack_path.is_some();
 
         let mut notes = Vec::new();
+        if supports_uch_live_bridge {
+            notes.push(
+                "UCH Live Bridge detectado no binário Xenia: Dashboard Metro 17559 e Xbox Guide (hud.xex) consultam os serviços independentes do Universal Console Hub em 127.0.0.1 diretamente dentro do console.".to_string(),
+            );
+        }
         if is_guide_lle {
             notes.push(
                 "Xenia Guide LLE detectado: Dashboard Metro/NXE e Xbox Guide (hud.xex) executam nativamente com perfis do slot 0 e arquivos .gpd.".to_string(),
@@ -1372,6 +1417,7 @@ impl XeniaCanaryAdapter {
             upnp_enabled,
             supports_system_link_lan: has_api_address_key || has_network_guid_key,
             supports_native_guide_lle: is_guide_lle,
+            supports_uch_live_bridge,
             avatar_asset_pack_detected,
             avatar_asset_pack_path: avatar_pack_path.map(|p| p.to_string_lossy().to_string()),
             configured_slot_0_xuid,
