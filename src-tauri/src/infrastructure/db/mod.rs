@@ -6,4 +6,5 @@ pub mod repositories;
 pub mod seed;
 pub mod session_stats_repo;
 pub mod trophy_repo;
+pub mod xbox_connected_repo;
 pub mod xbox_live_repo;

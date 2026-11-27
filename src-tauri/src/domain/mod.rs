@@ -8,6 +8,7 @@ pub mod scanner;
 pub mod session;
 pub mod theme;
 pub mod trophy;
+pub mod xbox_connected;
 pub mod xbox_live;
 
 #[cfg(test)]
