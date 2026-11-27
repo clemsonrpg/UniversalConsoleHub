@@ -637,6 +637,34 @@ impl LiveSessionOrchestrator {
                 tokio::time::sleep(Duration::from_millis(75)).await;
             }
 
+            // Post-handoff safeguard: if an async DXGI/Vulkan fullscreen transition or queued
+            // WebView2 focus event briefly pulls the Hub back in front of the emulator during
+            // the first second after handoff, re-sink the Hub behind the console immediately.
+            if handed_off {
+                for settle_ms in [220u64, 480u64] {
+                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                    let still_running = orchestrator
+                        .runtime
+                        .lock()
+                        .map(|r| {
+                            r.snapshot.phase == ActiveSessionPhase::Running
+                                && r.snapshot.pid == Some(target_pid)
+                        })
+                        .unwrap_or(false);
+                    if !still_running {
+                        break;
+                    }
+                    let hooks = orchestrator.current_hooks();
+                    let overlay_open = hooks
+                        .gamepad_monitor
+                        .as_ref()
+                        .is_some_and(|gp| gp.is_overlay_active());
+                    if !overlay_open {
+                        hooks.window_hook.ensure_emulator_above_hub(target_pid);
+                    }
+                }
+            }
+
             // Safety guarantee: never leave the Hub window pinned always-on-top if handoff timed out.
             if !handed_off {
                 let still_running = orchestrator

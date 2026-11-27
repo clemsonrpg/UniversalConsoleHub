@@ -32,6 +32,11 @@ pub trait WindowLifecycleHook: Send + Sync {
     fn focus_emulator_window(&self, _pid: u32) -> bool {
         false
     }
+    /// Post-handoff safeguard: if the Hub window is still above or holding foreground over the
+    /// live emulator window shortly after handoff (e.g. due to an async WebView2/DXGI fullscreen
+    /// transition), re-sinks the Hub cleanly behind the emulator without stealing focus from any
+    /// unrelated third-party app.
+    fn ensure_emulator_above_hub(&self, _pid: u32) {}
     /// Reports whether the emulator's primary render window already covers the target monitor
     /// (e.g., native `--fullscreen=true` swapchain has finished expanding).
     fn is_emulator_window_fullscreen(&self, _pid: u32) -> bool {
@@ -173,9 +178,32 @@ impl TauriWindowManager {
         }
     }
 
+    fn hub_hwnd(&self) -> Option<isize> {
+        #[cfg(windows)]
+        {
+            self.app_handle
+                .get_webview_window(&self.window_label)
+                .and_then(|w| w.hwnd().ok())
+                .map(|h| h.0 as isize)
+                .filter(|&h| h != 0)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn set_curtain_topmost(&self, enabled: bool) {
         self.boot_curtain_topmost.store(enabled, Ordering::SeqCst);
         if let Some(window) = self.app_handle.get_webview_window(&self.window_label) {
+            // Apply Win32 HWND_TOPMOST / HWND_NOTOPMOST synchronously FIRST so `WS_EX_TOPMOST`
+            // is already cleared before we transfer foreground to an emulator — AND so Tauri's
+            // async main-thread `set_always_on_top(false)` becomes a Win32 Z-order no-op instead
+            // of popping the Hub back above all non-topmost windows (Win32 `HWND_NOTOPMOST` rule).
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                set_window_topmost_sync(hwnd.0 as isize, enabled);
+            }
             let _ = window.set_always_on_top(enabled);
         }
     }
@@ -222,10 +250,10 @@ impl WindowLifecycleHook for TauriWindowManager {
         // 1. Prepare emulator window geometry/borderless style while STILL hidden behind the
         //    opaque topmost Hub curtain so resize/menu-bar teardown is completely invisible.
         prepare_window_geometry_seamless(hwnd, promote_fullscreen);
-        // 2. Immediately drop topmost on the Hub curtain and transfer foreground focus straight
-        //    onto the live console viewport for a single-frame zero-flicker cut.
+        // 2. Synchronously drop topmost on the Hub curtain, sink the Hub immediately behind the
+        //    emulator in Z-order, and transfer foreground focus straight onto the live console.
         self.set_curtain_topmost(false);
-        transfer_foreground_to_window(hwnd, pid)
+        transfer_foreground_from_hub(self.hub_hwnd(), hwnd, pid)
     }
 
     fn is_emulator_window_fullscreen(&self, pid: u32) -> bool {
@@ -260,7 +288,21 @@ impl WindowLifecycleHook for TauriWindowManager {
             return false;
         };
         self.set_curtain_topmost(false);
-        promote_window_seamless(hwnd, pid, false)
+        prepare_window_geometry_seamless(hwnd, false);
+        transfer_foreground_from_hub(self.hub_hwnd(), hwnd, pid)
+    }
+
+    fn ensure_emulator_above_hub(&self, pid: u32) {
+        let Some(hub) = self.hub_hwnd() else {
+            return;
+        };
+        let Some(emu) = find_primary_render_window(pid, true, false) else {
+            return;
+        };
+        if needs_hub_zorder_correction(hub, emu) {
+            self.set_curtain_topmost(false);
+            let _ = transfer_foreground_from_hub(Some(hub), emu, pid);
+        }
     }
 
     fn prepare_seamless_return(&self) -> Result<(), DomainError> {
@@ -717,20 +759,212 @@ pub fn prepare_window_geometry_seamless(hwnd: isize, borderless_fullscreen: bool
 #[cfg(not(windows))]
 pub fn prepare_window_geometry_seamless(_hwnd: isize, _borderless_fullscreen: bool) {}
 
-/// Transfers foreground activation cleanly to `hwnd` belonging to `target_pid`.
+/// Synchronously applies or clears `WS_EX_TOPMOST` on `hwnd` via Win32 `SetWindowPos`.
 #[cfg(windows)]
-pub fn transfer_foreground_to_window(hwnd: isize, target_pid: u32) -> bool {
-    const SW_SHOW: i32 = 5;
+pub fn set_window_topmost_sync(hwnd: isize, enabled: bool) {
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    if hwnd == 0 {
+        return;
+    }
+    let insert_after = if enabled {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: Synchronous Win32 Z-order update on valid `hwnd`.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_topmost_sync(_hwnd: isize, _enabled: bool) {}
+
+/// Reports whether `hwnd` currently holds the Win32 `WS_EX_TOPMOST` extended style bit.
+#[cfg(windows)]
+pub fn is_window_topmost(hwnd: isize) -> bool {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
     if hwnd == 0 {
         return false;
     }
-    // SAFETY: Standard Win32 foreground transfer on verified `hwnd`.
+    // SAFETY: Read-only Win32 window style query.
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_topmost(_hwnd: isize) -> bool {
+    false
+}
+
+/// Reports whether `upper_hwnd` currently precedes `lower_hwnd` in the Win32 Z-order list.
+#[cfg(windows)]
+pub fn is_window_above(upper_hwnd: isize, lower_hwnd: isize) -> bool {
+    const GW_HWNDNEXT: u32 = 2;
+    if upper_hwnd == 0 || lower_hwnd == 0 || upper_hwnd == lower_hwnd {
+        return false;
+    }
+    // SAFETY: Bounded Win32 sibling Z-order walk.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut cur = GetWindow(upper_hwnd, GW_HWNDNEXT);
+        let mut steps = 0usize;
+        while cur != 0 && steps < 4096 {
+            if cur == lower_hwnd {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+            steps += 1;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_window_above(_upper_hwnd: isize, _lower_hwnd: isize) -> bool {
+    false
+}
+
+/// Returns `true` when the Hub window is still topmost, holding foreground focus, or sitting
+/// above the emulator's render window in Win32 Z-order.
+#[cfg(windows)]
+pub fn needs_hub_zorder_correction(hub_hwnd: isize, emu_hwnd: isize) -> bool {
+    if hub_hwnd == 0 || emu_hwnd == 0 || hub_hwnd == emu_hwnd {
+        return false;
+    }
+    // SAFETY: Standard read-only Win32 foreground/Z-order queries.
+    let fg = unsafe { GetForegroundWindow() };
+    is_window_topmost(hub_hwnd) || fg == hub_hwnd || !is_window_above(emu_hwnd, hub_hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn needs_hub_zorder_correction(_hub_hwnd: isize, _emu_hwnd: isize) -> bool {
+    false
+}
+
+/// Synchronously clears Hub topmost, inserts the Hub window immediately behind `target_hwnd`
+/// (preserving the opaque dark backdrop directly underneath so the desktop never flashes), pulses
+/// `target_hwnd` cleanly to the front, and transfers foreground focus with bounded DWM retries.
+#[cfg(windows)]
+pub fn transfer_foreground_from_hub(
+    hub_hwnd: Option<isize>,
+    target_hwnd: isize,
+    target_pid: u32,
+) -> bool {
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    if target_hwnd == 0 {
+        return false;
+    }
+
+    let distinct_hub = hub_hwnd.filter(|&h| h != 0 && h != target_hwnd);
+
+    // SAFETY: Standard Win32 Z-order and foreground transfer calls on verified HWNDs.
+    unsafe {
         let _ = AllowSetForegroundWindow(target_pid);
-        force_focus_hwnd(hwnd);
+        for attempt in 0..5 {
+            if let Some(hub) = distinct_hub {
+                if is_window_topmost(hub) {
+                    let _ = SetWindowPos(
+                        hub,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            if IsIconic(target_hwnd) != 0 {
+                let _ = ShowWindow(target_hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(target_hwnd, SW_SHOW);
+            }
+
+            // Pulse target cleanly above all windows, then immediately drop topmost so OS
+            // overlays / Alt+Tab remain completely normal afterwards.
+            let _ = SetWindowPos(
+                target_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                target_hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+
+            if let Some(hub) = distinct_hub {
+                let _ = SetWindowPos(
+                    hub,
+                    target_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+
+            force_focus_hwnd(target_hwnd);
+
+            let fg = GetForegroundWindow();
+            let hub_behind = distinct_hub
+                .map(|hub| !is_window_topmost(hub) && is_window_above(target_hwnd, hub))
+                .unwrap_or(true);
+            let fg_ok = fg == target_hwnd || fg == 0;
+            if hub_behind && fg_ok {
+                return true;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(55));
+            }
+        }
     }
     true
+}
+
+#[cfg(not(windows))]
+pub fn transfer_foreground_from_hub(
+    _hub_hwnd: Option<isize>,
+    _target_hwnd: isize,
+    _target_pid: u32,
+) -> bool {
+    false
+}
+
+/// Transfers foreground activation cleanly to `hwnd` belonging to `target_pid`.
+#[cfg(windows)]
+pub fn transfer_foreground_to_window(hwnd: isize, target_pid: u32) -> bool {
+    transfer_foreground_from_hub(None, hwnd, target_pid)
 }
 
 #[cfg(not(windows))]
@@ -819,5 +1053,18 @@ mod tests {
         assert!(!is_transient_progress_title(
             "Xenia-canary | Xbox Dashboard"
         ));
+    }
+
+    #[test]
+    fn zorder_and_handoff_helpers_handle_null_and_identical_hwnds_safely() {
+        set_window_topmost_sync(0, false);
+        assert!(!is_window_topmost(0));
+        assert!(!is_window_above(0, 0));
+        assert!(!is_window_above(42, 42));
+        assert!(!needs_hub_zorder_correction(0, 0));
+        assert!(!needs_hub_zorder_correction(100, 0));
+        assert!(!needs_hub_zorder_correction(100, 100));
+        assert!(!transfer_foreground_from_hub(None, 0, 0));
+        assert!(!transfer_foreground_from_hub(Some(100), 0, 0));
     }
 }
