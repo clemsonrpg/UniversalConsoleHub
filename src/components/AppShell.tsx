@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   Palette,
+  Radio,
   Settings,
   SlidersHorizontal,
   Trophy,
@@ -43,6 +44,7 @@ const PRIMARY_NAV_ITEMS: Array<{
   { id: 'consoles', shortLabel: 'Consoles', accessibleName: 'Consoles', Icon: Gamepad2 },
   { id: 'library', shortLabel: 'Biblioteca', accessibleName: 'Biblioteca', Icon: Library },
   { id: 'trophies', shortLabel: 'Troféus', accessibleName: 'Central de Troféus', Icon: Trophy },
+  { id: 'xbox_live', shortLabel: 'Xbox Live', accessibleName: 'Universal Xbox Live', Icon: Radio },
   { id: 'themes', shortLabel: 'Temas', accessibleName: 'Temas', Icon: Palette },
   {
     id: 'emulators',
@@ -59,6 +61,7 @@ const ALL_NAV_ITEMS: Array<{ id: HubSectionId; label: string; Icon: typeof Home 
   { id: 'profile', label: 'Perfil Universal', Icon: User },
   { id: 'statistics', label: 'Estatísticas', Icon: BarChart3 },
   { id: 'trophies', label: 'Central de Troféus', Icon: Trophy },
+  { id: 'xbox_live', label: 'Universal Xbox Live', Icon: Radio },
   { id: 'themes', label: 'Temas', Icon: Palette },
   { id: 'emulators', label: 'Emuladores & Firmware', Icon: Cpu },
   { id: 'settings', label: 'Configurações', Icon: Settings },

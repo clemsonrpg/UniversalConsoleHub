@@ -1,0 +1,646 @@
+/* Universal Xbox Live — Xbox 360 NXE / Metro / Xbox Guide visual discipline.
+   Flat graphite surfaces, crisp 1px borders, authentic Xbox green (#107C10 / #52B043)
+   and Virtual Gold (#D4A017) ribbons. Zero glassmorphism, zero neon, zero gradients. */
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 20px 28px 36px;
+  color: #f1f4f6;
+}
+
+/* Gamercard Hero — authentic Xbox 360 horizontal identity strip */
+.gamercard {
+  background: #171b1f;
+  border: 1px solid #2d353c;
+  border-top: 4px solid #107c10;
+  padding: 20px 24px;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 20px;
+  align-items: center;
+}
+
+.gamercardGold {
+  border-top-color: #d4a017;
+}
+
+.gamerpicFrame {
+  width: 96px;
+  height: 96px;
+  background: #0e1114;
+  border: 2px solid #52b043;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.gamercardGold .gamerpicFrame {
+  border-color: #d4a017;
+}
+
+.gamerpicImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.gamerpicFallback {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #8fd97f;
+}
+
+.identityBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.titleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.gamertag {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #ffffff;
+}
+
+.xuidTag {
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 8px;
+  background: #0f1317;
+  border: 1px solid #303a42;
+  color: #a9b7c2;
+}
+
+.goldRibbon {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 9px;
+  background: #d4a017;
+  color: #111315;
+}
+
+.silverRibbon {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 9px;
+  background: #2c343b;
+  color: #d7e0e7;
+  border: 1px solid #44505a;
+}
+
+.offlineRibbon {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 9px;
+  background: #22262a;
+  color: #9aa4ad;
+  border: 1px solid #394047;
+}
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  font-size: 13px;
+  color: #b4c0ca;
+}
+
+.presenceChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: #eaf0f4;
+}
+
+.presenceDot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #6c7780;
+}
+
+.presenceOnline {
+  background: #52b043;
+}
+
+.presencePlaying {
+  background: #77d957;
+}
+
+.presenceDashboard {
+  background: #3aa0e8;
+}
+
+.presenceAway {
+  background: #d4a017;
+}
+
+.stars {
+  color: #d4a017;
+  letter-spacing: 1px;
+  font-size: 13px;
+}
+
+.motto {
+  margin: 0;
+  font-size: 13px;
+  color: #cfd8df;
+  font-style: italic;
+}
+
+.gamerscoreBox {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.gamerscoreReadout {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #101418;
+  border: 1px solid #323c45;
+  padding: 8px 14px;
+}
+
+.gamerscoreOrb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #e6ecef;
+  color: #101418;
+  font-size: 14px;
+  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gamerscoreValue {
+  font-size: 24px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+}
+
+.gamerscoreBreakdown {
+  font-size: 11px;
+  color: #9ba8b4;
+  text-align: right;
+}
+
+.heroActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* Metro Horizontal Pivot Tabs */
+.pivotBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 2px solid #293138;
+  padding-bottom: 0;
+}
+
+.pivotBtn {
+  background: transparent;
+  border: none;
+  border-bottom: 3px solid transparent;
+  color: #9eaab4;
+  padding: 10px 16px;
+  font-size: 14px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: -2px;
+}
+
+.pivotBtn:hover,
+.pivotBtn:focus-visible {
+  color: #ffffff;
+  background: #1c2227;
+  outline: none;
+}
+
+.pivotBtnActive {
+  color: #ffffff;
+  border-bottom-color: #52b043;
+  background: #191f24;
+}
+
+/* Flat Architectural Panels & Tiles */
+.gridTwo {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.gridThree {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1020px) {
+  .gamercard {
+    grid-template-columns: 1fr;
+  }
+  .gamerscoreBox {
+    align-items: flex-start;
+  }
+  .heroActions {
+    justify-content: flex-start;
+  }
+  .gridTwo,
+  .gridThree {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tile {
+  background: #171c20;
+  border: 1px solid #2b333a;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tileTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #e9eff4;
+  border-left: 3px solid #52b043;
+  padding-left: 10px;
+}
+
+.tileTitleGold {
+  border-left-color: #d4a017;
+}
+
+.profileCard {
+  background: #13171b;
+  border: 1px solid #2d363e;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.profileCardActive {
+  border-color: #52b043;
+  background: #172019;
+}
+
+.profileCardHead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.miniPic {
+  width: 44px;
+  height: 44px;
+  background: #0d1013;
+  border: 1px solid #3b464f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  color: #8fd97f;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.miniPic img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Crisp Xbox Buttons */
+.btnXbox {
+  background: #107c10;
+  color: #ffffff;
+  border: 1px solid #52b043;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btnXbox:hover:not(:disabled),
+.btnXbox:focus-visible {
+  background: #169416;
+  outline: 2px solid #77d957;
+  outline-offset: 1px;
+}
+
+.btnXbox:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btnGold {
+  background: #b88912;
+  color: #101214;
+  border: 1px solid #e5b73b;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btnGold:hover:not(:disabled),
+.btnGold:focus-visible {
+  background: #d4a017;
+  outline: 2px solid #f0cb65;
+  outline-offset: 1px;
+}
+
+.btnSlate {
+  background: #232a30;
+  color: #e6edf2;
+  border: 1px solid #3a454f;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btnSlate:hover:not(:disabled),
+.btnSlate:focus-visible {
+  background: #2d363e;
+  border-color: #52b043;
+  outline: none;
+}
+
+.btnDanger {
+  background: #3a1919;
+  color: #ffd0d0;
+  border: 1px solid #8a3434;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btnDanger:hover:not(:disabled),
+.btnDanger:focus-visible {
+  background: #532121;
+  outline: none;
+}
+
+.rowActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Forms */
+.formStack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fieldRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b7c4ce;
+}
+
+.input,
+.select,
+.textarea {
+  background: #0f1317;
+  border: 1px solid #354049;
+  color: #f2f6f8;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.input:focus,
+.select:focus,
+.textarea:focus {
+  border-color: #52b043;
+  outline: none;
+}
+
+.textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.checkboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #d6e0e7;
+  cursor: pointer;
+}
+
+/* Achievements & Lists */
+.listStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.achRow {
+  display: grid;
+  grid-template-columns: 48px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  background: #12161a;
+  border: 1px solid #283138;
+  padding: 10px 12px;
+}
+
+.achUnlocked {
+  border-left: 4px solid #52b043;
+}
+
+.achLocked {
+  opacity: 0.78;
+  border-left: 4px solid #3c464f;
+}
+
+.achIcon {
+  width: 48px;
+  height: 48px;
+  background: #0c0f12;
+  border: 1px solid #2f3941;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: #7e8d99;
+}
+
+.achIcon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.originNative {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #143615;
+  color: #8ce47c;
+  border: 1px solid #2d6f2e;
+}
+
+.originManual {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #272d34;
+  color: #c7d2dc;
+  border: 1px solid #48535e;
+}
+
+.badgeGreen {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #153618;
+  color: #8ee580;
+  border: 1px solid #2e7031;
+}
+
+.badgeAmber {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #352b12;
+  color: #f0ca66;
+  border: 1px solid #7c621d;
+}
+
+.badgeSlate {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #222930;
+  color: #b7c3cd;
+  border: 1px solid #3b4651;
+}
+
+.badgeRed {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  background: #381a1a;
+  color: #f59c9c;
+  border: 1px solid #7c3535;
+}
+
+.bannerOk {
+  background: #142a16;
+  border: 1px solid #3c8c40;
+  color: #d6f5d7;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.bannerErr {
+  background: #341818;
+  border: 1px solid #963b3b;
+  color: #ffd8d8;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.bannerNotice {
+  background: #1b2229;
+  border: 1px solid #394856;
+  border-left: 4px solid #d4a017;
+  color: #dce4eb;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.muted {
+  color: #9ba8b4;
+  font-size: 13px;
+  margin: 0;
+}
+
+.mono {
+  font-family: 'Cascadia Code', Consolas, monospace;
+}
+
+.progressTrack {
+  height: 6px;
+  background: #0e1215;
+  border: 1px solid #2a333b;
+  width: 100%;
+}
+
+.progressFill {
+  height: 100%;
+  background: #52b043;
+}

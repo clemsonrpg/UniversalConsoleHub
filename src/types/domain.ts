@@ -206,6 +206,7 @@ export interface TrophyRecord {
   description: string;
   iconPath: string | null;
   category: TrophyCategory;
+  points?: number;
   rarityPercent: number | null;
   origin: TrophyOrigin;
   isUnlocked: boolean;
@@ -648,6 +649,7 @@ export interface DetailedTrophyRow {
   description: string;
   iconPath: string | null;
   category: TrophyCategory;
+  points?: number;
   rarityPercent: number | null;
   origin: TrophyOrigin;
   isHidden: boolean;
@@ -872,4 +874,273 @@ export interface XeniaConfigApplyReport {
   configPath: string;
   backupPath: string;
   updatedKeys: string[];
+}
+
+// ===== Universal Xbox Live Ecosystem Contracts =====
+
+export type XboxSubscriptionState =
+  | 'offline'
+  | 'local_account'
+  | 'virtual_gold_active'
+  | 'virtual_gold_inactive'
+  | 'services_unavailable';
+
+export type XboxPresenceState = 'online' | 'offline' | 'playing' | 'in_dashboard' | 'away';
+
+export type XboxGamerZone = 'recreation' | 'pro' | 'family' | 'underground';
+
+export type XboxNativeSyncStatus =
+  | 'synced_xenia'
+  | 'pending_xenia_provision'
+  | 'hub_only'
+  | 'missing_on_disk';
+
+export type XboxAchievementOrigin = 'emulator' | 'local';
+
+export type XboxMessageType = 'text' | 'game_invite' | 'party_invite' | 'system';
+
+export type XboxSessionMode = 'local_party' | 'system_link_lan' | 'netplay_api';
+
+export type XboxSessionStatus = 'open' | 'in_game' | 'closed';
+
+export interface XboxLiveProfile {
+  id: string;
+  xuid: string;
+  gamertag: string;
+  motto: string;
+  bio: string;
+  gamerZone: XboxGamerZone;
+  gamerpicPath: string | null;
+  avatarStyleJson: string;
+  avatarAssetPackDetected: boolean;
+  gamerscore: number;
+  nativeGamerscore: number;
+  hubManualGamerscore: number;
+  reputationStars: number;
+  subscriptionState: XboxSubscriptionState;
+  presenceState: XboxPresenceState;
+  presenceActivityText: string;
+  isPrimary: boolean;
+  isActive: boolean;
+  nativeSyncStatus: XboxNativeSyncStatus;
+  nativeProfilePath: string | null;
+  linkedHubProfileId: string | null;
+  settingsJson: string;
+  saveCount: number;
+  titlesPlayedCount: number;
+  achievementsUnlockedCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface XboxLiveTitleRecord {
+  id: string;
+  profileId: string;
+  titleIdHex: string;
+  gameId: string | null;
+  titleName: string;
+  iconPath: string | null;
+  achievementsUnlocked: number;
+  achievementsTotal: number;
+  gamerscoreEarned: number;
+  gamerscorePossible: number;
+  playtimeSeconds: number;
+  lastPlayedAt: string | null;
+  sourceOrigin: XboxAchievementOrigin;
+  updatedAt: string;
+}
+
+export interface XboxLiveAchievementRecord {
+  id: string;
+  profileId: string;
+  titleIdHex: string;
+  titleName: string;
+  achievementId: number;
+  name: string;
+  description: string;
+  lockedDescription: string;
+  gamerscore: number;
+  isSecret: boolean;
+  isUnlocked: boolean;
+  unlockedAt: string | null;
+  iconPath: string | null;
+  origin: XboxAchievementOrigin;
+  rarityLabel: string | null;
+  updatedAt: string;
+}
+
+export interface XboxLiveFriendRecord {
+  id: string;
+  ownerProfileId: string;
+  friendProfileId: string | null;
+  friendXuid: string;
+  friendGamertag: string;
+  gamerpicPath: string | null;
+  gamerscore: number;
+  presenceState: XboxPresenceState;
+  currentActivity: string;
+  recentGames: string[];
+  isFavorite: boolean;
+  notes: string;
+  addedAt: string;
+}
+
+export interface XboxLiveGroupRecord {
+  id: string;
+  ownerProfileId: string;
+  name: string;
+  description: string;
+  memberFriendIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface XboxLiveMessageRecord {
+  id: string;
+  senderProfileId: string | null;
+  senderGamertag: string;
+  recipientProfileId: string;
+  recipientGamertag: string;
+  subject: string;
+  body: string;
+  messageType: XboxMessageType;
+  isRead: boolean;
+  sentAt: string;
+}
+
+export interface XboxLiveSessionRecord {
+  id: string;
+  hostProfileId: string;
+  hostGamertag: string;
+  titleIdHex: string | null;
+  gameTitle: string;
+  sessionMode: XboxSessionMode;
+  status: XboxSessionStatus;
+  maxPlayers: number;
+  joinCode: string;
+  endpointHint: string;
+  participants: string[];
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface XeniaNetplayCapabilityReport {
+  xeniaConfigured: boolean;
+  buildVariant: string;
+  configPath: string | null;
+  supportsNetplayApi: boolean;
+  apiAddress: string | null;
+  upnpEnabled: boolean | null;
+  supportsSystemLinkLan: boolean;
+  supportsNativeGuideLle: boolean;
+  avatarAssetPackDetected: boolean;
+  avatarAssetPackPath: string | null;
+  configuredSlot0Xuid: string | null;
+  notes: string[];
+}
+
+export interface XboxLiveCapabilityItem {
+  key: string;
+  label: string;
+  classification: string;
+  status: string;
+  detail: string;
+}
+
+export interface XboxLiveSyncReport {
+  profilesDiscovered: number;
+  profilesSynced: number;
+  titlesSynced: number;
+  nativeAchievementsSynced: number;
+  nativeUnlocksDetected: number;
+  gamerpicsCached: number;
+  avatarAssetPackDetected: boolean;
+  diagnostics: string[];
+  syncedAt: string;
+}
+
+export interface XboxLiveProfileBackupReport {
+  profileId: string;
+  xuid: string;
+  gamertag: string;
+  backupDir: string;
+  nativeFilesCopied: number;
+  jsonExportPath: string;
+  createdAt: string;
+}
+
+export interface XboxLiveOverviewDto {
+  profiles: XboxLiveProfile[];
+  activeProfile: XboxLiveProfile | null;
+  titles: XboxLiveTitleRecord[];
+  achievements: XboxLiveAchievementRecord[];
+  friends: XboxLiveFriendRecord[];
+  groups: XboxLiveGroupRecord[];
+  messages: XboxLiveMessageRecord[];
+  sessions: XboxLiveSessionRecord[];
+  netplayCapabilities: XeniaNetplayCapabilityReport;
+  capabilityMatrix: XboxLiveCapabilityItem[];
+  liveSessionActive: boolean;
+  liveSessionLabel: string | null;
+}
+
+export interface CreateXboxProfileRequest {
+  gamertag: string;
+  customXuid?: string | null;
+  motto?: string | null;
+  bio?: string | null;
+  gamerZone?: XboxGamerZone | null;
+  subscriptionState?: XboxSubscriptionState | null;
+  provisionInXenia?: boolean | null;
+  setActive?: boolean | null;
+  setPrimary?: boolean | null;
+}
+
+export interface UpdateXboxProfileRequest {
+  profileId: string;
+  gamertag: string;
+  motto: string;
+  bio: string;
+  gamerZone: XboxGamerZone;
+  avatarStyleJson?: string | null;
+  settingsJson?: string | null;
+}
+
+export interface RecordManualXboxAchievementRequest {
+  profileId: string;
+  titleIdHex: string;
+  titleName: string;
+  name: string;
+  description: string;
+  gamerscore: number;
+  isSecret?: boolean | null;
+}
+
+export interface AddXboxFriendRequest {
+  ownerProfileId: string;
+  friendGamertag: string;
+  friendXuid?: string | null;
+  gamerscore?: number | null;
+  presenceState?: XboxPresenceState | null;
+  currentActivity?: string | null;
+  notes?: string | null;
+}
+
+export interface SendXboxMessageRequest {
+  senderProfileId: string;
+  recipientProfileId: string;
+  subject: string;
+  body: string;
+  messageType?: XboxMessageType | null;
+}
+
+export interface CreateXboxSessionRequest {
+  hostProfileId: string;
+  titleIdHex?: string | null;
+  gameTitle: string;
+  sessionMode: XboxSessionMode;
+  maxPlayers?: number | null;
+  endpointHint?: string | null;
+  notes?: string | null;
 }

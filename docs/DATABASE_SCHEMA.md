@@ -11,13 +11,16 @@ PRAGMA temp_store = MEMORY;
 ```
 
 ## Política de Compatibilidade de Migrações
-- Versionamento controlado por `PRAGMA user_version` (`1` na Fase 1; `2` na Fase 2; `3` na Fase 3; `4` implementada na Fase 4).
-- **Total de tabelas:** `19` tabelas `STRICT` na Migration `0001` (Fase 1) + `3` na Migration `0002` (Fase 2) + `2` na Migration `0003` (Fase 3) + `1` na Migration `0004` (Fase 4) = **`25` tabelas `STRICT`** no schema `v4`.
+- Versionamento controlado por `PRAGMA user_version` (`1` na Fase 1; `2` na Fase 2; `3` na Fase 3; `4` na Fase 4; `5` na extensão **Universal Xbox Live**).
+- **Total de tabelas:** `19` tabelas `STRICT` na Migration `0001` (Fase 1) + `3` na Migration `0002` (Fase 2) + `2` na Migration `0003` (Fase 3) + `1` na Migration `0004` (Fase 4) + `8` na Migration `0005` (Universal Xbox Live) = **`33` tabelas `STRICT`** no schema `v5`.
+- **Migration `0005_universal_xbox_live.sql` (`v4 → v5`, aditiva):**
+  - `ALTER TABLE trophies ADD COLUMN points INTEGER NOT NULL DEFAULT 0 CHECK (points >= 0);` (Gamerscore / pontuação sem recriar `trophies` nem afetar triggers).
+  - Novas tabelas `STRICT` (#26–#33): `xbox_live_profiles`, `xbox_live_profile_titles`, `xbox_live_profile_achievements` (com trigger `trg_xbox_live_achievements_immutable_origin` impedindo mutação de `origin` entre `'local'` e `'emulator'`), `xbox_live_friends`, `xbox_live_groups`, `xbox_live_group_members`, `xbox_live_messages`, `xbox_live_sessions`.
 - **Transacionalidade:** Cada migração executa dentro de `BEGIN IMMEDIATE` com verificação obrigatória de `PRAGMA foreign_key_check` e `PRAGMA quick_check` antes do `COMMIT`.
-- **Estritamente aditiva e não-destrutiva:** Migrações jamais descartam ou recriam tabelas, dados, índices, constraints ou triggers existentes (`trg_trophies_immutable_origin`, `trg_trophy_unlocks_immutable_origin`).
-- **Nota crítica sobre `game_versions`:** A tabela `game_versions` **já existe como Tabela #8 da Migration `0001`** (já referenciada por `game_sessions.game_version_id` e gravada em produção pela Fase 1). Portanto, as Migrations `0002`–`0004` **não recriam** `game_versions`; elas preservam integralmente os dados existentes.
+- **Estritamente aditiva e não-destrutiva:** Migrações jamais descartam ou recriam tabelas, dados, índices, constraints ou triggers existentes (`trg_trophies_immutable_origin`, `trg_trophy_unlocks_immutable_origin`, `trg_xbox_live_achievements_immutable_origin`).
+- **Nota crítica sobre `game_versions`:** A tabela `game_versions` **já existe como Tabela #8 da Migration `0001`** (já referenciada por `game_sessions.game_version_id` e gravada em produção pela Fase 1). Portanto, as Migrations `0002`–`0005` **não recriam** `game_versions`; elas preservam integralmente os dados existentes.
 - **Proteção contra downgrade/versão futura:** Se `PRAGMA user_version > LATEST_SCHEMA_VERSION`, a abertura do banco **aborta com erro explícito sem modificar o arquivo**.
-- **Validação obrigatória de upgrade:** Toda nova migração possui testes de integração reais migrando cópias populadas dos schemas anteriores (`v1 → v4`, `v2 → v4`, `v3 → v4`).
+- **Validação obrigatória de upgrade:** Toda nova migração possui testes de integração reais migrando cópias populadas dos schemas anteriores (`v1 → v5`, `v2 → v5`, `v3 → v5`, `v4 → v5`).
 
 ---
 

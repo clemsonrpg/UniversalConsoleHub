@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   ActiveSessionSnapshot,
   ActivityEntryDto,
+  AddXboxFriendRequest,
   BackupFileEntry,
   BackupInspectionReport,
   BackupReport,
@@ -13,6 +14,8 @@ import type {
   ConsoleSetting,
   ConsoleSyncReport,
   ConnectedGamepadInfo,
+  CreateXboxProfileRequest,
+  CreateXboxSessionRequest,
   DetailedTrophyRow,
   EmulatorInspectionDto,
   EmulatorRecord,
@@ -25,12 +28,14 @@ import type {
   LiveRestoreReport,
   NewlyUnlockedTrophy,
   PlayerProfile,
+  RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
   RegisterGameRequest,
   Rpcs3InspectionDto,
   RuntimeVerificationRecord,
   ScanProgressEvent,
   ScanSummaryDto,
+  SendXboxMessageRequest,
   SessionExitedPayload,
   StatisticsOverview,
   SyncTrigger,
@@ -38,7 +43,20 @@ import type {
   TrophySyncReport,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
+  UpdateXboxProfileRequest,
   Xbox360DashboardDiagnostics,
+  XboxLiveAchievementRecord,
+  XboxLiveFriendRecord,
+  XboxLiveGroupRecord,
+  XboxLiveMessageRecord,
+  XboxLiveOverviewDto,
+  XboxLiveProfile,
+  XboxLiveProfileBackupReport,
+  XboxLiveSessionRecord,
+  XboxLiveSyncReport,
+  XboxPresenceState,
+  XboxSessionStatus,
+  XboxSubscriptionState,
   XeniaConfigApplyReport,
 } from '../types/domain';
 
@@ -347,6 +365,144 @@ export class HubApiClient {
   switchSessionToSystem(consoleSlug: string): Promise<ActiveSessionSnapshot> {
     return this.transport.invoke('switch_session_to_system', { consoleSlug });
   }
+
+  // ===== Universal Xbox Live Ecosystem IPC =====
+
+  getXboxLiveOverview(selectedProfileId?: string | null): Promise<XboxLiveOverviewDto> {
+    return this.transport.invoke('get_xbox_live_overview', {
+      selectedProfileId: selectedProfileId ?? null,
+    });
+  }
+
+  syncXboxLiveFromXenia(): Promise<XboxLiveSyncReport> {
+    return this.transport.invoke('sync_xbox_live_from_xenia');
+  }
+
+  createXboxLiveProfile(request: CreateXboxProfileRequest): Promise<XboxLiveProfile> {
+    return this.transport.invoke('create_xbox_live_profile', { request });
+  }
+
+  updateXboxLiveProfile(request: UpdateXboxProfileRequest): Promise<XboxLiveProfile> {
+    return this.transport.invoke('update_xbox_live_profile', { request });
+  }
+
+  setXboxLiveProfileGamerpic(profileId: string, imagePath: string): Promise<XboxLiveProfile> {
+    return this.transport.invoke('set_xbox_live_profile_gamerpic', { profileId, imagePath });
+  }
+
+  setActiveXboxLiveProfile(profileId: string): Promise<XboxLiveProfile> {
+    return this.transport.invoke('set_active_xbox_live_profile', { profileId });
+  }
+
+  setPrimaryXboxLiveProfile(profileId: string): Promise<XboxLiveProfile> {
+    return this.transport.invoke('set_primary_xbox_live_profile', { profileId });
+  }
+
+  deleteXboxLiveProfile(profileId: string): Promise<void> {
+    return this.transport.invoke('delete_xbox_live_profile', { profileId });
+  }
+
+  setXboxLiveSubscriptionState(
+    profileId: string,
+    state: XboxSubscriptionState
+  ): Promise<XboxLiveProfile> {
+    return this.transport.invoke('set_xbox_live_subscription_state', { profileId, state });
+  }
+
+  setXboxLivePresenceState(
+    profileId: string,
+    state: XboxPresenceState,
+    activityText: string
+  ): Promise<XboxLiveProfile> {
+    return this.transport.invoke('set_xbox_live_presence_state', {
+      profileId,
+      state,
+      activityText,
+    });
+  }
+
+  recordManualXboxAchievement(
+    request: RecordManualXboxAchievementRequest
+  ): Promise<XboxLiveAchievementRecord> {
+    return this.transport.invoke('record_manual_xbox_achievement', { request });
+  }
+
+  addXboxLiveFriend(request: AddXboxFriendRequest): Promise<XboxLiveFriendRecord> {
+    return this.transport.invoke('add_xbox_live_friend', { request });
+  }
+
+  removeXboxLiveFriend(ownerProfileId: string, friendId: string): Promise<void> {
+    return this.transport.invoke('remove_xbox_live_friend', { ownerProfileId, friendId });
+  }
+
+  createXboxLiveGroup(
+    ownerProfileId: string,
+    name: string,
+    description: string
+  ): Promise<XboxLiveGroupRecord> {
+    return this.transport.invoke('create_xbox_live_group', {
+      ownerProfileId,
+      name,
+      description,
+    });
+  }
+
+  deleteXboxLiveGroup(ownerProfileId: string, groupId: string): Promise<void> {
+    return this.transport.invoke('delete_xbox_live_group', { ownerProfileId, groupId });
+  }
+
+  setXboxLiveGroupMembership(
+    ownerProfileId: string,
+    groupId: string,
+    friendId: string,
+    isMember: boolean
+  ): Promise<void> {
+    return this.transport.invoke('set_xbox_live_group_membership', {
+      ownerProfileId,
+      groupId,
+      friendId,
+      isMember,
+    });
+  }
+
+  sendXboxLiveMessage(request: SendXboxMessageRequest): Promise<XboxLiveMessageRecord> {
+    return this.transport.invoke('send_xbox_live_message', { request });
+  }
+
+  markXboxLiveMessageRead(profileId: string, messageId: string): Promise<void> {
+    return this.transport.invoke('mark_xbox_live_message_read', { profileId, messageId });
+  }
+
+  deleteXboxLiveMessage(profileId: string, messageId: string): Promise<void> {
+    return this.transport.invoke('delete_xbox_live_message', { profileId, messageId });
+  }
+
+  createXboxLiveSession(request: CreateXboxSessionRequest): Promise<XboxLiveSessionRecord> {
+    return this.transport.invoke('create_xbox_live_session', { request });
+  }
+
+  joinXboxLiveSession(sessionId: string, profileId: string): Promise<XboxLiveSessionRecord> {
+    return this.transport.invoke('join_xbox_live_session', { sessionId, profileId });
+  }
+
+  updateXboxLiveSessionStatus(
+    sessionId: string,
+    status: XboxSessionStatus
+  ): Promise<XboxLiveSessionRecord> {
+    return this.transport.invoke('update_xbox_live_session_status', { sessionId, status });
+  }
+
+  backupXboxLiveProfile(profileId: string): Promise<XboxLiveProfileBackupReport> {
+    return this.transport.invoke('backup_xbox_live_profile', { profileId });
+  }
+
+  exportXboxLiveProfileJson(profileId: string): Promise<string> {
+    return this.transport.invoke('export_xbox_live_profile_json', { profileId });
+  }
+
+  importXboxLiveProfileJson(rawJson: string): Promise<XboxLiveProfile> {
+    return this.transport.invoke('import_xbox_live_profile_json', { rawJson });
+  }
 }
 
 export interface HubRuntimeEventHandlers {
@@ -359,6 +515,7 @@ export interface HubRuntimeEventHandlers {
   onProfileSynced?: (report: ConsoleSyncReport) => void;
   onTrophiesSynced?: (report: TrophySyncReport) => void;
   onTrophiesUnlocked?: (unlocked: NewlyUnlockedTrophy[]) => void;
+  onXboxLiveUpdated?: () => void;
   onGamepadDevices?: (devices: ConnectedGamepadInfo[]) => void;
   onGamepadAction?: (event: GamepadActionEvent) => void;
   onGamepadScroll?: (deltaY: number) => void;
@@ -433,6 +590,11 @@ export async function subscribeHubRuntimeEvents(
       await listen<NewlyUnlockedTrophy[]>('trophies:unlocked', (evt) =>
         handlers.onTrophiesUnlocked?.(evt.payload)
       )
+    );
+  }
+  if (handlers.onXboxLiveUpdated) {
+    unlisteners.push(
+      await listen<boolean>('xbox-live:updated', () => handlers.onXboxLiveUpdated?.())
     );
   }
   if (handlers.onGamepadDevices) {

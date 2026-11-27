@@ -1,6 +1,7 @@
 import type { HubTransport } from '../api/tauriClient';
 import type {
   ActiveSessionSnapshot,
+  AddXboxFriendRequest,
   BackupFileEntry,
   BackupInspectionReport,
   BackupReport,
@@ -10,6 +11,8 @@ import type {
   ConsoleScanPath,
   ConsoleSetting,
   ConsoleSyncReport,
+  CreateXboxProfileRequest,
+  CreateXboxSessionRequest,
   DetailedTrophyRow,
   FirmwareRecordDto,
   GameDetailsDto,
@@ -19,16 +22,32 @@ import type {
   InstalledThemePackage,
   LiveRestoreReport,
   PlayerProfile,
+  RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
   RegisterGameRequest,
   RuntimeVerificationRecord,
   ScanProgressEvent,
   ScanSummaryDto,
+  SendXboxMessageRequest,
   StatisticsOverview,
   TrophyCenterOverviewDto,
   TrophySyncReport,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
+  UpdateXboxProfileRequest,
+  XboxLiveAchievementRecord,
+  XboxLiveFriendRecord,
+  XboxLiveGroupRecord,
+  XboxLiveMessageRecord,
+  XboxLiveOverviewDto,
+  XboxLiveProfile,
+  XboxLiveProfileBackupReport,
+  XboxLiveSessionRecord,
+  XboxLiveSyncReport,
+  XboxLiveTitleRecord,
+  XboxPresenceState,
+  XboxSessionStatus,
+  XboxSubscriptionState,
 } from '../types/domain';
 
 export function createFixtureBootstrap(): HubBootstrapDto {
@@ -984,6 +1003,550 @@ export function createStatefulTestTransport(): HubTransport {
         }
         case 'list_connected_gamepads': {
           return [] as T;
+        }
+        case 'get_xbox_live_overview':
+        case 'sync_xbox_live_from_xenia':
+        case 'create_xbox_live_profile':
+        case 'update_xbox_live_profile':
+        case 'set_xbox_live_profile_gamerpic':
+        case 'set_active_xbox_live_profile':
+        case 'set_primary_xbox_live_profile':
+        case 'delete_xbox_live_profile':
+        case 'set_xbox_live_subscription_state':
+        case 'set_xbox_live_presence_state':
+        case 'record_manual_xbox_achievement':
+        case 'add_xbox_live_friend':
+        case 'remove_xbox_live_friend':
+        case 'create_xbox_live_group':
+        case 'delete_xbox_live_group':
+        case 'set_xbox_live_group_membership':
+        case 'send_xbox_live_message':
+        case 'mark_xbox_live_message_read':
+        case 'delete_xbox_live_message':
+        case 'create_xbox_live_session':
+        case 'join_xbox_live_session':
+        case 'update_xbox_live_session_status':
+        case 'backup_xbox_live_profile':
+        case 'export_xbox_live_profile_json':
+        case 'import_xbox_live_profile_json': {
+          const holder = state as unknown as {
+            __uxl?: {
+              profiles: XboxLiveProfile[];
+              titles: XboxLiveTitleRecord[];
+              achievements: XboxLiveAchievementRecord[];
+              friends: XboxLiveFriendRecord[];
+              groups: XboxLiveGroupRecord[];
+              messages: XboxLiveMessageRecord[];
+              sessions: XboxLiveSessionRecord[];
+              seq: number;
+            };
+          };
+          if (!holder.__uxl) {
+            holder.__uxl = {
+              profiles: [
+                {
+                  id: 'uxl-prof-1',
+                  xuid: 'E030000077AD8650',
+                  gamertag: 'SpartanPrime',
+                  motto: 'Finish the Fight',
+                  bio: 'Perfil local sincronizado com Xenia Guide LLE.',
+                  gamerZone: 'pro',
+                  gamerpicPath: null,
+                  avatarStyleJson: '{}',
+                  avatarAssetPackDetected: true,
+                  gamerscore: 20,
+                  nativeGamerscore: 20,
+                  hubManualGamerscore: 0,
+                  reputationStars: 5,
+                  subscriptionState: 'virtual_gold_active',
+                  presenceState: 'online',
+                  presenceActivityText: '',
+                  isPrimary: true,
+                  isActive: true,
+                  nativeSyncStatus: 'synced_xenia',
+                  nativeProfilePath: 'C:\\Xenia\\hdd\\Partition1\\Content\\E030000077AD8650',
+                  linkedHubProfileId: 'profile-default',
+                  settingsJson: '{}',
+                  saveCount: 2,
+                  titlesPlayedCount: 1,
+                  achievementsUnlockedCount: 1,
+                  createdAt: '2026-11-27T10:00:00Z',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+              ],
+              titles: [
+                {
+                  id: 'uxl-title-1',
+                  profileId: 'uxl-prof-1',
+                  titleIdHex: '584111F7',
+                  gameId: null,
+                  titleName: 'Minecraft',
+                  iconPath: null,
+                  achievementsUnlocked: 1,
+                  achievementsTotal: 2,
+                  gamerscoreEarned: 20,
+                  gamerscorePossible: 40,
+                  playtimeSeconds: 0,
+                  lastPlayedAt: '2026-11-27T10:00:00Z',
+                  sourceOrigin: 'emulator',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+              ],
+              achievements: [
+                {
+                  id: 'uxl-ach-1',
+                  profileId: 'uxl-prof-1',
+                  titleIdHex: '584111F7',
+                  titleName: 'Minecraft',
+                  achievementId: 1,
+                  name: 'Taking Inventory',
+                  description: 'Open your inventory.',
+                  lockedDescription: 'Open your inventory.',
+                  gamerscore: 20,
+                  isSecret: false,
+                  isUnlocked: true,
+                  unlockedAt: '2026-11-27T10:00:00Z',
+                  iconPath: null,
+                  origin: 'emulator',
+                  rarityLabel: 'Incomum (≤30G)',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+                {
+                  id: 'uxl-ach-2',
+                  profileId: 'uxl-prof-1',
+                  titleIdHex: '584111F7',
+                  titleName: 'Minecraft',
+                  achievementId: 2,
+                  name: 'Getting Wood',
+                  description: 'Attack a tree until a block of wood pops out.',
+                  lockedDescription: 'Attack a tree until a block of wood pops out.',
+                  gamerscore: 20,
+                  isSecret: false,
+                  isUnlocked: false,
+                  unlockedAt: null,
+                  iconPath: null,
+                  origin: 'emulator',
+                  rarityLabel: 'Incomum (≤30G)',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+              ],
+              friends: [],
+              groups: [],
+              messages: [],
+              sessions: [],
+              seq: 10,
+            };
+          }
+          const uxl = holder.__uxl;
+          const now = '2026-11-27T12:00:00Z';
+
+          const recomputeGs = (pid: string) => {
+            const prof = uxl.profiles.find((p) => p.id === pid);
+            if (!prof) return;
+            const unlocked = uxl.achievements.filter((a) => a.profileId === pid && a.isUnlocked);
+            prof.nativeGamerscore = unlocked
+              .filter((a) => a.origin === 'emulator')
+              .reduce((s, a) => s + a.gamerscore, 0);
+            prof.hubManualGamerscore = unlocked
+              .filter((a) => a.origin === 'local')
+              .reduce((s, a) => s + a.gamerscore, 0);
+            prof.gamerscore = prof.nativeGamerscore + prof.hubManualGamerscore;
+            prof.achievementsUnlockedCount = unlocked.length;
+            prof.titlesPlayedCount = uxl.titles.filter((t) => t.profileId === pid).length;
+          };
+
+          if (command === 'get_xbox_live_overview') {
+            const selId = (args?.selectedProfileId as string | null) ?? null;
+            const active =
+              (selId ? uxl.profiles.find((p) => p.id === selId) : null) ??
+              uxl.profiles.find((p) => p.isActive) ??
+              uxl.profiles[0] ??
+              null;
+            const pid = active?.id ?? '';
+            const dto: XboxLiveOverviewDto = {
+              profiles: structuredClone(uxl.profiles),
+              activeProfile: structuredClone(active),
+              titles: structuredClone(uxl.titles.filter((t) => t.profileId === pid)),
+              achievements: structuredClone(uxl.achievements.filter((a) => a.profileId === pid)),
+              friends: structuredClone(uxl.friends.filter((f) => f.ownerProfileId === pid)),
+              groups: structuredClone(uxl.groups.filter((g) => g.ownerProfileId === pid)),
+              messages: structuredClone(
+                uxl.messages.filter((m) => m.recipientProfileId === pid || m.senderProfileId === pid)
+              ),
+              sessions: structuredClone(uxl.sessions),
+              netplayCapabilities: {
+                xeniaConfigured: true,
+                buildVariant: 'Xenia Guide LLE',
+                configPath: 'C:\\Xenia\\xenia-canary.config.toml',
+                supportsNetplayApi: false,
+                apiAddress: null,
+                upnpEnabled: null,
+                supportsSystemLinkLan: false,
+                supportsNativeGuideLle: true,
+                avatarAssetPackDetected: true,
+                avatarAssetPackPath: 'C:\\Xenia\\systems\\17559\\_packages\\FFFE07DF00000002',
+                configuredSlot0Xuid: active?.xuid ?? null,
+                notes: [
+                  'Xenia Guide LLE detectado: Dashboard Metro/NXE e Xbox Guide (hud.xex) executam nativamente.',
+                  'Fork Netplay (`api_address`) ausente: sessões de Grupo Local funcionam no Hub.',
+                ],
+              },
+              capabilityMatrix: [
+                {
+                  key: 'profiles_xuid',
+                  label: 'Perfis Múltiplos, XUID Compatível e Seleção Automática',
+                  classification: 'implemented_tested',
+                  status: 'Operacional',
+                  detail: 'Persistência SQLite v5 e backup .bak.',
+                },
+                {
+                  key: 'gpd_achievements',
+                  label: 'Leitura Nativa de Conquistas & Gamerscore (XDBF / .gpd)',
+                  classification: 'implemented_tested',
+                  status: 'Operacional',
+                  detail: 'Leitor somente leitura de arquivos .gpd.',
+                },
+                {
+                  key: 'virtual_gold_social',
+                  label: 'Gold Virtual, Amigos, Grupos, Mensagens e Presença Real',
+                  classification: 'simulated_local',
+                  status: 'Ecossistema Local Independente',
+                  detail: 'Não representa Xbox Live Gold oficial da Microsoft.',
+                },
+              ],
+              liveSessionActive: false,
+              liveSessionLabel: null,
+            };
+            return dto as T;
+          }
+          if (command === 'sync_xbox_live_from_xenia') {
+            const report: XboxLiveSyncReport = {
+              profilesDiscovered: uxl.profiles.length,
+              profilesSynced: uxl.profiles.length,
+              titlesSynced: uxl.titles.length,
+              nativeAchievementsSynced: uxl.achievements.filter((a) => a.origin === 'emulator')
+                .length,
+              nativeUnlocksDetected: 0,
+              gamerpicsCached: 0,
+              avatarAssetPackDetected: true,
+              diagnostics: [],
+              syncedAt: now,
+            };
+            return report as T;
+          }
+          if (command === 'create_xbox_live_profile') {
+            const req = args?.request as CreateXboxProfileRequest;
+            uxl.seq += 1;
+            const id = `uxl-prof-${uxl.seq}`;
+            const xuid = `E0300000${String(uxl.seq).padStart(8, '0')}`;
+            if (req.setActive) {
+              uxl.profiles.forEach((p) => {
+                p.isActive = false;
+              });
+            }
+            const created: XboxLiveProfile = {
+              id,
+              xuid,
+              gamertag: req.gamertag.trim(),
+              motto: req.motto ?? '',
+              bio: req.bio ?? '',
+              gamerZone: req.gamerZone ?? 'recreation',
+              gamerpicPath: null,
+              avatarStyleJson: '{}',
+              avatarAssetPackDetected: true,
+              gamerscore: 0,
+              nativeGamerscore: 0,
+              hubManualGamerscore: 0,
+              reputationStars: 5,
+              subscriptionState: req.subscriptionState ?? 'local_account',
+              presenceState: req.subscriptionState === 'offline' ? 'offline' : 'online',
+              presenceActivityText: '',
+              isPrimary: Boolean(req.setPrimary || uxl.profiles.length === 0),
+              isActive: Boolean(req.setActive || uxl.profiles.length === 0),
+              nativeSyncStatus: req.provisionInXenia ? 'pending_xenia_provision' : 'hub_only',
+              nativeProfilePath: null,
+              linkedHubProfileId: 'profile-default',
+              settingsJson: '{}',
+              saveCount: 0,
+              titlesPlayedCount: 0,
+              achievementsUnlockedCount: 0,
+              createdAt: now,
+              updatedAt: now,
+            };
+            uxl.profiles.push(created);
+            return structuredClone(created) as T;
+          }
+          if (command === 'update_xbox_live_profile') {
+            const req = args?.request as UpdateXboxProfileRequest;
+            const prof = uxl.profiles.find((p) => p.id === req.profileId);
+            if (!prof) throw new Error('Perfil não encontrado');
+            prof.gamertag = req.gamertag.trim();
+            prof.motto = req.motto;
+            prof.bio = req.bio;
+            prof.gamerZone = req.gamerZone;
+            return structuredClone(prof) as T;
+          }
+          if (command === 'set_xbox_live_profile_gamerpic') {
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId);
+            if (!prof) throw new Error('Perfil não encontrado');
+            prof.gamerpicPath = String(args?.imagePath ?? '');
+            return structuredClone(prof) as T;
+          }
+          if (command === 'set_active_xbox_live_profile') {
+            const pid = String(args?.profileId ?? '');
+            uxl.profiles.forEach((p) => {
+              p.isActive = p.id === pid;
+            });
+            const prof = uxl.profiles.find((p) => p.id === pid);
+            if (!prof) throw new Error('Perfil não encontrado');
+            return structuredClone(prof) as T;
+          }
+          if (command === 'set_primary_xbox_live_profile') {
+            const pid = String(args?.profileId ?? '');
+            uxl.profiles.forEach((p) => {
+              p.isPrimary = p.id === pid;
+            });
+            const prof = uxl.profiles.find((p) => p.id === pid);
+            if (!prof) throw new Error('Perfil não encontrado');
+            return structuredClone(prof) as T;
+          }
+          if (command === 'delete_xbox_live_profile') {
+            const pid = String(args?.profileId ?? '');
+            uxl.profiles = uxl.profiles.filter((p) => p.id !== pid);
+            if (uxl.profiles.length > 0 && !uxl.profiles.some((p) => p.isActive)) {
+              const first = uxl.profiles[0];
+              if (first) first.isActive = true;
+            }
+            return undefined as T;
+          }
+          if (command === 'set_xbox_live_subscription_state') {
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId);
+            if (!prof) throw new Error('Perfil não encontrado');
+            const st = args?.state as XboxSubscriptionState;
+            prof.subscriptionState = st;
+            if (st === 'offline') prof.presenceState = 'offline';
+            else if (prof.presenceState === 'offline') prof.presenceState = 'online';
+            return structuredClone(prof) as T;
+          }
+          if (command === 'set_xbox_live_presence_state') {
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId);
+            if (!prof) throw new Error('Perfil não encontrado');
+            prof.presenceState = args?.state as XboxPresenceState;
+            prof.presenceActivityText = String(args?.activityText ?? '');
+            return structuredClone(prof) as T;
+          }
+          if (command === 'record_manual_xbox_achievement') {
+            const req = args?.request as RecordManualXboxAchievementRequest;
+            uxl.seq += 1;
+            const rec: XboxLiveAchievementRecord = {
+              id: `uxl-ach-${uxl.seq}`,
+              profileId: req.profileId,
+              titleIdHex: req.titleIdHex.toUpperCase(),
+              titleName: req.titleName,
+              achievementId: 9000 + uxl.seq,
+              name: req.name,
+              description: req.description,
+              lockedDescription: req.description,
+              gamerscore: req.gamerscore,
+              isSecret: Boolean(req.isSecret),
+              isUnlocked: true,
+              unlockedAt: now,
+              iconPath: null,
+              origin: 'local',
+              rarityLabel: 'Registro Manual do Hub',
+              updatedAt: now,
+            };
+            uxl.achievements.push(rec);
+            recomputeGs(req.profileId);
+            return structuredClone(rec) as T;
+          }
+          if (command === 'add_xbox_live_friend') {
+            const req = args?.request as AddXboxFriendRequest;
+            uxl.seq += 1;
+            const fr: XboxLiveFriendRecord = {
+              id: `uxl-fr-${uxl.seq}`,
+              ownerProfileId: req.ownerProfileId,
+              friendProfileId: null,
+              friendXuid: req.friendXuid ?? `E0300001${String(uxl.seq).padStart(8, '0')}`,
+              friendGamertag: req.friendGamertag.trim(),
+              gamerpicPath: null,
+              gamerscore: req.gamerscore ?? 0,
+              presenceState: req.presenceState ?? 'online',
+              currentActivity: req.currentActivity ?? '',
+              recentGames: [],
+              isFavorite: false,
+              notes: req.notes ?? '',
+              addedAt: now,
+            };
+            uxl.friends.push(fr);
+            return structuredClone(fr) as T;
+          }
+          if (command === 'remove_xbox_live_friend') {
+            uxl.friends = uxl.friends.filter((f) => f.id !== args?.friendId);
+            return undefined as T;
+          }
+          if (command === 'create_xbox_live_group') {
+            uxl.seq += 1;
+            const grp: XboxLiveGroupRecord = {
+              id: `uxl-grp-${uxl.seq}`,
+              ownerProfileId: String(args?.ownerProfileId ?? ''),
+              name: String(args?.name ?? ''),
+              description: String(args?.description ?? ''),
+              memberFriendIds: [],
+              createdAt: now,
+              updatedAt: now,
+            };
+            uxl.groups.push(grp);
+            return structuredClone(grp) as T;
+          }
+          if (command === 'delete_xbox_live_group') {
+            uxl.groups = uxl.groups.filter((g) => g.id !== args?.groupId);
+            return undefined as T;
+          }
+          if (command === 'set_xbox_live_group_membership') {
+            const grp = uxl.groups.find((g) => g.id === args?.groupId);
+            const fid = String(args?.friendId ?? '');
+            if (grp) {
+              if (args?.isMember) {
+                if (!grp.memberFriendIds.includes(fid)) grp.memberFriendIds.push(fid);
+              } else {
+                grp.memberFriendIds = grp.memberFriendIds.filter((id) => id !== fid);
+              }
+            }
+            return undefined as T;
+          }
+          if (command === 'send_xbox_live_message') {
+            const req = args?.request as SendXboxMessageRequest;
+            const sender = uxl.profiles.find((p) => p.id === req.senderProfileId);
+            const recipient = uxl.profiles.find((p) => p.id === req.recipientProfileId);
+            if (!sender || sender.subscriptionState !== 'virtual_gold_active') {
+              throw new Error('Ative o Gold Virtual neste perfil para enviar mensagens locais.');
+            }
+            uxl.seq += 1;
+            const msg: XboxLiveMessageRecord = {
+              id: `uxl-msg-${uxl.seq}`,
+              senderProfileId: sender.id,
+              senderGamertag: sender.gamertag,
+              recipientProfileId: recipient?.id ?? sender.id,
+              recipientGamertag: recipient?.gamertag ?? sender.gamertag,
+              subject: req.subject,
+              body: req.body,
+              messageType: req.messageType ?? 'text',
+              isRead: false,
+              sentAt: now,
+            };
+            uxl.messages.unshift(msg);
+            return structuredClone(msg) as T;
+          }
+          if (command === 'mark_xbox_live_message_read') {
+            const m = uxl.messages.find((item) => item.id === args?.messageId);
+            if (m) m.isRead = true;
+            return undefined as T;
+          }
+          if (command === 'delete_xbox_live_message') {
+            uxl.messages = uxl.messages.filter((item) => item.id !== args?.messageId);
+            return undefined as T;
+          }
+          if (command === 'create_xbox_live_session') {
+            const req = args?.request as CreateXboxSessionRequest;
+            const host = uxl.profiles.find((p) => p.id === req.hostProfileId);
+            if (!host || host.subscriptionState !== 'virtual_gold_active') {
+              throw new Error('Ative o Gold Virtual neste perfil para criar sessões locais.');
+            }
+            uxl.seq += 1;
+            const sess: XboxLiveSessionRecord = {
+              id: `uxl-sess-${uxl.seq}`,
+              hostProfileId: host.id,
+              hostGamertag: host.gamertag,
+              titleIdHex: req.titleIdHex ?? null,
+              gameTitle: req.gameTitle,
+              sessionMode: req.sessionMode,
+              status: 'open',
+              maxPlayers: req.maxPlayers ?? 4,
+              joinCode: `UXL-T${uxl.seq}`,
+              endpointHint: req.endpointHint ?? '',
+              participants: [host.gamertag],
+              notes: req.notes ?? '',
+              createdAt: now,
+              updatedAt: now,
+            };
+            uxl.sessions.unshift(sess);
+            return structuredClone(sess) as T;
+          }
+          if (command === 'join_xbox_live_session') {
+            const sess = uxl.sessions.find((s) => s.id === args?.sessionId);
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId);
+            if (sess && prof && !sess.participants.includes(prof.gamertag)) {
+              sess.participants.push(prof.gamertag);
+            }
+            return structuredClone(sess) as T;
+          }
+          if (command === 'update_xbox_live_session_status') {
+            const sess = uxl.sessions.find((s) => s.id === args?.sessionId);
+            if (sess) sess.status = args?.status as XboxSessionStatus;
+            return structuredClone(sess) as T;
+          }
+          if (command === 'backup_xbox_live_profile') {
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId) ?? uxl.profiles[0];
+            const rep: XboxLiveProfileBackupReport = {
+              profileId: prof?.id ?? 'uxl-prof-1',
+              xuid: prof?.xuid ?? 'E030000077AD8650',
+              gamertag: prof?.gamertag ?? 'SpartanPrime',
+              backupDir: 'C:\\Backups\\xbox360_profiles\\E030000077AD8650',
+              nativeFilesCopied: 2,
+              jsonExportPath: 'C:\\Backups\\xbox360_profiles\\profile_export.json',
+              createdAt: now,
+            };
+            return rep as T;
+          }
+          if (command === 'export_xbox_live_profile_json') {
+            const prof = uxl.profiles.find((p) => p.id === args?.profileId) ?? uxl.profiles[0];
+            return JSON.stringify(
+              {
+                schemaVersion: 1,
+                gamertag: prof?.gamertag ?? 'SpartanPrime',
+                xuid: prof?.xuid ?? 'E030000077AD8650',
+              },
+              null,
+              2
+            ) as T;
+          }
+          if (command === 'import_xbox_live_profile_json') {
+            const parsed = JSON.parse(String(args?.rawJson ?? '{}')) as { gamertag?: string };
+            uxl.seq += 1;
+            const imported: XboxLiveProfile = {
+              id: `uxl-prof-${uxl.seq}`,
+              xuid: `E0300009${String(uxl.seq).padStart(8, '0')}`,
+              gamertag: parsed.gamertag ? `${parsed.gamertag.slice(0, 12)}Imp` : `Imported${uxl.seq}`,
+              motto: '',
+              bio: 'Importado via JSON.',
+              gamerZone: 'recreation',
+              gamerpicPath: null,
+              avatarStyleJson: '{}',
+              avatarAssetPackDetected: false,
+              gamerscore: 0,
+              nativeGamerscore: 0,
+              hubManualGamerscore: 0,
+              reputationStars: 5,
+              subscriptionState: 'local_account',
+              presenceState: 'online',
+              presenceActivityText: '',
+              isPrimary: false,
+              isActive: false,
+              nativeSyncStatus: 'hub_only',
+              nativeProfilePath: null,
+              linkedHubProfileId: 'profile-default',
+              settingsJson: '{}',
+              saveCount: 0,
+              titlesPlayedCount: 0,
+              achievementsUnlockedCount: 0,
+              createdAt: now,
+              updatedAt: now,
+            };
+            uxl.profiles.push(imported);
+            return structuredClone(imported) as T;
+          }
+          throw new Error(`Comando Xbox Live não tratado: ${command}`);
         }
         default:
           throw new Error(`Comando não suportado no transporte de teste: ${command}`);

@@ -77,6 +77,7 @@ export interface ConsoleEnvironmentPageProps {
   onBack: () => void;
   onOpenEmulators: () => void;
   onOpenTrophies?: () => void;
+  onOpenXboxLive?: () => void;
   onOpenGame: (gameId: string) => void;
   onToggleFavorite: (gameId: string) => Promise<void>;
   onAddScanPath: (consoleSlug: string, directoryPath: string, recursive: boolean) => Promise<void>;
@@ -107,6 +108,7 @@ export function ConsoleEnvironmentPage({
   onBack,
   onOpenEmulators,
   onOpenTrophies,
+  onOpenXboxLive,
   onOpenGame,
   onToggleFavorite,
   onAddScanPath,
@@ -450,6 +452,16 @@ export function ConsoleEnvironmentPage({
               >
                 <Tv size={14} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
                 Dashboard Parcial (dash.xex)
+              </button>
+            ) : null}
+            {isXbox360 && onOpenXboxLive ? (
+              <button
+                type="button"
+                className={styles.btnSecondary}
+                disabled={busy}
+                onClick={onOpenXboxLive}
+              >
+                Universal Xbox Live
               </button>
             ) : null}
             {onSyncProfile ? (

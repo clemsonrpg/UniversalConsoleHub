@@ -18,6 +18,7 @@ export interface QuickMenuModalProps {
 const QUICK_SECTIONS: Array<{ id: HubSectionId; label: string }> = [
   { id: 'home', label: 'Início' },
   { id: 'consoles', label: 'Consoles' },
+  { id: 'xbox_live', label: 'Universal Xbox Live' },
   { id: 'library', label: 'Biblioteca' },
   { id: 'trophies', label: 'Central de Troféus' },
   { id: 'profile', label: 'Perfil Universal' },

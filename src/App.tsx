@@ -24,27 +24,38 @@ import { StatisticsPage } from './pages/StatisticsPage';
 import { ThemesPage } from './pages/ThemesPage';
 import { TrophiesPage } from './pages/TrophiesPage';
 import trophyStyles from './pages/TrophiesPage.module.css';
+import { UniversalXboxLivePage } from './pages/UniversalXboxLivePage';
 import { ThemeProvider } from './themes/ThemeProvider';
 import type {
   ActiveSessionSnapshot,
   ActivityEntryDto,
+  AddXboxFriendRequest,
   BackupFileEntry,
   ConnectedGamepadInfo,
   ConsoleEnvironmentDto,
   ConsoleProfileOverviewDto,
+  CreateXboxProfileRequest,
+  CreateXboxSessionRequest,
   DetailedTrophyRow,
   GameDetailsDto,
   GamepadActionEvent,
   HubBootstrapDto,
   InstalledThemePackage,
   NewlyUnlockedTrophy,
+  RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
   ScanProgressEvent,
+  SendXboxMessageRequest,
   StatisticsOverview,
   TrophyCenterOverviewDto,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
+  UpdateXboxProfileRequest,
   Xbox360DashboardDiagnostics,
+  XboxLiveOverviewDto,
+  XboxPresenceState,
+  XboxSessionStatus,
+  XboxSubscriptionState,
   XeniaConfigApplyReport,
 } from './types/domain';
 
@@ -92,6 +103,8 @@ export function App() {
     useState<ConsoleProfileOverviewDto | null>(null);
   const [xbox360Diagnostics, setXbox360Diagnostics] =
     useState<Xbox360DashboardDiagnostics | null>(null);
+  const [xboxLiveOverview, setXboxLiveOverview] = useState<XboxLiveOverviewDto | null>(null);
+  const [selectedXboxLiveProfileId, setSelectedXboxLiveProfileId] = useState<string | null>(null);
   const [sessionDiagnosticBanner, setSessionDiagnosticBanner] = useState<{
     consoleSlug: string;
     text: string;
@@ -176,13 +189,31 @@ export function App() {
     }
   }, [clientResolution.client]);
 
+  const refreshXboxLiveOverview = useCallback(
+    async (overrideProfileId?: string | null) => {
+      if (!clientResolution.client) return;
+      const targetId =
+        overrideProfileId !== undefined ? overrideProfileId : selectedXboxLiveProfileId;
+      try {
+        const dto = await clientResolution.client.getXboxLiveOverview(targetId);
+        setXboxLiveOverview(dto);
+        if (overrideProfileId !== undefined) {
+          setSelectedXboxLiveProfileId(overrideProfileId);
+        }
+      } catch {
+        // Ignore cleanly if legacy test transport does not register Universal Xbox Live commands
+      }
+    },
+    [clientResolution.client, selectedXboxLiveProfileId]
+  );
+
   const refreshActiveConsoleEnv = useCallback(async () => {
     if (!clientResolution.client || !selectedConsoleSlug) return;
     const [env, profile, consoleTrophies, x360Diag] = await Promise.all([
       clientResolution.client.getConsoleEnvironment(selectedConsoleSlug),
       clientResolution.client.getConsoleProfile(selectedConsoleSlug).catch(() => null),
-      selectedConsoleSlug === 'ps3'
-        ? clientResolution.client.getTrophyCenterOverview('ps3').catch(() => null)
+      selectedConsoleSlug === 'ps3' || selectedConsoleSlug === 'xbox360'
+        ? clientResolution.client.getTrophyCenterOverview(selectedConsoleSlug).catch(() => null)
         : Promise.resolve(null),
       selectedConsoleSlug === 'xbox360'
         ? clientResolution.client.getXbox360DashboardDiagnostics().catch(() => null)
@@ -214,6 +245,8 @@ export function App() {
         void refreshTrophyOverview();
       } else if (next === 'themes') {
         void refreshInstalledThemes();
+      } else if (next === 'xbox_live') {
+        void refreshXboxLiveOverview(null);
       }
       if (typeof document !== 'undefined') {
         document.documentElement.scrollTop = 0;
@@ -222,7 +255,14 @@ export function App() {
       const keepVisibleFocus = Boolean(document.querySelector('[data-gamepad-focused="true"]'));
       window.setTimeout(() => globalFocusManager.focusSectionEntry(next, keepVisibleFocus), 20);
     },
-    [section, refreshBackups, refreshStatistics, refreshTrophyOverview, refreshInstalledThemes]
+    [
+      section,
+      refreshBackups,
+      refreshStatistics,
+      refreshTrophyOverview,
+      refreshInstalledThemes,
+      refreshXboxLiveOverview,
+    ]
   );
 
   const handleCycleSection = useCallback(
@@ -261,6 +301,7 @@ export function App() {
   useEffect(() => {
     void refreshBootstrap();
     void refreshInstalledThemes();
+    void refreshXboxLiveOverview(null);
     if (clientResolution.client) {
       void clientResolution.client
         .getActiveSession()
@@ -271,7 +312,7 @@ export function App() {
         .then(setNativeGamepads)
         .catch(() => setNativeGamepads([]));
     }
-  }, [refreshBootstrap, refreshInstalledThemes, clientResolution.client]);
+  }, [refreshBootstrap, refreshInstalledThemes, refreshXboxLiveOverview, clientResolution.client]);
 
   useEffect(() => {
     if (!clientResolution.client || activeSession.phase === 'idle' || !activeSession.consoleSlug) {
@@ -352,6 +393,10 @@ export function App() {
           setRecentUnlockedToast(unlocked);
         }
       },
+      onXboxLiveUpdated: () => {
+        void refreshXboxLiveOverview();
+        void refreshBootstrap();
+      },
       onGamepadDevices: (devices) => setNativeGamepads(devices),
       onGamepadAction: (evt) => nativeActionListenerRef.current?.(evt),
       onGamepadScroll: (deltaY) => {
@@ -370,7 +415,7 @@ export function App() {
     return () => {
       cleanup?.();
     };
-  }, [refreshBootstrap, refreshActiveConsoleEnv, refreshTrophyOverview]);
+  }, [refreshBootstrap, refreshActiveConsoleEnv, refreshTrophyOverview, refreshXboxLiveOverview]);
 
   const openConsoleEnvironment = useCallback(
     async (slug: string) => {
@@ -384,8 +429,8 @@ export function App() {
         const [env, profile, consoleTrophies, x360Diag] = await Promise.all([
           clientResolution.client.getConsoleEnvironment(slug),
           clientResolution.client.getConsoleProfile(slug).catch(() => null),
-          slug === 'ps3'
-            ? clientResolution.client.getTrophyCenterOverview('ps3').catch(() => null)
+          slug === 'ps3' || slug === 'xbox360'
+            ? clientResolution.client.getTrophyCenterOverview(slug).catch(() => null)
             : Promise.resolve(null),
           slug === 'xbox360'
             ? clientResolution.client.getXbox360DashboardDiagnostics().catch(() => null)
@@ -807,6 +852,8 @@ export function App() {
         consoleProfile={consoleProfile}
         consoleTrophyOverview={consoleTrophyOverview}
         xbox360Diagnostics={xbox360Diagnostics}
+        xboxLiveOverview={xboxLiveOverview}
+        onRefreshXboxLiveOverview={refreshXboxLiveOverview}
         activeSessionConsoleProfile={activeSessionConsoleProfile}
         sessionGuideOverlayOpen={sessionGuideOverlayOpen}
         sessionDiagnosticBanner={sessionDiagnosticBanner}
@@ -880,6 +927,8 @@ interface AppThemedWorkspaceProps {
   consoleProfile: ConsoleProfileOverviewDto | null;
   consoleTrophyOverview: TrophyCenterOverviewDto | null;
   xbox360Diagnostics: Xbox360DashboardDiagnostics | null;
+  xboxLiveOverview: XboxLiveOverviewDto | null;
+  onRefreshXboxLiveOverview: (selectedProfileId?: string | null) => Promise<void>;
   activeSessionConsoleProfile: ConsoleProfileOverviewDto | null;
   sessionGuideOverlayOpen: boolean;
   sessionDiagnosticBanner: { consoleSlug: string; text: string } | null;
@@ -956,6 +1005,8 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     consoleProfile,
     consoleTrophyOverview,
     xbox360Diagnostics,
+    xboxLiveOverview,
+    onRefreshXboxLiveOverview,
     activeSessionConsoleProfile,
     sessionGuideOverlayOpen,
     sessionDiagnosticBanner,
@@ -1064,8 +1115,25 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
               : null
           }
           playerName={bootstrap.profile.displayName}
-          nativeUserName={sessionNativeUser?.displayName ?? null}
-          nativeUserAvatarPath={sessionNativeAvatarPath}
+          nativeUserName={
+            activeSession.consoleSlug === 'xbox360' && xboxLiveOverview?.activeProfile
+              ? xboxLiveOverview.activeProfile.gamertag
+              : sessionNativeUser?.displayName ?? null
+          }
+          nativeUserAvatarPath={
+            activeSession.consoleSlug === 'xbox360' && xboxLiveOverview?.activeProfile?.gamerpicPath
+              ? xboxLiveOverview.activeProfile.gamerpicPath
+              : sessionNativeAvatarPath
+          }
+          xboxLiveGamerscore={
+            activeSession.consoleSlug === 'xbox360' && xboxLiveOverview?.activeProfile
+              ? xboxLiveOverview.activeProfile.gamerscore
+              : null
+          }
+          xboxLiveGoldActive={
+            activeSession.consoleSlug === 'xbox360' &&
+            xboxLiveOverview?.activeProfile?.subscriptionState === 'virtual_gold_active'
+          }
           consoleGames={activeSessionGames}
           canBootDashboard={activeSessionCanBootDashboard}
           handoffComplete={sessionHandoffComplete}
@@ -1213,6 +1281,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             onBack={onCloseConsoleEnvironment}
             onOpenEmulators={() => onSelectSection('emulators')}
             onOpenTrophies={() => onSelectSection('trophies')}
+            onOpenXboxLive={() => onSelectSection('xbox_live')}
             onOpenGame={onOpenGame}
             onToggleFavorite={onToggleFavorite}
             onAddScanPath={onAddScanPath}
@@ -1226,6 +1295,107 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             onRecordVerification={onRecordRuntimeVerification}
             onRefreshXbox360Diagnostics={onRefreshXbox360Diagnostics}
             onApplyXeniaDashboardConfig={onApplyXeniaDashboardConfig}
+          />
+        ) : null}
+
+        {!selectedGameDetails && section === 'xbox_live' ? (
+          <UniversalXboxLivePage
+            overview={xboxLiveOverview}
+            activeSession={activeSession}
+            canLaunchXbox360={systemBootReadySlugs.has('xbox360')}
+            onRefresh={onRefreshXboxLiveOverview}
+            onSyncFromXenia={async () => {
+              const rep = await client.syncXboxLiveFromXenia();
+              await onRefreshXboxLiveOverview();
+              return rep;
+            }}
+            onLaunchXbox360={() => onLaunchConsoleSystem('xbox360')}
+            onCreateProfile={async (req: CreateXboxProfileRequest) => {
+              const created = await client.createXboxLiveProfile(req);
+              await onRefreshXboxLiveOverview(created.id);
+            }}
+            onUpdateProfile={async (req: UpdateXboxProfileRequest) => {
+              await client.updateXboxLiveProfile(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSetProfileGamerpic={async (profileId, imagePath) => {
+              await client.setXboxLiveProfileGamerpic(profileId, imagePath);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSetActiveProfile={async (profileId) => {
+              await client.setActiveXboxLiveProfile(profileId);
+              await onRefreshXboxLiveOverview(profileId);
+            }}
+            onSetPrimaryProfile={async (profileId) => {
+              await client.setPrimaryXboxLiveProfile(profileId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onDeleteProfile={async (profileId) => {
+              await client.deleteXboxLiveProfile(profileId);
+              await onRefreshXboxLiveOverview(null);
+            }}
+            onSetSubscriptionState={async (profileId, state: XboxSubscriptionState) => {
+              await client.setXboxLiveSubscriptionState(profileId, state);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSetPresenceState={async (profileId, state: XboxPresenceState, activityText) => {
+              await client.setXboxLivePresenceState(profileId, state, activityText);
+              await onRefreshXboxLiveOverview();
+            }}
+            onRecordManualAchievement={async (req: RecordManualXboxAchievementRequest) => {
+              await client.recordManualXboxAchievement(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onAddFriend={async (req: AddXboxFriendRequest) => {
+              await client.addXboxLiveFriend(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onRemoveFriend={async (ownerId, friendId) => {
+              await client.removeXboxLiveFriend(ownerId, friendId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onCreateGroup={async (ownerId, name, desc) => {
+              await client.createXboxLiveGroup(ownerId, name, desc);
+              await onRefreshXboxLiveOverview();
+            }}
+            onDeleteGroup={async (ownerId, groupId) => {
+              await client.deleteXboxLiveGroup(ownerId, groupId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSetGroupMembership={async (ownerId, groupId, friendId, isMember) => {
+              await client.setXboxLiveGroupMembership(ownerId, groupId, friendId, isMember);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSendMessage={async (req: SendXboxMessageRequest) => {
+              await client.sendXboxLiveMessage(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onMarkMessageRead={async (profileId, msgId) => {
+              await client.markXboxLiveMessageRead(profileId, msgId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onDeleteMessage={async (profileId, msgId) => {
+              await client.deleteXboxLiveMessage(profileId, msgId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onCreateSession={async (req: CreateXboxSessionRequest) => {
+              await client.createXboxLiveSession(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onJoinSession={async (sessionId, profileId) => {
+              await client.joinXboxLiveSession(sessionId, profileId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onUpdateSessionStatus={async (sessionId, status: XboxSessionStatus) => {
+              await client.updateXboxLiveSessionStatus(sessionId, status);
+              await onRefreshXboxLiveOverview();
+            }}
+            onBackupProfile={(profileId) => client.backupXboxLiveProfile(profileId)}
+            onExportProfileJson={(profileId) => client.exportXboxLiveProfileJson(profileId)}
+            onImportProfileJson={async (rawJson) => {
+              const imported = await client.importXboxLiveProfileJson(rawJson);
+              await onRefreshXboxLiveOverview(imported.id);
+            }}
           />
         ) : null}
 

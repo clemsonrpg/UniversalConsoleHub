@@ -21,6 +21,8 @@ export interface ConsoleBootCurtainProps {
   playerName?: string;
   nativeUserName?: string | null;
   nativeUserAvatarPath?: string | null;
+  xboxLiveGamerscore?: number | null;
+  xboxLiveGoldActive?: boolean;
   consoleGames?: GameRecord[];
   canBootDashboard?: boolean;
   handoffComplete: boolean;
@@ -43,6 +45,8 @@ export function ConsoleBootCurtain({
   playerName,
   nativeUserName = null,
   nativeUserAvatarPath = null,
+  xboxLiveGamerscore = null,
+  xboxLiveGoldActive = false,
   consoleGames = [],
   canBootDashboard = false,
   handoffComplete,
@@ -256,6 +260,12 @@ export function ConsoleBootCurtain({
                     <User size={13} aria-hidden="true" />
                   )}
                   <span>{displayProfileLabel}</span>
+                </span>
+              ) : null}
+              {slug === 'xbox360' && xboxLiveGamerscore !== null ? (
+                <span className={styles.statChip}>
+                  <span>{xboxLiveGamerscore}G</span>
+                  {xboxLiveGoldActive ? <span>· Gold Virtual</span> : null}
                 </span>
               ) : null}
               <span className={styles.statChip}>

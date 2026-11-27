@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 export type HubSectionId =
   | 'home'
   | 'consoles'
+  | 'xbox_live'
   | 'library'
   | 'profile'
   | 'statistics'
@@ -18,6 +19,7 @@ export const HUB_SECTIONS: HubSectionId[] = [
   'profile',
   'statistics',
   'trophies',
+  'xbox_live',
   'themes',
   'emulators',
   'settings',
