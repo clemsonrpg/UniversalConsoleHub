@@ -79,7 +79,7 @@ index c8966e1..c0cc35b 100644
  #endif
    std::unique_ptr<gpu::GraphicsSystem> gpu_implementation =
 diff --git a/src/xenia/emulator.cc b/src/xenia/emulator.cc
-index 01989d2..e5f3a57 100644
+index 01989d2..7c6a04d 100644
 --- a/src/xenia/emulator.cc
 +++ b/src/xenia/emulator.cc
 @@ -70,6 +70,7 @@
@@ -98,7 +98,38 @@ index 01989d2..e5f3a57 100644
    kernel::xboxkrnl::GuidePaintThreadStop();
    // Every guest thread - title, LLE xam, hud, the boot animation - the way a
    // title switch stops title threads. Not KernelState::TerminateTitle: its
-@@ -7999,6 +8001,17 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+@@ -2055,6 +2057,16 @@ void Emulator::on_guide_button_pressed(uint8_t user_index) {
+   // discarded - which is why no press has ever reached xam and why the UI gate
+   // [81D43C50+0xA8] has never opened. Nothing below draws, places or decides
+   // anything: it hands the press to the callback xam itself registered.
++  if (cvars::kernel_xinputd && cvars::guide_sysreq_button.empty() &&
++      cvars::guide_hud_path.empty() &&
++      kernel::xboxkrnl::GuideSysReqCallback() != 0) {
++    XELOGI("Guide button: routing host press (user {}) through kernel_xinputd "
++           "DrvXenonButtonPressed",
++           user_index);
++    kernel::xboxkrnl::GuideDeliverXenonButton(0x10000000u | (user_index & 3u),
++                                              0u, 0u);
++    return;
++  }
+   if (!cvars::guide_sysreq_button.empty()) {
+     unsigned dev = 0, cls = 0, kind = 1;
+     if (std::sscanf(cvars::guide_sysreq_button.c_str(), "%u,%u,%u", &dev, &cls,
+@@ -7991,14 +8003,26 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+               const uint32_t bits = virtual_bits(gpad);
+               const uint32_t pressed = bits & ~prev_bits;
+               prev_bits = bits;
+-              // The Guide button: same host handler the keyboard key and the
+-              // ImGui path use (it opens via the kernel callback and closes via
+-              // xam's automation button). Kept out of the held state so xam
+-              // never sees it twice.
+-              if (pressed & hid::X_INPUT_GAMEPAD_GUIDE) {
++              // The Guide button: when kernel_xinputd is active, the hardware
++              // RGC driver (xboxkrnl_xinputd.cc) already delivers the Guide
++              // button directly to xam's DrvXenonButtonPressed callback, so we
++              // do not double-fire on_guide_button_pressed here.
++              if ((pressed & hid::X_INPUT_GAMEPAD_GUIDE) &&
++                  !cvars::kernel_xinputd) {
                  XELOGI("GuideInput: pad Guide button");
                  on_guide_button_pressed(0);
                }
@@ -116,7 +147,7 @@ index 01989d2..e5f3a57 100644
                gpad.buttons = uint16_t(gpad.buttons) &
                               uint16_t(~hid::X_INPUT_GAMEPAD_GUIDE);
                push(gpad);
-@@ -8234,6 +8247,17 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+@@ -8234,6 +8258,17 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
    if (cvars::guide_game_library_cover_art) {
      InstallCoverArtHooks(kernel_state_.get());
    }
@@ -134,7 +165,7 @@ index 01989d2..e5f3a57 100644
    if (cvars::guide_trace_dash_lua) {
      // Guest hooks apply to code translated afterwards: add them before the
      // title module loads.
-@@ -10181,6 +10205,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+@@ -10181,6 +10216,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
                // Phase 1055 menus: the fix hooks on hud's xam imports (always)
                // and the call trace (guide_trace_xam_imports).
                GuideInstallXamImportTrace(hud.get());
@@ -144,6 +175,16 @@ index 01989d2..e5f3a57 100644
                auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
                // DllMain's first argument is the module's hmodule, not a
                // kernel object handle. hud keeps it and later hands it to
+@@ -11518,6 +11556,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
+     }
+   }
+   on_launch(title_id_.value(), title_name_);
++  if (cvars::uch_live_enabled) {
++    kernel::uch::NotifyTitleLoaded(this, title_id_.value(), title_name_);
++  }
+ 
+   // Plugins must be loaded after calling LaunchModule() and
+   // FinishLoadingUserModule() which will apply TUs and patching to the main
 diff --git a/src/xenia/gpu/CMakeLists.txt b/src/xenia/gpu/CMakeLists.txt
 index 8c85102..8b83b3a 100644
 --- a/src/xenia/gpu/CMakeLists.txt
@@ -207,10 +248,10 @@ index 452ae48..45c18bc 100644
  
  if(XENIA_BUILD_TESTS)
 diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
-index 16c4b0b..dfb62ec 100644
+index 16c4b0b..bdcc46b 100644
 --- a/src/xenia/kernel/kernel_flags.cc
 +++ b/src/xenia/kernel/kernel_flags.cc
-@@ -3187,3 +3187,28 @@ DEFINE_bool(kernel_oobe_force, false,
+@@ -3187,3 +3187,40 @@ DEFINE_bool(kernel_oobe_force, false,
              "later guest xconfig write persists the whole block, so point it "
              "at a scratch run folder, never the user's own (phase 1099z165).",
              "Kernel");
@@ -231,8 +272,20 @@ index 16c4b0b..dfb62ec 100644
 +              "Guide");
 +
 +DEFINE_bool(uch_live_override_signin_state, false,
-+            "Override XamUserGetSigninState to SignedInToLive(2) when "
-+            "Universal Console Hub reports online.",
++            "Override XamUserGetSigninState to SignedInToLive(2) globally "
++            "(including dash.xex) when Universal Console Hub reports online.",
++            "Guide");
++
++DEFINE_bool(uch_live_guide_online_mode, false,
++            "Experimental: report SignedInToLive(2) selectively to hud.xex "
++            "(disabled by default because retail 17559 hud.xex renders its "
++            "center tab cleanly in local mode while all online entries still "
++            "route to Universal Console Hub).",
++            "Guide");
++
++DEFINE_bool(uch_live_hook_games, true,
++            "Safely hook XAM/XOnline UI, privilege, friendship, and XHttp "
++            "exports on launched Xbox 360 games for Universal Console Hub.",
 +            "Guide");
 +
 +DEFINE_int32(uch_live_poll_interval_seconds, 6,
@@ -240,10 +293,10 @@ index 16c4b0b..dfb62ec 100644
 +             "notifications.",
 +             "Guide");
 diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
-index 7f0d4c0..2a0276f 100644
+index 7f0d4c0..6931d97 100644
 --- a/src/xenia/kernel/kernel_flags.h
 +++ b/src/xenia/kernel/kernel_flags.h
-@@ -424,5 +424,10 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+@@ -424,5 +424,12 @@ DECLARE_bool(guide_rerun_sysapp_pass);
  DECLARE_bool(guide_watch_write_early);
  DECLARE_bool(kernel_oobe_on_fresh_console);
  DECLARE_bool(kernel_oobe_force);
@@ -251,29 +304,34 @@ index 7f0d4c0..2a0276f 100644
 +DECLARE_string(uch_live_api_url);
 +DECLARE_string(uch_live_profile_xuid);
 +DECLARE_bool(uch_live_override_signin_state);
++DECLARE_bool(uch_live_guide_online_mode);
++DECLARE_bool(uch_live_hook_games);
 +DECLARE_int32(uch_live_poll_interval_seconds);
  
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..f4acc5f
+index 0000000..a3e6649
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,2516 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
 + ******************************************************************************
-+ * Bridges real Xbox 360 Metro 17559 Dashboard (`dash.xex`), Xbox Guide
-+ * (`hud.xex`), and `Xam.Community.xex` directly to Universal Console Hub's
-+ * independent local loopback server (`http://127.0.0.1:<port>`).
++ * Bridges real Xbox 360 Metro 17559 Dashboard (`dash.xex`), authentic Xbox
++ * Guide (`hud.xex`), `Xam.Community.xex`, `gamerprofile.xex`, and Xbox 360
++ * games directly to Universal Console Hub's independent local loopback server
++ * (`http://127.0.0.1:<port>`).
 + *
 + * Non-negotiable guardrails:
 + *   1. Loopback-only HTTP (`127.0.0.1` / `localhost`). NEVER contacts
 + *      Microsoft Xbox Live servers.
 + *   2. Native Xbox 360 UI only (`XNotifyQueueUI` 0x290, `XamShowMessageBoxUI`
 + *      0x2CA, `XamShowKeyboardUI` 0x2C1 via real LLE `xam.xex`).
-+ *   3. All traffic is logged with `[UCH-Live]` in xenia.log and audited in
++ *   3. Session Bearer token read solely from process-private environment
++ *      variable `UCH_LIVE_BRIDGE_TOKEN` (never CLI args, never logged).
++ *   4. All traffic is logged with `[UCH-Live]` in xenia.log and audited in
 + *      Universal Console Hub SQLite under `layer = 'xenia_process'`.
 + ******************************************************************************
 + */
@@ -284,6 +342,8 @@ index 0000000..f4acc5f
 +#include <array>
 +#include <atomic>
 +#include <chrono>
++#include <cstdint>
++#include <cstdio>
 +#include <cstring>
 +#include <mutex>
 +#include <set>
@@ -338,16 +398,23 @@ index 0000000..f4acc5f
 +constexpr uint32_t kXStatusPending = 0x00000103u;
 +constexpr uint32_t kXSubscriptionTierGold = 6u;
 +constexpr uint32_t kXNetLinkUp = 0x00000025u;  // ACTIVE | 100MBPS | FULL_DUPLEX
++constexpr uint32_t kDashboardTitleId = 0xFFFE07D1u;
 +
 +struct BridgeState {
 +  std::mutex mu;
 +  xe::Emulator* emulator = nullptr;
 +  bool hub_connected = false;
++  bool ever_connected = false;
 +  bool is_gold = false;
++  bool auth_verified = false;
 +  std::string active_xuid;
 +  std::string active_gamertag;
 +  int64_t active_gamerscore = 0;
++  std::string active_presence = "online";
++  std::string active_title_name = "Dashboard Xbox 360 (Metro 17559)";
++  uint32_t active_title_id = kDashboardTitleId;
 +  std::set<std::string> delivered_notification_ids;
++  std::set<uint64_t> cached_friend_xuids;
 +};
 +
 +BridgeState g_state;
@@ -355,11 +422,13 @@ index 0000000..f4acc5f
 +std::atomic<int> g_active_workers{0};
 +std::atomic<bool> g_bridge_started{false};
 +std::atomic<bool> g_dialog_open{false};
++std::atomic<bool> g_blade_from_hud{false};
 +std::atomic<bool> g_hud_loaded{false};
 +std::atomic<bool> g_hub_connected{false};
 +std::atomic<bool> g_is_gold{false};
 +std::atomic<bool> g_user0_signed_in{false};
 +std::atomic<bool> g_signin_toast_sent{false};
++std::atomic<bool> g_in_game{false};
 +
 +kernel::object_ref<kernel::XModule> ResolveRealXam(
 +    kernel::KernelState* ks) {
@@ -408,6 +477,41 @@ index 0000000..f4acc5f
 +  return g_state.active_xuid;
 +}
 +
++uint64_t ParseHexXuid(const std::string& hex_str) {
++  if (hex_str.empty()) return 0;
++  try {
++    return std::stoull(hex_str, nullptr, 16);
++  } catch (...) {
++    return 0;
++  }
++}
++
++std::string FormatShortTimestamp(const std::string& iso) {
++  // Converts "YYYY-MM-DDTHH:MM:SSZ" -> "DD/MM HH:MM"
++  if (iso.size() >= 16 && iso[4] == '-' && iso[7] == '-' && iso[10] == 'T') {
++    return iso.substr(8, 2) + "/" + iso.substr(5, 2) + " " + iso.substr(11, 5);
++  }
++  return iso.substr(0, 16);
++}
++
++#if XE_PLATFORM_WIN32
++// Reads the process-private loopback Bearer token from environment once.
++// Never printed to logs or passed on the command line.
++const std::wstring& GetBridgeBearerTokenW() {
++  static std::once_flag once;
++  static std::wstring token;
++  std::call_once(once, []() {
++    wchar_t buf[256] = {};
++    const DWORD len =
++        GetEnvironmentVariableW(L"UCH_LIVE_BRIDGE_TOKEN", buf, 256);
++    if (len > 0 && len < 256) {
++      token.assign(buf, len);
++    }
++  });
++  return token;
++}
++#endif
++
 +struct HttpResult {
 +  bool ok = false;
 +  uint32_t status = 0;
@@ -455,7 +559,7 @@ index 0000000..f4acc5f
 +  const std::u16string method16 = xe::to_utf16(method);
 +  const auto* wmethod = reinterpret_cast<const wchar_t*>(method16.c_str());
 +
-+  HINTERNET session = WinHttpOpen(L"UCH-Xenia-Live-Bridge/1.0",
++  HINTERNET session = WinHttpOpen(L"UCH-Xenia-Live-Bridge/2.0",
 +                                  WINHTTP_ACCESS_TYPE_NO_PROXY,
 +                                  WINHTTP_NO_PROXY_NAME,
 +                                  WINHTTP_NO_PROXY_BYPASS, 0);
@@ -470,9 +574,13 @@ index 0000000..f4acc5f
 +                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
 +                             0);
 +  }
-+  const std::wstring headers =
++  std::wstring headers =
 +      L"X-UCH-Console-Bridge: xenia-guide-hud\r\n"
 +      L"Content-Type: application/json\r\n";
++  const std::wstring& bearer = GetBridgeBearerTokenW();
++  if (!bearer.empty()) {
++    headers += L"Authorization: Bearer " + bearer + L"\r\n";
++  }
 +  const void* body_ptr =
 +      json_body.empty() ? WINHTTP_NO_REQUEST_DATA
 +                        : static_cast<const void*>(json_body.data());
@@ -585,7 +693,7 @@ index 0000000..f4acc5f
 +
 +// Invokes real xam.xex XamShowMessageBoxUI (0x2CA) on a guest XHostThread and
 +// waits for the player's Xbox 360 controller selection.
-+// Returns button index (0..N-1) or -1 if cancelled/failed.
++// Returns button index (0..N-1) or -1 if cancelled (B button) / failed.
 +int ShowNativeMessageBoxBlocking(xe::Emulator* emulator,
 +                                 const std::string& title_utf8,
 +                                 const std::string& body_utf8,
@@ -636,9 +744,11 @@ index 0000000..f4acc5f
 +
 +  int chosen = -1;
 +  uint32_t rc = 0xFFFFFFFFu;
-+  // Wait for any previous XUI modal close animation (~250-450ms) when chaining
-+  // Portal -> Friends / Marketplace / Messages blades over fast 0ms loopback.
-+  for (int attempt = 0; attempt < 8 && !g_stop.load(); ++attempt) {
++  bool dismissed_guide = false;
++  // Wait cleanly for any previous XUI modal fade-out (~250-450ms) when chaining
++  // native Xbox 360 blades over fast loopback HTTP, and automatically dismiss
++  // an active Xbox Guide (hud.xex) if it holds xam's System UI lock (0x5).
++  for (int attempt = 0; attempt < 12 && !g_stop.load(); ++attempt) {
 +    std::memset(mem->TranslateVirtual(result_ptr), 0, 16u);
 +    std::memset(mem->TranslateVirtual(ovl_ptr), 0, 0x20u);
 +    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr),
@@ -683,6 +793,15 @@ index 0000000..f4acc5f
 +    if (rc != 0x00000005u) {
 +      break;
 +    }
++    if (!dismissed_guide && g_blade_from_hud.exchange(false) &&
++        kernel::xboxkrnl::GuideSysReqCallback() != 0) {
++      dismissed_guide = true;
++      XELOGI("[UCH-Live] Active Xbox Guide holds System UI lock (0x5) -> "
++             "dismissing Guide via DrvXenonButtonPressed before opening blade");
++      kernel::xboxkrnl::GuideDeliverXenonButton(0x10000000u, 0u, 0u);
++      xe::threading::Sleep(std::chrono::milliseconds(600));
++      continue;
++    }
 +    xe::threading::Sleep(std::chrono::milliseconds(220));
 +  }
 +
@@ -690,7 +809,6 @@ index 0000000..f4acc5f
 +    chosen = static_cast<int>(
 +        xe::load_and_swap<uint32_t>(mem->TranslateVirtual(result_ptr)));
 +  } else if (rc == kXErrorIoPending) {
-+    // Poll XOVERLAPPED.InternalLow until user picks a button with controller.
 +    for (int i = 0; i < 3000 && !g_stop.load(); ++i) {
 +      const uint32_t st =
 +          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr));
@@ -753,7 +871,8 @@ index 0000000..f4acc5f
 +    return false;
 +  }
 +  uint32_t rc = 0xFFFFFFFFu;
-+  for (int attempt = 0; attempt < 8 && !g_stop.load(); ++attempt) {
++  bool dismissed_guide = false;
++  for (int attempt = 0; attempt < 10 && !g_stop.load(); ++attempt) {
 +    std::memset(mem->TranslateVirtual(buf_ptr), 0, kMaxChars * 2u);
 +    std::memset(mem->TranslateVirtual(ovl_ptr), 0, 0x20u);
 +    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr),
@@ -796,6 +915,15 @@ index 0000000..f4acc5f
 +    if (rc != 0x00000005u) {
 +      break;
 +    }
++    if (!dismissed_guide && g_blade_from_hud.exchange(false) &&
++        kernel::xboxkrnl::GuideSysReqCallback() != 0) {
++      dismissed_guide = true;
++      XELOGI("[UCH-Live] Active Xbox Guide holds System UI lock (0x5) -> "
++             "dismissing Guide via DrvXenonButtonPressed before opening keyboard");
++      kernel::xboxkrnl::GuideDeliverXenonButton(0x10000000u, 0u, 0u);
++      xe::threading::Sleep(std::chrono::milliseconds(600));
++      continue;
++    }
 +    xe::threading::Sleep(std::chrono::milliseconds(220));
 +  }
 +
@@ -828,9 +956,28 @@ index 0000000..f4acc5f
 +  return ok;
 +}
 +
-+bool RefreshBootstrapFromHub(std::string* out_welcome_toast = nullptr) {
++void RefreshFriendsCacheFromHub() {
 +  const HttpResult r =
-+      HttpRequestLocalHub("GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++      HttpRequestLocalHub("GET", "/api/v1/console/friends" + ActiveXuidQuery());
++  if (!r.ok) return;
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("friends") ||
++      !doc["friends"].IsArray()) {
++    return;
++  }
++  std::set<uint64_t> xuids;
++  for (const auto& f : doc["friends"].GetArray()) {
++    const uint64_t fx = ParseHexXuid(JsonString(f, "xuid"));
++    if (fx != 0) xuids.insert(fx);
++  }
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  g_state.cached_friend_xuids = std::move(xuids);
++}
++
++bool RefreshBootstrapFromHub(std::string* out_welcome_toast = nullptr) {
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
 +  if (!r.ok) {
 +    g_hub_connected.store(false);
 +    std::lock_guard<std::mutex> lock(g_state.mu);
@@ -846,11 +993,14 @@ index 0000000..f4acc5f
 +  {
 +    std::lock_guard<std::mutex> lock(g_state.mu);
 +    g_state.hub_connected = true;
++    g_state.ever_connected = true;
++    g_state.auth_verified = JsonBool(doc, "authVerified", false);
 +    if (doc.HasMember("profile") && doc["profile"].IsObject()) {
 +      const auto& p = doc["profile"];
 +      g_state.active_xuid = JsonString(p, "xuid");
 +      g_state.active_gamertag = JsonString(p, "gamertag");
 +      g_state.active_gamerscore = JsonInt64(p, "gamerscore");
++      g_state.active_presence = JsonString(p, "presenceState", "online");
 +      g_state.is_gold = JsonBool(p, "isGold");
 +      is_gold = g_state.is_gold;
 +    }
@@ -863,21 +1013,493 @@ index 0000000..f4acc5f
 +  return true;
 +}
 +
-+// Forward declarations for interactive console blades
++bool ShowOfflineNoticeWithReconnect(xe::Emulator* emulator,
++                                    const std::string& area_name) {
++  const std::string body = fmt::format(
++      "MODO OFFLINE — Servidor Local do Universal Console Hub desconectado.\n\n"
++      "Area: {}\n"
++      "Servidor esperado: {}\n\n"
++      "O Xbox 360, o Guide e seus jogos continuam funcionando normalmente.\n"
++      "Abra o Universal Console Hub e selecione Reconectar quando desejar.",
++      area_name, NormalizeBaseUrl());
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Universal Xbox Live - Offline", body,
++      {"Reconectar", "Fechar"});
++  if (btn == 0) {
++    if (RefreshBootstrapFromHub()) {
++      RefreshFriendsCacheFromHub();
++      QueueNativeToast(emulator, 3u, "Universal Xbox Live reconectado");
++      return true;
++    }
++    QueueNativeToast(emulator, 12u,
++                     "Servidor local do Hub ainda indisponivel");
++  }
++  return false;
++}
++
++// Forward declarations for interactive native console blades
++void RunProfileBlade(xe::Emulator* emulator);
++void RunAchievementsBlade(xe::Emulator* emulator);
 +void RunFriendsBlade(xe::Emulator* emulator);
++void RunFriendRequestsBlade(xe::Emulator* emulator);
 +void RunMessagesBlade(xe::Emulator* emulator);
++void RunComposeMessageBlade(xe::Emulator* emulator,
++                            const std::string& preset_target);
 +void RunMarketplaceBlade(xe::Emulator* emulator);
 +void RunSessionsBlade(xe::Emulator* emulator);
 +void RunHubPortalBlade(xe::Emulator* emulator);
 +
-+void RunFriendsBlade(xe::Emulator* emulator) {
-+  for (int refresh_loop = 0; refresh_loop < 8 && !g_stop.load();
-+       ++refresh_loop) {
-+    const HttpResult r =
-+        HttpRequestLocalHub("GET", "/api/v1/console/friends" + ActiveXuidQuery());
++void RunPresenceToggleFlow(xe::Emulator* emulator) {
++  std::string current_pres;
++  std::string activity;
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    current_pres = g_state.active_presence;
++    activity = g_state.active_title_name;
++  }
++  const std::string body = fmt::format(
++      "Alterar Estado de Presenca no Universal Xbox Live\n\n"
++      "Estado atual: {}\nAtividade: {}\n\n"
++      "Escolha como voce aparece para seus amigos:",
++      current_pres, activity);
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Universal Live - Presenca", body,
++      {"Online", "Ausente", "Offline"});
++  std::string next_state;
++  if (btn == 0) {
++    next_state = g_in_game.load() ? "playing" : "online";
++  } else if (btn == 1) {
++    next_state = "away";
++  } else if (btn == 2) {
++    next_state = "offline";
++  } else {
++    return;
++  }
++  const std::string payload = fmt::format(
++      "{{\"xuid\":{},\"presenceState\":{},\"activityText\":{}}}",
++      EscapeJsonString(ActiveXuidValue()), EscapeJsonString(next_state),
++      EscapeJsonString(activity));
++  const HttpResult r =
++      HttpRequestLocalHub("POST", "/api/v1/console/presence", payload);
++  if (r.ok) {
++    {
++      std::lock_guard<std::mutex> lock(g_state.mu);
++      g_state.active_presence = next_state;
++    }
++    QueueNativeToast(emulator, 1u, "Presenca atualizada: " + next_state);
++  }
++}
++
++void RunAchievementsBlade(xe::Emulator* emulator) {
++  const HttpResult r =
++      HttpRequestLocalHub("GET", "/api/v1/console/profile" + ActiveXuidQuery());
++  if (!r.ok) {
++    if (ShowOfflineNoticeWithReconnect(emulator, "Conquistas & Jogos")) {
++      RunAchievementsBlade(emulator);
++    }
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return;
++  }
++
++  std::string gt = "Jogador";
++  int64_t total_gs = 0;
++  if (doc.HasMember("profile") && doc["profile"].IsObject()) {
++    gt = JsonString(doc["profile"], "gamertag", "Jogador");
++    total_gs = JsonInt64(doc["profile"], "gamerscore");
++  }
++  int64_t emu_cnt = 0, emu_gs = 0, loc_cnt = 0, loc_gs = 0;
++  if (doc.HasMember("achievementsSummary") &&
++      doc["achievementsSummary"].IsObject()) {
++    const auto& s = doc["achievementsSummary"];
++    emu_cnt = JsonInt64(s, "emulatorUnlockedCount");
++    emu_gs = JsonInt64(s, "emulatorGamerscore");
++    loc_cnt = JsonInt64(s, "localUnlockedCount");
++    loc_gs = JsonInt64(s, "localGamerscore");
++  }
++
++  // Page 0: Recent Games; Page 1+: Achievements history (4 per page)
++  int page = 0;
++  for (int steps = 0; steps < 12 && !g_stop.load(); ++steps) {
++    std::string body;
++    if (page == 0) {
++      body = fmt::format(
++          "Perfil: {} | Gamerscore Total: {}G\n"
++          "Real Emulador (GPD): {} ({}G) | Hub Local: {} ({}G)\n\n"
++          "JOGOS RECENTES NO PERFIL:\n",
++          gt, total_gs, emu_cnt, emu_gs, loc_cnt, loc_gs);
++      if (doc.HasMember("recentTitles") && doc["recentTitles"].IsArray() &&
++          !doc["recentTitles"].GetArray().Empty()) {
++        size_t shown = 0;
++        for (const auto& t : doc["recentTitles"].GetArray()) {
++          const std::string tname = JsonString(t, "titleName", "Titulo");
++          const int64_t u = JsonInt64(t, "achievementsUnlocked");
++          const int64_t tot = JsonInt64(t, "achievementsTotal");
++          const int64_t gs = JsonInt64(t, "gamerscoreEarned");
++          const std::string orig = JsonString(t, "sourceOrigin", "emulator");
++          const char* tag = (orig == "emulator") ? "GPD" : "Local";
++          body += fmt::format("- {} [{}/{} | {}G | {}]\n", tname, u, tot, gs,
++                              tag);
++          if (++shown >= 5) break;
++        }
++      } else {
++        body += "Nenhum jogo sincronizado ainda (nenhum dado inventado).\n"
++                "Jogue pelo Xbox 360 ou sincronize seus .gpd no Hub.";
++      }
++      const int btn = ShowNativeMessageBoxBlocking(
++          emulator, "Universal Live - Jogos Recentes", body,
++          {"Ver Conquistas", "Perfil", "Fechar"});
++      if (btn == 0) {
++        page = 1;
++        continue;
++      } else if (btn == 1) {
++        RunProfileBlade(emulator);
++        return;
++      } else {
++        return;
++      }
++    } else {
++      body = fmt::format(
++          "HISTORICO DE CONQUISTAS — {} (Pagina {})\n"
++          "GPD Real: {}G | Hub Local: {}G\n\n",
++          gt, page, emu_gs, loc_gs);
++      size_t total_achs = 0;
++      if (doc.HasMember("recentAchievements") &&
++          doc["recentAchievements"].IsArray()) {
++        const auto& arr = doc["recentAchievements"].GetArray();
++        total_achs = arr.Size();
++        const size_t start = static_cast<size_t>(page - 1) * 4u;
++        if (arr.Empty() || start >= total_achs) {
++          body += "Nenhuma conquista registrada ainda.\n"
++                  "Desbloqueie conquistas jogando no Xbox 360!";
++        } else {
++          for (size_t i = start; i < total_achs && i < start + 4u; ++i) {
++            const auto& a = arr[static_cast<rapidjson::SizeType>(i)];
++            const std::string name = JsonString(a, "name", "Conquista");
++            const std::string tname = JsonString(a, "titleName");
++            const int64_t gs = JsonInt64(a, "gamerscore");
++            const bool unlocked = JsonBool(a, "isUnlocked", false);
++            const std::string orig = JsonString(a, "origin", "emulator");
++            const char* tag = (orig == "emulator") ? "GPD" : "Local";
++            body += fmt::format("{} {} ({}G) [{}] - {}\n",
++                                unlocked ? "[OK]" : "[--]", name, gs, tag,
++                                tname.substr(0, 24));
++          }
++        }
++      } else {
++        body += "Nenhuma conquista registrada ainda.";
++      }
++      const bool has_more =
++          total_achs > static_cast<size_t>(page) * 4u;
++      const int btn = ShowNativeMessageBoxBlocking(
++          emulator, "Universal Live - Conquistas", body,
++          {has_more ? "Proxima Pagina" : "Jogos Recentes", "Perfil", "Fechar"});
++      if (btn == 0) {
++        page = has_more ? (page + 1) : 0;
++        continue;
++      } else if (btn == 1) {
++        RunProfileBlade(emulator);
++        return;
++      } else {
++        return;
++      }
++    }
++  }
++}
++
++void RunProfileBlade(xe::Emulator* emulator) {
++  for (int loop = 0; loop < 6 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/profile" + ActiveXuidQuery());
 +    if (!r.ok) {
-+      QueueNativeToast(emulator, 12u,
-+                       "Universal Live: servidor do Hub indisponivel");
++      if (ShowOfflineNoticeWithReconnect(emulator, "Perfil do Jogador")) {
++        continue;
++      }
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("profile")) {
++      return;
++    }
++    const auto& p = doc["profile"];
++    const std::string gt = JsonString(p, "gamertag", "Jogador");
++    const std::string xuid = JsonString(p, "xuid");
++    const int64_t gs = JsonInt64(p, "gamerscore");
++    const int64_t native_gs = JsonInt64(p, "nativeGamerscore");
++    const int64_t local_gs = JsonInt64(p, "hubManualGamerscore");
++    const int64_t rep_stars = JsonInt64(p, "reputationStars", 5);
++    const std::string zone = JsonString(p, "gamerZone", "recreation");
++    const std::string pres = JsonString(p, "presenceState", "online");
++    const std::string act = JsonString(p, "activityText", "Dashboard Xbox 360");
++    const std::string sync = JsonString(p, "nativeSyncStatus", "hub_only");
++    const std::string avatar_sum = JsonString(p, "avatarSummary", "padrao");
++    const bool is_gold = JsonBool(p, "isGold", false);
++    const bool auth_ok = JsonBool(doc, "authVerified", false);
++    const std::string motto = JsonString(p, "motto");
++
++    size_t recent_cnt = 0;
++    if (doc.HasMember("recentTitles") && doc["recentTitles"].IsArray()) {
++      recent_cnt = doc["recentTitles"].GetArray().Size();
++    }
++
++    const std::string body = fmt::format(
++        "PERFIL REAL UNIVERSAL CONSOLE HUB ({})\n"
++        "Gamertag: {} | XUID: {}\n"
++        "Conta: {} | Sincronizacao: {}\n"
++        "Gamerscore: {}G (GPD Real: {}G | Hub Local: {}G)\n"
++        "Zona: {} | Reputacao Local: {}/5 | Jogos: {}\n"
++        "Presenca: {} — {}\n"
++        "Avatar: {}\n"
++        "{}",
++        auth_ok ? "Sessao Autenticada" : "Conectado Local", gt, xuid,
++        is_gold ? "Gold Virtual" : "Conta Local", sync, gs, native_gs,
++        local_gs, zone, rep_stars, recent_cnt, pres, act, avatar_sum,
++        motto.empty() ? "" : ("Lema: " + motto));
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Perfil", body,
++        {"Conquistas & Jogos", "Alterar Presenca", "Fechar"});
++    if (btn == 0) {
++      RunAchievementsBlade(emulator);
++      return;
++    } else if (btn == 1) {
++      RunPresenceToggleFlow(emulator);
++      continue;
++    } else {
++      return;
++    }
++  }
++}
++
++void RunComposeMessageBlade(xe::Emulator* emulator,
++                            const std::string& preset_target) {
++  std::string target = preset_target;
++  if (target.empty()) {
++    // Check real friends / Hub profiles first so controller user can pick or type.
++    const HttpResult fr = HttpRequestLocalHub(
++        "GET", "/api/v1/console/friends" + ActiveXuidQuery());
++    std::vector<std::string> candidates;
++    if (fr.ok) {
++      rapidjson::Document fdoc;
++      fdoc.Parse(fr.body.c_str(), fr.body.size());
++      if (!fdoc.HasParseError() && fdoc.IsObject()) {
++        if (fdoc.HasMember("friends") && fdoc["friends"].IsArray()) {
++          for (const auto& f : fdoc["friends"].GetArray()) {
++            const std::string gt = JsonString(f, "gamertag");
++            if (!gt.empty()) candidates.push_back(gt);
++          }
++        }
++        if (fdoc.HasMember("discoverableProfiles") &&
++            fdoc["discoverableProfiles"].IsArray()) {
++          for (const auto& p : fdoc["discoverableProfiles"].GetArray()) {
++            const std::string gt = JsonString(p, "gamertag");
++            if (!gt.empty()) candidates.push_back(gt);
++          }
++        }
++      }
++    }
++    if (!candidates.empty()) {
++      size_t idx = 0;
++      for (int step = 0; step < 10 && !g_stop.load(); ++step) {
++        const std::string pick_body = fmt::format(
++            "Destinatario ({} de {} perfis reais do Hub):\n\n"
++            "> {}\n\n"
++            "Selecione este destinatario ou digite outro Gamertag no teclado.",
++            idx + 1, candidates.size(), candidates[idx]);
++        const int pbtn = ShowNativeMessageBoxBlocking(
++            emulator, "Nova Mensagem - Destinatario", pick_body,
++            {"Escolher " + candidates[idx].substr(0, 12), "Proximo",
++             "Digitar Nome"});
++        if (pbtn == 0) {
++          target = candidates[idx];
++          break;
++        } else if (pbtn == 1) {
++          idx = (idx + 1) % candidates.size();
++          continue;
++        } else if (pbtn == 2) {
++          ShowNativeKeyboardBlocking(
++              emulator, "Gamertag do Destinatario",
++              "Digite o Gamertag de um usuario do Universal Console Hub:",
++              candidates[idx], &target);
++          break;
++        } else {
++          return;
++        }
++      }
++    } else {
++      if (!ShowNativeKeyboardBlocking(
++              emulator, "Gamertag do Destinatario",
++              "Digite o Gamertag de um perfil real do Hub:",
++              g_state.active_gamertag, &target)) {
++        return;
++      }
++    }
++  }
++  if (target.empty()) return;
++
++  std::string typed;
++  if (!ShowNativeKeyboardBlocking(
++          emulator, "Mensagem para " + target,
++          "Digite a mensagem pelo teclado virtual do Xbox 360:",
++          "Bora jogar no Xbox 360!", &typed)) {
++    return;
++  }
++  const std::string payload = fmt::format(
++      "{{\"senderXuid\":{},\"recipientGamertag\":{},\"subject\":\"Xbox 360 "
++      "Guide\",\"body\":{},\"messageType\":\"text\"}}",
++      EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target),
++      EscapeJsonString(typed));
++  const HttpResult sr =
++      HttpRequestLocalHub("POST", "/api/v1/console/messages/send", payload);
++  if (sr.ok) {
++    QueueNativeToast(emulator, 3u, "Mensagem enviada para " + target);
++  } else {
++    QueueNativeToast(emulator, 12u, "Falha ao enviar mensagem para " + target);
++  }
++}
++
++void RunFriendRequestsBlade(xe::Emulator* emulator) {
++  for (int loop = 0; loop < 10 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/friends" + ActiveXuidQuery());
++    if (!r.ok) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Solicitacoes de Amizade")) {
++        continue;
++      }
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject()) {
++      return;
++    }
++
++    const bool has_incoming = doc.HasMember("incomingRequests") &&
++                              doc["incomingRequests"].IsArray() &&
++                              !doc["incomingRequests"].GetArray().Empty();
++    const bool has_outgoing = doc.HasMember("outgoingRequests") &&
++                              doc["outgoingRequests"].IsArray() &&
++                              !doc["outgoingRequests"].GetArray().Empty();
++
++    if (has_incoming) {
++      const auto& inc = doc["incomingRequests"].GetArray()[0];
++      const std::string req_id = JsonString(inc, "id");
++      const std::string sender_gt = JsonString(inc, "senderGamertag", "Jogador");
++      const std::string msg = JsonString(inc, "message");
++      const std::string created =
++          FormatShortTimestamp(JsonString(inc, "createdAt"));
++      const std::string body = fmt::format(
++          "SOLICITACAO DE AMIZADE RECEBIDA ({} pendente(s))\n\n"
++          "De: {} ({})\n"
++          "Mensagem: {}\n\n"
++          "Aceitar adiciona amizade mutua persistente no Hub.",
++          doc["incomingRequests"].GetArray().Size(), sender_gt, created,
++          msg.empty() ? "Quer ser seu amigo no Universal Live" : msg);
++      const int btn = ShowNativeMessageBoxBlocking(
++          emulator, "Universal Live - Pedidos", body,
++          {"Aceitar", "Recusar", "Adicionar Amigo"});
++      if (btn == 0 || btn == 1) {
++        const std::string action = (btn == 0) ? "accept" : "decline";
++        const std::string payload = fmt::format(
++            "{{\"xuid\":{},\"requestId\":{},\"action\":{}}}",
++            EscapeJsonString(ActiveXuidValue()), EscapeJsonString(req_id),
++            EscapeJsonString(action));
++        const HttpResult rr = HttpRequestLocalHub(
++            "POST", "/api/v1/console/friends/respond", payload);
++        if (rr.ok) {
++          RefreshFriendsCacheFromHub();
++          QueueNativeToast(
++              emulator, 1u,
++              btn == 0 ? ("Amigo adicionado: " + sender_gt)
++                       : ("Pedido recusado: " + sender_gt));
++        }
++        continue;
++      } else if (btn != 2) {
++        return;
++      }
++    }
++
++    // Add friend / view outgoing requests
++    std::string body = "ADICIONAR AMIGO & PEDIDOS ENVIADOS\n\n";
++    if (has_outgoing) {
++      body += "Pedidos enviados aguardando resposta:\n";
++      for (const auto& out_r : doc["outgoingRequests"].GetArray()) {
++        body += fmt::format("- Para: {} ({})\n",
++                            JsonString(out_r, "recipientGamertag"),
++                            FormatShortTimestamp(JsonString(out_r, "createdAt")));
++      }
++      body += "\n";
++    }
++
++    std::string candidate_gt;
++    if (doc.HasMember("discoverableProfiles") &&
++        doc["discoverableProfiles"].IsArray() &&
++        !doc["discoverableProfiles"].GetArray().Empty()) {
++      body += "Perfis reais disponiveis no Hub:\n";
++      size_t shown = 0;
++      for (const auto& dp : doc["discoverableProfiles"].GetArray()) {
++        const std::string gt = JsonString(dp, "gamertag");
++        if (candidate_gt.empty()) candidate_gt = gt;
++        body += fmt::format("- {} ({}G | {})\n", gt,
++                            JsonInt64(dp, "gamerscore"),
++                            JsonString(dp, "presenceState", "offline"));
++        if (++shown >= 4) break;
++      }
++    } else {
++      body += "Nenhum outro perfil cadastrado ainda no Hub.\n"
++              "Crie outro perfil real no Hub para enviar pedidos de amizade.";
++    }
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Live - Adicionar Amigo", body,
++        {candidate_gt.empty() ? "Digitar Gamertag"
++                              : ("Convidar " + candidate_gt.substr(0, 11)),
++         "Digitar Gamertag", "Voltar"});
++    std::string target_gt;
++    if (btn == 0 && !candidate_gt.empty()) {
++      target_gt = candidate_gt;
++    } else if (btn == 0 || btn == 1) {
++      if (!ShowNativeKeyboardBlocking(
++              emulator, "Adicionar Amigo",
++              "Digite o Gamertag de um perfil real do Universal Console Hub:",
++              candidate_gt, &target_gt)) {
++        return;
++      }
++    } else {
++      return;
++    }
++
++    if (!target_gt.empty()) {
++      const std::string payload = fmt::format(
++          "{{\"xuid\":{},\"targetGamertag\":{},\"message\":\"Solicitacao "
++          "enviada pelo Xbox 360 Guide\"}}",
++          EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target_gt));
++      const HttpResult sr = HttpRequestLocalHub(
++          "POST", "/api/v1/console/friends/request", payload);
++      if (sr.ok) {
++        QueueNativeToast(emulator, 0u,
++                         "Solicitacao enviada para " + target_gt);
++      } else {
++        QueueNativeToast(emulator, 12u,
++                         "Perfil nao encontrado no Hub: " + target_gt);
++      }
++    }
++  }
++}
++
++void RunFriendsBlade(xe::Emulator* emulator) {
++  for (int refresh_loop = 0; refresh_loop < 10 && !g_stop.load();
++       ++refresh_loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/friends" + ActiveXuidQuery());
++    if (!r.ok) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Amigos")) {
++        continue;
++      }
 +      return;
 +    }
 +    rapidjson::Document doc;
@@ -887,144 +1509,217 @@ index 0000000..f4acc5f
 +    }
 +    const int64_t online_cnt = JsonInt64(doc, "onlineCount");
 +    const int64_t total_cnt = JsonInt64(doc, "totalCount");
-+    const int64_t req_cnt = JsonInt64(doc, "pendingRequestsCount");
-+    std::string body =
-+        fmt::format("Universal Xbox Live (Servidor Local Hub)\n"
-+                    "Amigos: {} online / {} total | Pedidos pendentes: {}\n\n",
-+                    online_cnt, total_cnt, req_cnt);
-+    std::string first_friend_gt;
++    const int64_t in_req_cnt = JsonInt64(doc, "pendingRequestsCount");
++    const int64_t out_req_cnt = JsonInt64(doc, "outgoingRequestsCount");
++
++    std::string body = fmt::format(
++        "Amigos: {} online / {} total\n"
++        "Pedidos recebidos: {} | Enviados: {}\n\n",
++        online_cnt, total_cnt, in_req_cnt, out_req_cnt);
++
++    std::vector<std::tuple<std::string, std::string, std::string, std::string,
++                           int64_t, std::string>>
++        friends_list;
 +    if (doc.HasMember("friends") && doc["friends"].IsArray()) {
 +      const auto& arr = doc["friends"].GetArray();
 +      if (arr.Empty()) {
-+        body += "Nenhum amigo cadastrado ainda neste perfil.";
++        body += "Nenhum amigo real cadastrado ainda neste perfil.\n"
++                "Use 'Pedidos & Adicionar' para adicionar usuarios reais do Hub.";
 +      } else {
 +        size_t shown = 0;
 +        for (const auto& f : arr) {
++          const std::string fid = JsonString(f, "id");
 +          const std::string gt = JsonString(f, "gamertag", "Jogador");
 +          const std::string pres = JsonString(f, "presenceState", "offline");
 +          const std::string act = JsonString(f, "currentActivity");
 +          const int64_t gs = JsonInt64(f, "gamerscore");
-+          if (first_friend_gt.empty()) {
-+            first_friend_gt = gt;
++          const std::string av = JsonString(f, "avatarSummary", "Avatar local");
++          friends_list.emplace_back(fid, gt, pres, act, gs, av);
++          if (shown < 5) {
++            body += fmt::format("- {} [{}] {}G", gt, pres, gs);
++            if (!act.empty()) body += " - " + act.substr(0, 28);
++            body += "\n";
++            ++shown;
 +          }
-+          body += fmt::format("- {} [{}] {}G", gt, pres, gs);
-+          if (!act.empty()) {
-+            body += " - " + act;
-+          }
-+          body += "\n";
-+          if (++shown >= 6) break;
 +        }
 +      }
 +    }
++
 +    const int btn = ShowNativeMessageBoxBlocking(
 +        emulator, "Universal Xbox Live - Amigos", body,
-+        {"Enviar Mensagem", "Atualizar", "Fechar"});
++        {friends_list.empty() ? "Atualizar" : "Gerenciar Amigos",
++         "Pedidos & Adicionar", "Fechar"});
 +    if (btn == 0) {
-+      std::string typed;
-+      const std::string target_gt =
-+          first_friend_gt.empty() ? "Amigo" : first_friend_gt;
-+      if (!ShowNativeKeyboardBlocking(
-+              emulator, "Nova Mensagem (" + target_gt + ")",
-+              "Digite a mensagem para enviar via Universal Xbox Live:",
-+              "Bora jogar no Xbox 360!", &typed)) {
-+        typed = "Oi! Convite enviado pelo Xbox 360 Guide.";
++      if (friends_list.empty()) {
++        continue;
 +      }
-+      const std::string payload = fmt::format(
-+          "{{\"senderXuid\":{},\"recipientGamertag\":{},\"subject\":\"Xbox "
-+          "360 Guide\",\"body\":{}}}",
-+          EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target_gt),
-+          EscapeJsonString(typed));
-+      const HttpResult send_res =
-+          HttpRequestLocalHub("POST", "/api/v1/console/messages/send", payload);
-+      if (send_res.ok) {
-+        QueueNativeToast(emulator, 3u,
-+                         "Mensagem enviada para " + target_gt);
++      // Interactive per-friend management (Message / Remove / Next)
++      size_t idx = 0;
++      for (int fstep = 0; fstep < 16 && !g_stop.load(); ++fstep) {
++        const auto& [fid, gt, pres, act, gs, av] = friends_list[idx];
++        const std::string fbody = fmt::format(
++            "Amigo {} de {}\n\n"
++            "Gamertag: {} ({}G)\n"
++            "Presenca: {}\n"
++            "Atividade / Jogo: {}\n"
++            "Avatar: {}",
++            idx + 1, friends_list.size(), gt, gs, pres,
++            act.empty() ? "Nenhuma atividade" : act, av);
++        const int fbtn = ShowNativeMessageBoxBlocking(
++            emulator, "Amigo - " + gt, fbody,
++            {"Enviar Mensagem", "Remover Amigo",
++             friends_list.size() > 1 ? "Proximo Amigo" : "Voltar"});
++        if (fbtn == 0) {
++          RunComposeMessageBlade(emulator, gt);
++          break;
++        } else if (fbtn == 1) {
++          const std::string payload = fmt::format(
++              "{{\"xuid\":{},\"friendId\":{}}}",
++              EscapeJsonString(ActiveXuidValue()), EscapeJsonString(fid));
++          const HttpResult rm = HttpRequestLocalHub(
++              "POST", "/api/v1/console/friends/remove", payload);
++          if (rm.ok) {
++            RefreshFriendsCacheFromHub();
++            QueueNativeToast(emulator, 1u, "Amigo removido: " + gt);
++          }
++          break;
++        } else if (fbtn == 2 && friends_list.size() > 1) {
++          idx = (idx + 1) % friends_list.size();
++          continue;
++        } else {
++          break;
++        }
 +      }
-+      return;
++      continue;
 +    } else if (btn == 1) {
-+      continue;  // Refresh live list from Hub!
++      RunFriendRequestsBlade(emulator);
++      continue;
 +    } else {
-+      if (btn < 0) {
-+        QueueNativeToast(
-+            emulator, 1u,
-+            fmt::format("Universal Live: {} de {} amigos online", online_cnt,
-+                        total_cnt));
-+      }
 +      return;
 +    }
 +  }
 +}
 +
 +void RunMessagesBlade(xe::Emulator* emulator) {
-+  const HttpResult r =
-+      HttpRequestLocalHub("GET", "/api/v1/console/messages" + ActiveXuidQuery());
-+  if (!r.ok) {
-+    QueueNativeToast(emulator, 12u,
-+                     "Universal Live: erro ao carregar mensagens");
-+    return;
-+  }
-+  rapidjson::Document doc;
-+  doc.Parse(r.body.c_str(), r.body.size());
-+  if (doc.HasParseError() || !doc.IsObject()) {
-+    return;
-+  }
-+  const int64_t unread = JsonInt64(doc, "unreadCount");
-+  const int64_t total = JsonInt64(doc, "totalCount");
-+  std::string body = fmt::format(
-+      "Caixa de Mensagens Universal Xbox Live ({} nao lidas / {} total)\n\n",
-+      unread, total);
-+  std::string reply_to;
-+  if (doc.HasMember("messages") && doc["messages"].IsArray()) {
-+    const auto& arr = doc["messages"].GetArray();
-+    if (arr.Empty()) {
-+      body += "Nenhuma mensagem recebida ainda.";
-+    } else {
-+      size_t shown = 0;
-+      for (const auto& m : arr) {
-+        const std::string sender = JsonString(m, "senderGamertag", "Hub");
-+        const std::string subj = JsonString(m, "subject", "Mensagem");
-+        const std::string text = JsonString(m, "body");
-+        const bool is_read = JsonBool(m, "isRead", false);
-+        if (reply_to.empty()) reply_to = sender;
-+        body += fmt::format("{} {}: {} - {}\n", is_read ? "[Lida]" : "[NOVA]",
-+                            sender, subj, text.substr(0, 64));
-+        if (++shown >= 4) break;
++  for (int loop = 0; loop < 8 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/messages" + ActiveXuidQuery());
++    if (!r.ok) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Mensagens")) {
++        continue;
++      }
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject()) {
++      return;
++    }
++    const int64_t unread = JsonInt64(doc, "unreadCount");
++    const int64_t inbox_cnt = JsonInt64(doc, "inboxCount");
++    const int64_t sent_cnt = JsonInt64(doc, "sentCount");
++
++    std::string body = fmt::format(
++        "Caixa de Entrada: {} ({} nao lidas) | Enviadas: {}\n\n", inbox_cnt,
++        unread, sent_cnt);
++
++    struct MsgItem {
++      std::string id;
++      std::string sender;
++      std::string recipient;
++      std::string subject;
++      std::string text;
++      std::string sent_at;
++      std::string direction;
++      bool is_read;
++    };
++    std::vector<MsgItem> items;
++    if (doc.HasMember("messages") && doc["messages"].IsArray()) {
++      for (const auto& m : doc["messages"].GetArray()) {
++        items.push_back(MsgItem{
++            JsonString(m, "id"),
++            JsonString(m, "senderGamertag", "Hub"),
++            JsonString(m, "recipientGamertag", "Jogador"),
++            JsonString(m, "subject", "Mensagem"),
++            JsonString(m, "body"),
++            FormatShortTimestamp(JsonString(m, "sentAt")),
++            JsonString(m, "direction", "received"),
++            JsonBool(m, "isRead", false),
++        });
 +      }
 +    }
-+  }
-+  const int btn = ShowNativeMessageBoxBlocking(
-+      emulator, "Universal Xbox Live - Mensagens", body,
-+      {"Marcar Lidas", "Responder", "Fechar"});
-+  if (btn == 0) {
-+    const std::string payload =
-+        fmt::format("{{\"xuid\":{}}}", EscapeJsonString(ActiveXuidValue()));
-+    const HttpResult mr =
-+        HttpRequestLocalHub("POST", "/api/v1/console/messages/read-all", payload);
-+    if (mr.ok) {
-+      QueueNativeToast(emulator, 3u, "Mensagens marcadas como lidas");
++
++    if (items.empty()) {
++      body += "Nenhuma mensagem na caixa de entrada ou enviadas.\n"
++              "Selecione 'Nova Mensagem' para conversar pelo controle.";
++    } else {
++      const size_t limit = std::min<size_t>(items.size(), 4u);
++      for (size_t i = 0; i < limit; ++i) {
++        const auto& m = items[i];
++        const char* tag = (m.direction == "sent")
++                              ? "[Env]"
++                              : (m.is_read ? "[Lida]" : "[NOVA]");
++        const std::string& who =
++            (m.direction == "sent") ? ("Para " + m.recipient) : m.sender;
++        body += fmt::format("{} {} ({}): {}\n", tag, who, m.sent_at,
++                            m.text.substr(0, 44));
++      }
 +    }
-+  } else if (btn == 1) {
-+    std::string typed;
-+    const std::string target = reply_to.empty() ? "UniversalHub" : reply_to;
-+    if (!ShowNativeKeyboardBlocking(emulator, "Responder para " + target,
-+                                    "Mensagem enviada direto do Xbox 360:",
-+                                    "Recebido no Xbox 360!", &typed)) {
-+      typed = "Recebido no Xbox 360 Guide!";
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Mensagens", body,
++        {items.empty() ? "Nova Mensagem" : "Ler / Conversas", "Nova Mensagem",
++         "Marcar Lidas"});
++    if (btn == 0 && !items.empty()) {
++      size_t idx = 0;
++      for (int mstep = 0; mstep < 16 && !g_stop.load(); ++mstep) {
++        const auto& m = items[idx];
++        // Mark read automatically when opened if received & unread
++        if (m.direction != "sent" && !m.is_read) {
++          const std::string rpay = fmt::format(
++              "{{\"xuid\":{},\"messageId\":{}}}",
++              EscapeJsonString(ActiveXuidValue()), EscapeJsonString(m.id));
++          HttpRequestLocalHub("POST", "/api/v1/console/messages/read", rpay);
++        }
++        const std::string mbody = fmt::format(
++            "Mensagem {} de {} | {}\n"
++            "De: {}  ->  Para: {}\n"
++            "Assunto: {}\n\n"
++            "{}",
++            idx + 1, items.size(), m.sent_at, m.sender, m.recipient, m.subject,
++            m.text);
++        const std::string reply_target =
++            (m.direction == "sent") ? m.recipient : m.sender;
++        const int mbtn = ShowNativeMessageBoxBlocking(
++            emulator, "Conversa - " + reply_target, mbody,
++            {"Responder", items.size() > 1 ? "Proxima Msg" : "Voltar",
++             "Fechar"});
++        if (mbtn == 0) {
++          RunComposeMessageBlade(emulator, reply_target);
++          break;
++        } else if (mbtn == 1 && items.size() > 1) {
++          idx = (idx + 1) % items.size();
++          continue;
++        } else {
++          break;
++        }
++      }
++      continue;
++    } else if (btn == 0 || btn == 1) {
++      RunComposeMessageBlade(emulator, "");
++      continue;
++    } else if (btn == 2) {
++      const std::string payload =
++          fmt::format("{{\"xuid\":{}}}", EscapeJsonString(ActiveXuidValue()));
++      const HttpResult mr = HttpRequestLocalHub(
++          "POST", "/api/v1/console/messages/read-all", payload);
++      if (mr.ok) {
++        QueueNativeToast(emulator, 3u, "Mensagens marcadas como lidas");
++      }
++      continue;
++    } else {
++      return;
 +    }
-+    const std::string payload = fmt::format(
-+        "{{\"senderXuid\":{},\"recipientGamertag\":{},\"subject\":\"Resposta "
-+        "Xbox 360\",\"body\":{}}}",
-+        EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target),
-+        EscapeJsonString(typed));
-+    const HttpResult sr =
-+        HttpRequestLocalHub("POST", "/api/v1/console/messages/send", payload);
-+    if (sr.ok) {
-+      QueueNativeToast(emulator, 3u, "Resposta enviada para " + target);
-+    }
-+  } else if (btn < 0) {
-+    QueueNativeToast(
-+        emulator, 3u,
-+        fmt::format("Universal Live: {} mensagem(ns) nao lida(s)", unread));
 +  }
 +}
 +
@@ -1032,8 +1727,9 @@ index 0000000..f4acc5f
 +  const HttpResult r = HttpRequestLocalHub(
 +      "GET", "/api/v1/console/marketplace" + ActiveXuidQuery());
 +  if (!r.ok) {
-+    QueueNativeToast(emulator, 12u,
-+                     "Universal Live: Marketplace do Hub indisponivel");
++    if (ShowOfflineNoticeWithReconnect(emulator, "Marketplace")) {
++      RunMarketplaceBlade(emulator);
++    }
 +    return;
 +  }
 +  rapidjson::Document doc;
@@ -1054,7 +1750,7 @@ index 0000000..f4acc5f
 +    const std::string category = JsonString(it, "category", "Catalogo");
 +    const std::string version = JsonString(it, "version", "1.0");
 +    const std::string note = JsonString(it, "xeniaCompatibilityNote");
-+    const bool acquired = JsonBool(it, "acquired", false);
++    const bool acquired = JsonBool(it, "ownedByActiveProfile", false);
 +
 +    const std::string body = fmt::format(
 +        "Item {} de {} — Universal Marketplace (Hub Local)\n\n"
@@ -1087,11 +1783,6 @@ index 0000000..f4acc5f
 +      index = (index + 1) % items.Size();
 +      continue;
 +    } else {
-+      if (btn < 0) {
-+        QueueNativeToast(
-+            emulator, 12u,
-+            fmt::format("Marketplace Universal: {} itens prontos", items.Size()));
-+      }
 +      return;
 +    }
 +  }
@@ -1102,8 +1793,9 @@ index 0000000..f4acc5f
 +    const HttpResult r =
 +        HttpRequestLocalHub("GET", "/api/v1/console/sessions");
 +    if (!r.ok) {
-+      QueueNativeToast(emulator, 12u,
-+                       "Universal Live: servico de sessoes indisponivel");
++      if (ShowOfflineNoticeWithReconnect(emulator, "Grupos e Sessoes")) {
++        continue;
++      }
 +      return;
 +    }
 +    rapidjson::Document doc;
@@ -1116,6 +1808,12 @@ index 0000000..f4acc5f
 +        "Grupos e Sessoes Locais (Universal Xbox Live)\n"
 +        "Salas abertas: {}\n\n",
 +        open_cnt);
++    std::string latest_code = "LOCAL";
++    std::string latest_title;
++    {
++      std::lock_guard<std::mutex> lock(g_state.mu);
++      latest_title = g_state.active_title_name;
++    }
 +    if (doc.HasMember("sessions") && doc["sessions"].IsArray()) {
 +      const auto& arr = doc["sessions"].GetArray();
 +      if (arr.Empty()) {
@@ -1127,6 +1825,10 @@ index 0000000..f4acc5f
 +          const std::string host = JsonString(s, "hostGamertag", "Host");
 +          const std::string code = JsonString(s, "joinCode");
 +          const std::string st = JsonString(s, "status", "open");
++          if (shown == 0 && !code.empty()) {
++            latest_code = code;
++            latest_title = title;
++          }
 +          body += fmt::format("- {} (Host: {}, Cod: {}, {})\n", title, host,
 +                              code, st);
 +          if (++shown >= 5) break;
@@ -1135,12 +1837,20 @@ index 0000000..f4acc5f
 +    }
 +    const int btn = ShowNativeMessageBoxBlocking(
 +        emulator, "Universal Xbox Live - Grupos", body,
-+        {"Criar Grupo", "Atualizar", "Fechar"});
++        {"Criar Grupo", "Convidar Amigo", "Fechar"});
 +    if (btn == 0) {
++      std::string title_now;
++      uint32_t tid_now = 0;
++      {
++        std::lock_guard<std::mutex> lock(g_state.mu);
++        title_now = g_state.active_title_name;
++        tid_now = g_state.active_title_id;
++      }
 +      const std::string payload = fmt::format(
-+          "{{\"hostXuid\":{},\"gameTitle\":\"Grupo Xbox 360 "
-+          "Live\",\"maxPlayers\":8}}",
-+          EscapeJsonString(ActiveXuidValue()));
++          "{{\"hostXuid\":{},\"titleIdHex\":\"{:08X}\",\"gameTitle\":{},"
++          "\"maxPlayers\":8}}",
++          EscapeJsonString(ActiveXuidValue()), tid_now,
++          EscapeJsonString(title_now));
 +      const HttpResult cr = HttpRequestLocalHub(
 +          "POST", "/api/v1/console/sessions/create", payload);
 +      if (cr.ok) {
@@ -1150,83 +1860,125 @@ index 0000000..f4acc5f
 +            JsonString(cdoc, "toast", "Grupo local criado no Universal Live");
 +        QueueNativeToast(emulator, 3u, toast);
 +      }
-+      return;
++      continue;
 +    } else if (btn == 1) {
++      std::string target_gt;
++      if (ShowNativeKeyboardBlocking(
++              emulator, "Convidar Amigo para Grupo",
++              "Digite o Gamertag do amigo para enviar convite:", "",
++              &target_gt)) {
++        const std::string payload = fmt::format(
++            "{{\"hostXuid\":{},\"recipientGamertag\":{},\"gameTitle\":{},"
++            "\"joinCode\":{}}}",
++            EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target_gt),
++            EscapeJsonString(latest_title), EscapeJsonString(latest_code));
++        const HttpResult ir = HttpRequestLocalHub(
++            "POST", "/api/v1/console/sessions/invite", payload);
++        if (ir.ok) {
++          QueueNativeToast(emulator, 2u, "Convite enviado para " + target_gt);
++        }
++      }
 +      continue;
 +    } else {
-+      if (btn < 0) {
-+        QueueNativeToast(
-+            emulator, 1u,
-+            fmt::format("Universal Live: {} sala(s) aberta(s)", open_cnt));
-+      }
 +      return;
 +    }
 +  }
 +}
 +
 +void RunHubPortalBlade(xe::Emulator* emulator) {
-+  const HttpResult r =
-+      HttpRequestLocalHub("GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
-+  if (!r.ok) {
-+    g_hub_connected.store(false);
-+    QueueNativeToast(emulator, 12u,
-+                     "Universal Xbox Live: inicie o servidor local do Hub");
-+    return;
-+  }
-+  rapidjson::Document doc;
-+  doc.Parse(r.body.c_str(), r.body.size());
-+  std::string welcome;
-+  std::string gt = "Jogador";
-+  std::string xuid = ActiveXuidValue();
-+  int64_t gs = 0;
-+  bool is_gold = false;
-+  int64_t friends_on = 0;
-+  int64_t unread_msgs = 0;
-+  int64_t mkt_cnt = 0;
-+  if (!doc.HasParseError() && doc.IsObject()) {
-+    g_hub_connected.store(true);
-+    if (doc.HasMember("profile") && doc["profile"].IsObject()) {
-+      gt = JsonString(doc["profile"], "gamertag", "Jogador");
-+      xuid = JsonString(doc["profile"], "xuid");
-+      gs = JsonInt64(doc["profile"], "gamerscore");
-+      is_gold = JsonBool(doc["profile"], "isGold");
-+      g_is_gold.store(is_gold);
-+      std::lock_guard<std::mutex> lock(g_state.mu);
-+      g_state.hub_connected = true;
-+      g_state.active_xuid = xuid;
-+      g_state.active_gamertag = gt;
-+      g_state.active_gamerscore = gs;
-+      g_state.is_gold = is_gold;
++  for (int loop = 0; loop < 8 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/bootstrap" + ActiveXuidQuery());
++    if (!r.ok) {
++      g_hub_connected.store(false);
++      if (ShowOfflineNoticeWithReconnect(emulator, "Universal Xbox Live")) {
++        continue;
++      }
++      return;
 +    }
-+    welcome = JsonString(doc, "welcomeToast");
-+    friends_on = JsonInt64(doc, "friendsOnlineCount");
-+    unread_msgs = JsonInt64(doc, "unreadMessagesCount");
-+    mkt_cnt = JsonInt64(doc, "marketplaceItemsCount");
-+  }
-+  const std::string body = fmt::format(
-+      "CONECTADO AO UNIVERSAL XBOX LIVE (Rede Independente Local)\n"
-+      "Servidor: {} (Zero servidores Microsoft)\n\n"
-+      "Perfil: {} ({})\n"
-+      "XUID: {} | Gamerscore: {}G\n"
-+      "Amigos online: {} | Mensagens nao lidas: {} | Catalogo: {} itens",
-+      NormalizeBaseUrl(), gt, is_gold ? "Gold Virtual" : "Conta Local", xuid,
-+      gs, friends_on, unread_msgs, mkt_cnt);
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    std::string gt = "Jogador";
++    std::string xuid = ActiveXuidValue();
++    std::string pres = "online";
++    int64_t gs = 0;
++    bool is_gold = false;
++    bool auth_ok = false;
++    int64_t friends_on = 0;
++    int64_t pending_reqs = 0;
++    int64_t unread_msgs = 0;
++    int64_t mkt_cnt = 0;
++    if (!doc.HasParseError() && doc.IsObject()) {
++      g_hub_connected.store(true);
++      auth_ok = JsonBool(doc, "authVerified", false);
++      if (doc.HasMember("profile") && doc["profile"].IsObject()) {
++        const auto& p = doc["profile"];
++        gt = JsonString(p, "gamertag", "Jogador");
++        xuid = JsonString(p, "xuid");
++        gs = JsonInt64(p, "gamerscore");
++        pres = JsonString(p, "presenceState", "online");
++        is_gold = JsonBool(p, "isGold");
++        g_is_gold.store(is_gold);
++        std::lock_guard<std::mutex> lock(g_state.mu);
++        g_state.hub_connected = true;
++        g_state.ever_connected = true;
++        g_state.auth_verified = auth_ok;
++        g_state.active_xuid = xuid;
++        g_state.active_gamertag = gt;
++        g_state.active_gamerscore = gs;
++        g_state.active_presence = pres;
++        g_state.is_gold = is_gold;
++      }
++      friends_on = JsonInt64(doc, "friendsOnlineCount");
++      pending_reqs = JsonInt64(doc, "pendingRequestsCount");
++      unread_msgs = JsonInt64(doc, "unreadMessagesCount");
++      mkt_cnt = JsonInt64(doc, "marketplaceItemsCount");
++    }
 +
-+  const int btn = ShowNativeMessageBoxBlocking(
-+      emulator, "Universal Xbox Live - Conectado", body,
-+      {"Amigos", "Marketplace", "Mensagens"});
-+  if (btn == 0) {
-+    RunFriendsBlade(emulator);
-+  } else if (btn == 1) {
-+    RunMarketplaceBlade(emulator);
-+  } else if (btn == 2) {
-+    RunMessagesBlade(emulator);
-+  } else if (btn < 0 && !welcome.empty()) {
-+    QueueNativeToast(emulator, 3u, welcome);
++    const std::string body = fmt::format(
++        "CONECTADO AO UNIVERSAL XBOX LIVE ({})\n"
++        "Servidor: {} (Zero servidores Microsoft)\n\n"
++        "Perfil: {} ({}) | Presenca: {}\n"
++        "XUID: {} | Gamerscore: {}G\n"
++        "Amigos online: {} | Pedidos: {} | Mensagens: {} | Loja: {}",
++        auth_ok ? "Autenticado" : "Rede Local", NormalizeBaseUrl(), gt,
++        is_gold ? "Gold Virtual" : "Conta Local", pres, xuid, gs, friends_on,
++        pending_reqs, unread_msgs, mkt_cnt);
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Xbox Live - Conectado", body,
++        {"Perfil & Conquistas", "Amigos & Pedidos", "Mais Opcoes"});
++    if (btn == 0) {
++      RunProfileBlade(emulator);
++      return;
++    } else if (btn == 1) {
++      RunFriendsBlade(emulator);
++      return;
++    } else if (btn == 2) {
++      const std::string body2 = fmt::format(
++          "Universal Xbox Live — Servicos do Console\n\n"
++          "Mensagens nao lidas: {}\n"
++          "Itens no Marketplace: {}\n"
++          "Presenca atual: {} ({})",
++          unread_msgs, mkt_cnt, pres, gt);
++      const int btn2 = ShowNativeMessageBoxBlocking(
++          emulator, "Universal Xbox Live - Servicos", body2,
++          {"Mensagens", "Marketplace", "Grupos & Presenca"});
++      if (btn2 == 0) {
++        RunMessagesBlade(emulator);
++      } else if (btn2 == 1) {
++        RunMarketplaceBlade(emulator);
++      } else if (btn2 == 2) {
++        RunSessionsBlade(emulator);
++      }
++      return;
++    } else {
++      return;
++    }
 +  }
 +}
 +
-+void SpawnConsoleBlade(void (*fn)(xe::Emulator*)) {
++void SpawnConsoleBlade(void (*fn)(xe::Emulator*), bool from_hud_module = false) {
 +  bool expected = false;
 +  if (!g_dialog_open.compare_exchange_strong(expected, true)) {
 +    return;
@@ -1240,10 +1992,12 @@ index 0000000..f4acc5f
 +    g_dialog_open.store(false);
 +    return;
 +  }
++  g_blade_from_hud.store(from_hud_module);
 +  std::thread([emu, fn]() {
 +    WorkerGuard wg;
 +    xe::threading::set_name("UCH-ConsoleBlade");
 +    fn(emu);
++    g_blade_from_hud.store(false);
 +    g_dialog_open.store(false);
 +  }).detach();
 +}
@@ -1255,14 +2009,19 @@ index 0000000..f4acc5f
 +enum class HookKind : uint8_t {
 +  kNone = 0,
 +  kShowFriendsUI,
++  kShowFriendRequestUI,
 +  kShowMessagesUI,
++  kShowMessageComposeUI,
 +  kShowMarketplaceUI,
 +  kShowPartyUI,
++  kShowGamerCardUI,
++  kShowAchievementsUI,
 +  kShowLivePortalUI,
 +  kGetMembershipTier,
 +  kGetMembershipTierFromXuid,
 +  kGetSubscriptionType,
 +  kCheckPrivilege,
++  kAreUsersFriends,
 +  kIsOnlineEnabled,
 +  kGetSigninState,
 +  kXNetEthernetLinkStatus,
@@ -1272,6 +2031,8 @@ index 0000000..f4acc5f
 +struct ThunkHookSlot {
 +  HookKind kind = HookKind::kNone;
 +  uint32_t real_addr = 0;
++  bool is_hud_module = false;
++  bool is_game_module = false;
 +  std::string name;
 +};
 +
@@ -1285,35 +2046,64 @@ index 0000000..f4acc5f
 +    case HookKind::kShowFriendsUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Friends",
 +             slot->name);
-+      SpawnConsoleBlade(&RunFriendsBlade);
++      SpawnConsoleBlade(&RunFriendsBlade, slot->is_hud_module);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowFriendRequestUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Friend Requests",
++             slot->name);
++      SpawnConsoleBlade(&RunFriendRequestsBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
 +    case HookKind::kShowMessagesUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Messages",
 +             slot->name);
-+      SpawnConsoleBlade(&RunMessagesBlade);
++      SpawnConsoleBlade(&RunMessagesBlade, slot->is_hud_module);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowMessageComposeUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Compose Message",
++             slot->name);
++      SpawnConsoleBlade([](xe::Emulator* e) { RunComposeMessageBlade(e, ""); },
++                        slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
 +    case HookKind::kShowMarketplaceUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Marketplace",
 +             slot->name);
-+      SpawnConsoleBlade(&RunMarketplaceBlade);
++      SpawnConsoleBlade(&RunMarketplaceBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
 +    case HookKind::kShowPartyUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Sessions",
 +             slot->name);
-+      SpawnConsoleBlade(&RunSessionsBlade);
++      SpawnConsoleBlade(&RunSessionsBlade, slot->is_hud_module);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowGamerCardUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Profile",
++             slot->name);
++      SpawnConsoleBlade(&RunProfileBlade, slot->is_hud_module);
++      ctx->r[3] = kXErrorSuccess;
++      return;
++
++    case HookKind::kShowAchievementsUI:
++      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Achievements",
++             slot->name);
++      SpawnConsoleBlade(&RunAchievementsBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
 +    case HookKind::kShowLivePortalUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Universal Live Portal",
 +             slot->name);
-+      SpawnConsoleBlade(&RunHubPortalBlade);
++      SpawnConsoleBlade(&RunHubPortalBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
@@ -1346,13 +2136,46 @@ index 0000000..f4acc5f
 +      return;
 +    }
 +
++    case HookKind::kAreUsersFriends: {
++      // XamUserAreUsersFriends(user_index, pXuids, dwXuidCount, pfResult, pOverlapped)
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t xuids_ptr = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t xuids_cnt = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t result_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[7]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (g_hub_connected.load() && user_idx == 0u && !ovl_ptr && xuids_ptr &&
++          xuids_cnt > 0 && xuids_cnt <= 32 && result_ptr && ks &&
++          ks->memory()) {
++        auto* mem = ks->memory();
++        bool all_friends = true;
++        for (uint32_t i = 0; i < xuids_cnt; ++i) {
++          const uint64_t tx = xe::load_and_swap<uint64_t>(
++              mem->TranslateVirtual(xuids_ptr + i * 8u));
++          if (!CheckAreUsersFriendsCached(tx)) {
++            all_friends = false;
++            break;
++          }
++        }
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(result_ptr),
++                                     all_friends ? 1u : 0u);
++        ctx->r[3] = kXErrorSuccess;
++      }
++      return;
++    }
++
 +    case HookKind::kIsOnlineEnabled: {
 +      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      if (cvars::uch_live_override_signin_state && g_hub_connected.load() &&
-+          user_idx == 0u && g_user0_signed_in.load()) {
++      const bool allow_online =
++          cvars::uch_live_override_signin_state ||
++          (slot->is_hud_module && cvars::uch_live_guide_online_mode);
++      if (allow_online && g_hub_connected.load() && user_idx == 0u &&
++          g_user0_signed_in.load()) {
 +        ctx->r[3] = 1u;
 +      }
 +      return;
@@ -1395,8 +2218,10 @@ index 0000000..f4acc5f
 +            }
 +          }
 +        }
-+        if (cvars::uch_live_override_signin_state && st == 1u &&
-+            g_hub_connected.load()) {
++        const bool allow_live_state =
++            cvars::uch_live_override_signin_state ||
++            (slot->is_hud_module && cvars::uch_live_guide_online_mode);
++        if (allow_live_state && st == 1u && g_hub_connected.load()) {
 +          ctx->r[3] = 2u;  // eXUserSigninState_SignedInToLive
 +        }
 +      }
@@ -1407,14 +2232,16 @@ index 0000000..f4acc5f
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
-+      if (cvars::uch_live_override_signin_state && g_hub_connected.load()) {
++      const bool allow_net =
++          cvars::uch_live_override_signin_state ||
++          (slot->is_hud_module && cvars::uch_live_guide_online_mode);
++      if (allow_net && g_hub_connected.load()) {
 +        ctx->r[3] = kXNetLinkUp;
 +      }
 +      return;
 +    }
 +
 +    case HookKind::kXHttpConnectBlockMicrosoft: {
-+      // NetDll_XHttpConnect(caller, hSession, pcszServerName, nServerPort, dwFlags)
 +      // Strictly prevents any external Microsoft Xbox Live traffic and audits
 +      // the intercepted host to Universal Console Hub's local API.
 +      const uint32_t host_ptr = static_cast<uint32_t>(ctx->r[5]);
@@ -1461,23 +2288,36 @@ index 0000000..f4acc5f
 +const auto g_trampolines =
 +    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
 +
-+HookKind ClassifyXamExport(const std::string& name) {
++HookKind ClassifyXamExport(const std::string& name, bool is_game) {
 +  if (name == "XamShowFriendsUI" || name == "XamShowFriendsUIp" ||
-+      name == "XamShowFriendRequestUI" || name == "XamShowSocialPostUI") {
++      name == "XamShowSocialPostUI") {
 +    return HookKind::kShowFriendsUI;
 +  }
++  if (name == "XamShowFriendRequestUI") {
++    return HookKind::kShowFriendRequestUI;
++  }
 +  if (name == "XamShowMessagesUI" || name == "XamShowMessagesUIEx" ||
-+      name == "XamShowMessageComposeUI" || name == "XamShowNuiMessagesUI" ||
-+      name == "XamShowQuickChatUI") {
++      name == "XamShowNuiMessagesUI" || name == "XamShowQuickChatUI") {
 +    return HookKind::kShowMessagesUI;
 +  }
-+  if (name == "XamShowMarketplaceUIEx" || name == "XamShowMarketplaceUI") {
++  if (name == "XamShowMessageComposeUI") {
++    return HookKind::kShowMessageComposeUI;
++  }
++  if (name == "XamShowMarketplaceUIEx" || name == "XamShowMarketplaceUI" ||
++      name == "XamShowMarketplaceDownloadItemsUI") {
 +    return HookKind::kShowMarketplaceUI;
 +  }
 +  if (name == "XamShowPartyUI" || name == "XamShowCommunitySessionsUI" ||
 +      name == "XamShowPartyInviteUI" || name == "XamShowBeaconsUI" ||
 +      name == "XamShowJoinSessionInProgressUI") {
 +    return HookKind::kShowPartyUI;
++  }
++  if (name == "XamShowGamerCardUI" || name == "XamShowGamerCardUIForXUID" ||
++      name == "XamShowNuiGamerCardUIForXUID") {
++    return HookKind::kShowGamerCardUI;
++  }
++  if (name == "XamShowAchievementsUI" || name == "XamShowNuiAchievementsUI") {
++    return HookKind::kShowAchievementsUI;
 +  }
 +  if (name == "XamShowLiveSignupUI" || name == "XamShowLiveUpsellUIEx" ||
 +      name == "XamShowGoldUpgradeUI") {
@@ -1495,13 +2335,16 @@ index 0000000..f4acc5f
 +  if (name == "XamUserCheckPrivilege") {
 +    return HookKind::kCheckPrivilege;
 +  }
++  if (name == "XamUserAreUsersFriends") {
++    return HookKind::kAreUsersFriends;
++  }
 +  if (name == "XamUserIsOnlineEnabled") {
 +    return HookKind::kIsOnlineEnabled;
 +  }
 +  if (name == "XamUserGetSigninState") {
 +    return HookKind::kGetSigninState;
 +  }
-+  if (name == "NetDll_XNetGetEthernetLinkStatus") {
++  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
 +    return HookKind::kXNetEthernetLinkStatus;
 +  }
 +  if (name == "NetDll_XHttpConnect") {
@@ -1510,24 +2353,79 @@ index 0000000..f4acc5f
 +  return HookKind::kNone;
 +}
 +
-+bool IsTargetSystemModule(const std::string& name) {
-+  return xe::utf8::equal_case(name, "dash") ||
-+         xe::utf8::equal_case(name, "dash.xex") ||
-+         xe::utf8::equal_case(name, "hud") ||
++bool IsHudOrProfileSystemModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "hud") ||
 +         xe::utf8::equal_case(name, "hud.xex") ||
-+         xe::utf8::equal_case(name, "Xam.Community") ||
-+         xe::utf8::equal_case(name, "Xam.Community.xex") ||
 +         xe::utf8::equal_case(name, "gamerprofile") ||
 +         xe::utf8::equal_case(name, "gamerprofile.xex");
 +}
 +
++bool IsTargetSystemModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "dash") ||
++         xe::utf8::equal_case(name, "dash.xex") ||
++         IsHudOrProfileSystemModule(name) ||
++         xe::utf8::equal_case(name, "Xam.Community") ||
++         xe::utf8::equal_case(name, "Xam.Community.xex") ||
++         xe::utf8::equal_case(name, "signin") ||
++         xe::utf8::equal_case(name, "signin.xex");
++}
++
++bool IsExcludedLowLevelSystemModule(const std::string& name) {
++  static const char* const kExcluded[] = {
++      "xam",          "xam.xex",
++      "bootanim",     "bootanim.xex",
++      "huduiskin",    "huduiskin.xex",
++      "ximecore",     "ximecore.xex",
++      "vk",           "vk.xex",
++      "updater",      "updater.xex",
++      "deviceselector", "deviceselector.xex",
++      "minimediaplayer", "minimediaplayer.xex",
++      "createprofile", "createprofile.xex",
++      "PlayReady",    "PlayReady.xex",
++      "dashnui",      "dashnui.xex",
++      "nuihud",       "nuihud.xex",
++      "Dash.Search",  "Dash.Search.xex",
++      "Xam.WordRegister", "Xam.WordRegister.xex",
++      "BiometricSetup", "BiometricSetup.xex",
++      "natalsu",      "natalsu.xex",
++      "mfgbootlauncher", "mfgbootlauncher.xex",
++      "Title.Zune",   "Title.Zune.xex",
++      "Xna_TitleLauncher", "Xna_TitleLauncher.xex",
++      "AvatarEditor", "AvatarEditor.xex",
++  };
++  for (const char* ex : kExcluded) {
++    if (xe::utf8::equal_case(name, ex)) {
++      return true;
++    }
++  }
++  if (name.rfind("XimeDic", 0) == 0 || name.rfind("ximedic", 0) == 0 ||
++      name.rfind("dash.ExtraAVCodecs", 0) == 0 ||
++      name.rfind("dash.ClosedCaption", 0) == 0 ||
++      name.rfind("dash.natal", 0) == 0 ||
++      name.rfind("Guide.", 0) == 0 || name.rfind("nomni", 0) == 0 ||
++      name.rfind("aac", 0) == 0) {
++    return true;
++  }
++  return false;
++}
++
 +}  // namespace
 +
-+void QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
++bool IsHubConnected() { return g_hub_connected.load(); }
++
++bool IsVirtualGoldActive() { return g_is_gold.load(); }
++
++bool CheckAreUsersFriendsCached(uint64_t target_xuid) {
++  if (target_xuid == 0) return false;
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  return g_state.cached_friend_xuids.count(target_xuid) > 0;
++}
++
++bool QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
 +                      const std::string& text_utf8) {
 +  if (g_stop.load() || !emulator || !emulator->kernel_state() ||
 +      text_utf8.empty()) {
-+    return;
++    return false;
 +  }
 +  auto* ks = emulator->kernel_state();
 +  auto real_xam = ResolveRealXam(ks);
@@ -1535,14 +2433,18 @@ index 0000000..f4acc5f
 +      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXNotifyQueueUI) : 0;
 +  if (!fn) {
 +    XELOGW("[UCH-Live] real xam XNotifyQueueUI (0x290) indisponivel");
-+    return;
++    return false;
 +  }
 +  const uint32_t text_ptr = AllocGuestUtf16(ks->memory(), text_utf8);
 +  if (!text_ptr) {
-+    return;
++    return false;
 +  }
++  auto done_flag = std::make_shared<std::atomic<bool>>(false);
++  auto delivered_flag = std::make_shared<std::atomic<bool>>(false);
 +  auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
-+      ks, 256 * 1024, 0, [ks, fn, text_ptr, notify_type, text_utf8]() -> int {
++      ks, 256 * 1024, 0,
++      [ks, fn, text_ptr, notify_type, text_utf8, done_flag,
++       delivered_flag]() -> int {
 +        auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
 +        const uint32_t types[] = {notify_type, 3u, 12u, 0u};
 +        const uint32_t users[] = {0xFFu, 0u};
@@ -1568,10 +2470,18 @@ index 0000000..f4acc5f
 +          }
 +          if (sent) break;
 +        }
++        delivered_flag->store(sent);
++        done_flag->store(true);
 +        return 0;
 +      }));
 +  t->set_name("UCH-Toast");
-+  t->Create();
++  if (XFAILED(t->Create())) {
++    return false;
++  }
++  for (int i = 0; i < 120 && !done_flag->load() && !g_stop.load(); ++i) {
++    xe::threading::Sleep(std::chrono::milliseconds(15));
++  }
++  return delivered_flag->load();
 +}
 +
 +void OpenHubPortal(xe::Emulator* emulator) {
@@ -1586,18 +2496,123 @@ index 0000000..f4acc5f
 +  SpawnConsoleBlade(&RunHubPortalBlade);
 +}
 +
++void OpenProfileBlade(xe::Emulator* emulator) {
++  if (!cvars::uch_live_enabled || !emulator || g_stop.load()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++  }
++  SpawnConsoleBlade(&RunProfileBlade);
++}
++
++void OpenAchievementsBlade(xe::Emulator* emulator) {
++  if (!cvars::uch_live_enabled || !emulator || g_stop.load()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++  }
++  SpawnConsoleBlade(&RunAchievementsBlade);
++}
++
++void NotifyTitleLoaded(xe::Emulator* emulator, uint32_t title_id,
++                       const std::string& title_name) {
++  if (!cvars::uch_live_enabled || !emulator || g_stop.load()) {
++    return;
++  }
++  const bool is_dash = (title_id == kDashboardTitleId || title_id == 0u);
++  g_in_game.store(!is_dash);
++  const std::string clean_title =
++      is_dash ? "Dashboard Xbox 360 (Metro 17559)"
++              : (title_name.empty() ? fmt::format("Jogo {:08X}", title_id)
++                                    : title_name);
++  const std::string next_state = is_dash ? "in_dashboard" : "playing";
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    g_state.emulator = emulator;
++    g_state.active_title_id = title_id;
++    g_state.active_title_name = clean_title;
++    g_state.active_presence = next_state;
++  }
++  XELOGI("[UCH-Live] Title loaded {:08X} '{}' -> updating Hub presence '{}'",
++         title_id, clean_title, next_state);
++  std::thread([title_id, clean_title, next_state, is_dash]() {
++    WorkerGuard wg;
++    const std::string act =
++        is_dash ? clean_title : ("Jogando " + clean_title);
++    const std::string payload = fmt::format(
++        "{{\"xuid\":{},\"presenceState\":{},\"activityText\":{},"
++        "\"titleIdHex\":\"{:08X}\",\"titleName\":{}}}",
++        EscapeJsonString(ActiveXuidValue()), EscapeJsonString(next_state),
++        EscapeJsonString(act), title_id, EscapeJsonString(clean_title));
++    HttpRequestLocalHub("POST", "/api/v1/console/presence", payload);
++  }).detach();
++}
++
++void NotifyAchievementUnlocked(xe::Emulator* emulator, uint64_t xuid,
++                               uint32_t title_id, uint32_t achievement_id,
++                               const std::string& title_name,
++                               const std::string& ach_name,
++                               const std::string& ach_desc,
++                               uint32_t gamerscore) {
++  if (!cvars::uch_live_enabled || g_stop.load()) {
++    return;
++  }
++  const std::string xuid_hex =
++      xuid ? fmt::format("{:016X}", xuid) : ActiveXuidValue();
++  const std::string safe_title =
++      title_name.empty() ? fmt::format("Titulo {:08X}", title_id) : title_name;
++  const std::string safe_name =
++      ach_name.empty() ? fmt::format("Conquista #{}", achievement_id)
++                       : ach_name;
++
++  XELOGI("[UCH-Live] Achievement unlocked in title {:08X}: '{}' ({}G)",
++         title_id, safe_name, gamerscore);
++
++  if (emulator && g_hud_loaded.load()) {
++    QueueNativeToast(
++        emulator, 27u,
++        fmt::format("Conquista desbloqueada: {} ({}G)", safe_name, gamerscore));
++  }
++
++  std::thread([xuid_hex, title_id, achievement_id, safe_title, safe_name,
++               ach_desc, gamerscore]() {
++    WorkerGuard wg;
++    const std::string payload = fmt::format(
++        "{{\"xuid\":{},\"titleIdHex\":\"{:08X}\",\"titleName\":{},"
++        "\"achievementId\":{},\"name\":{},\"description\":{},\"gamerscore\":{}}}",
++        EscapeJsonString(xuid_hex), title_id, EscapeJsonString(safe_title),
++        achievement_id, EscapeJsonString(safe_name), EscapeJsonString(ach_desc),
++        gamerscore);
++    HttpRequestLocalHub("POST", "/api/v1/console/achievements/unlock", payload);
++  }).detach();
++}
++
 +void InstallModuleXamHooks(xe::Emulator* emulator,
 +                           xe::kernel::UserModule* module) {
 +  if (!cvars::uch_live_enabled || !emulator || !module) {
 +    return;
 +  }
-+  if (!IsTargetSystemModule(module->name()) &&
-+      !IsTargetSystemModule(module->bounding_filename())) {
++  const std::string mod_name = module->name();
++  const std::string bound_name = module->bounding_filename();
++  const bool is_sys =
++      IsTargetSystemModule(mod_name) || IsTargetSystemModule(bound_name);
++  const bool is_excluded = IsExcludedLowLevelSystemModule(mod_name) ||
++                           IsExcludedLowLevelSystemModule(bound_name);
++  const bool is_game = !is_sys && !is_excluded && cvars::uch_live_hook_games &&
++                       !module->is_dll_module();
++
++  if (!is_sys && !is_game) {
 +    return;
 +  }
-+  if (xe::utf8::equal_case(module->name(), "hud") ||
-+      xe::utf8::equal_case(module->name(), "hud.xex") ||
-+      xe::utf8::equal_case(module->bounding_filename(), "hud.xex")) {
++  const bool is_hud = IsHudOrProfileSystemModule(mod_name) ||
++                      IsHudOrProfileSystemModule(bound_name);
++  if (xe::utf8::equal_case(mod_name, "hud") ||
++      xe::utf8::equal_case(mod_name, "hud.xex") ||
++      xe::utf8::equal_case(bound_name, "hud.xex")) {
 +    g_hud_loaded.store(true);
 +  }
 +  {
@@ -1620,7 +2635,7 @@ index 0000000..f4acc5f
 +      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
 +      if (!ex || !ex->name) continue;
 +      const std::string exp_name(ex->name);
-+      const HookKind kind = ClassifyXamExport(exp_name);
++      const HookKind kind = ClassifyXamExport(exp_name, is_game);
 +      if (kind == HookKind::kNone) continue;
 +
 +      const uint32_t w0 = xe::load_and_swap<uint32_t>(
@@ -1631,8 +2646,7 @@ index 0000000..f4acc5f
 +          (w1 & 0xFFFF0000u) != 0x616B0000u) {
 +        continue;
 +      }
-+      const uint32_t real_addr =
-+          ((w0 & 0xFFFFu) << 16) | (w1 & 0xFFFFu);
++      const uint32_t real_addr = ((w0 & 0xFFFFu) << 16) | (w1 & 0xFFFFu);
 +
 +      auto* sym = xm->LookupSymbol(fn.thunk_address, false);
 +      auto* gf = (sym && sym->type() == xe::cpu::Symbol::Type::kFunction)
@@ -1645,6 +2659,8 @@ index 0000000..f4acc5f
 +
 +      g_slots[slot_idx].kind = kind;
 +      g_slots[slot_idx].real_addr = real_addr;
++      g_slots[slot_idx].is_hud_module = is_hud;
++      g_slots[slot_idx].is_game_module = is_game;
 +      g_slots[slot_idx].name = exp_name;
 +
 +      if (!kernel::xboxkrnl::GuidePatchWord(fn.thunk_address, w0, 0x44000042u,
@@ -1659,8 +2675,9 @@ index 0000000..f4acc5f
 +      ++installed;
 +    }
 +  }
-+  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on module '{}': [{}]",
-+         installed, module->name(), armed_names);
++  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on {} module '{}': [{}]",
++         installed, is_game ? "game" : (is_hud ? "guide/hud" : "system"),
++         mod_name, armed_names);
 +}
 +
 +void StartBackgroundBridge(xe::Emulator* emulator) {
@@ -1681,8 +2698,9 @@ index 0000000..f4acc5f
 +  std::thread([emulator]() {
 +    WorkerGuard wg;
 +    xe::threading::set_name("UCH-LiveBridge");
-+    XELOGI("[UCH-Live] Bridge thread started (api='{}', xuid='{}')",
-+           NormalizeBaseUrl(), cvars::uch_live_profile_xuid);
++    XELOGI("[UCH-Live] Bridge thread started (api='{}', xuid='{}', guide_online={})",
++           NormalizeBaseUrl(), cvars::uch_live_profile_xuid,
++           cvars::uch_live_guide_online_mode);
 +
 +    // Wait until xam.xex finishes bootanim and loads hud.xex so we NEVER call
 +    // guest XNotifyQueueUI before xam's notification subsystem is ready.
@@ -1693,23 +2711,67 @@ index 0000000..f4acc5f
 +
 +    std::string welcome_toast;
 +    if (RefreshBootstrapFromHub(&welcome_toast)) {
++      RefreshFriendsCacheFromHub();
 +      const std::string pres_payload = fmt::format(
-+          "{{\"xuid\":{},\"presenceState\":\"online\",\"activityText\":"
++          "{{\"xuid\":{},\"presenceState\":\"in_dashboard\",\"activityText\":"
 +          "\"Dashboard Xbox 360 (Metro 17559)\"}}",
 +          EscapeJsonString(ActiveXuidValue()));
 +      HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
 +    }
 +
-+    const int interval_sec = std::clamp(cvars::uch_live_poll_interval_seconds, 3, 60);
++    const int base_interval =
++        std::clamp(cvars::uch_live_poll_interval_seconds, 3, 60);
++    int consecutive_failures = 0;
++    uint32_t tick_count = 0;
++
 +    while (!g_stop.load()) {
-+      for (int i = 0; i < interval_sec * 10 && !g_stop.load(); ++i) {
++      const int effective_interval =
++          consecutive_failures == 0
++              ? (g_in_game.load() ? std::max(base_interval, 10) : base_interval)
++              : std::min(base_interval * (consecutive_failures + 1), 18);
++      for (int i = 0; i < effective_interval * 10 && !g_stop.load(); ++i) {
 +        xe::threading::Sleep(std::chrono::milliseconds(100));
 +      }
 +      if (g_stop.load()) break;
 +
++      // Automatic session reconnection when Hub returns online after outage
++      if (!g_hub_connected.load()) {
++        if (RefreshBootstrapFromHub()) {
++          consecutive_failures = 0;
++          RefreshFriendsCacheFromHub();
++          bool was_ever = false;
++          {
++            std::lock_guard<std::mutex> lock(g_state.mu);
++            was_ever = g_state.ever_connected;
++          }
++          if (was_ever && g_user0_signed_in.load() && !g_dialog_open.load()) {
++            QueueNativeToast(emulator, 3u, "Universal Xbox Live reconectado");
++          }
++        } else {
++          ++consecutive_failures;
++          continue;
++        }
++      }
++
++      // Periodically refresh friends cache for XamUserAreUsersFriends
++      if ((++tick_count % 3u) == 0u) {
++        RefreshFriendsCacheFromHub();
++      }
++
 +      const HttpResult nr = HttpRequestLocalHub(
 +          "GET", "/api/v1/console/notifications" + ActiveXuidQuery());
-+      if (!nr.ok) continue;
++      if (!nr.ok) {
++        if (nr.status == 0) {
++          g_hub_connected.store(false);
++          ++consecutive_failures;
++        }
++        continue;
++      }
++      consecutive_failures = 0;
++
++      // Avoid interrupting active modal dialogs and wait until user 0 is
++      // signed in so XNotifyQueueUI has its notification pool initialized.
++      if (g_dialog_open.load() || !g_user0_signed_in.load()) continue;
 +
 +      rapidjson::Document doc;
 +      doc.Parse(nr.body.c_str(), nr.body.size());
@@ -1720,19 +2782,25 @@ index 0000000..f4acc5f
 +      for (const auto& n : doc["notifications"].GetArray()) {
 +        const std::string id = JsonString(n, "id");
 +        const std::string text = JsonString(n, "text");
-+        const uint32_t ntype = static_cast<uint32_t>(JsonInt64(n, "notifyType", 3));
++        const uint32_t ntype =
++            static_cast<uint32_t>(JsonInt64(n, "notifyType", 3));
 +        if (id.empty() || text.empty()) continue;
 +
-+        bool is_new = false;
++        bool already_sent = false;
 +        {
 +          std::lock_guard<std::mutex> lock(g_state.mu);
-+          is_new = g_state.delivered_notification_ids.insert(id).second;
++          already_sent = g_state.delivered_notification_ids.count(id) > 0;
 +        }
-+        if (is_new && !g_stop.load()) {
-+          QueueNativeToast(emulator, ntype, text);
-+          // Space out multiple toasts cleanly so Xbox 360 displays each one.
-+          for (int k = 0; k < 35 && !g_stop.load(); ++k) {
-+            xe::threading::Sleep(std::chrono::milliseconds(100));
++        if (!already_sent && !g_stop.load()) {
++          if (QueueNativeToast(emulator, ntype, text)) {
++            {
++              std::lock_guard<std::mutex> lock(g_state.mu);
++              g_state.delivered_notification_ids.insert(id);
++            }
++            const int pause_ticks = g_in_game.load() ? 55 : 35;
++            for (int k = 0; k < pause_ticks && !g_stop.load(); ++k) {
++              xe::threading::Sleep(std::chrono::milliseconds(100));
++            }
 +          }
 +        }
 +      }
@@ -1748,13 +2816,16 @@ index 0000000..f4acc5f
 +  }
 +  g_bridge_started.store(false);
 +  g_dialog_open.store(false);
++  g_blade_from_hud.store(false);
 +  g_hud_loaded.store(false);
 +  g_hub_connected.store(false);
 +  g_is_gold.store(false);
 +  g_user0_signed_in.store(false);
 +  g_signin_toast_sent.store(false);
++  g_in_game.store(false);
 +  std::lock_guard<std::mutex> lock(g_state.mu);
 +  g_state.emulator = nullptr;
++  g_state.cached_friend_xuids.clear();
 +}
 +
 +}  // namespace uch
@@ -1762,17 +2833,18 @@ index 0000000..f4acc5f
 +}  // namespace xe
 diff --git a/src/xenia/kernel/uch_live_bridge.h b/src/xenia/kernel/uch_live_bridge.h
 new file mode 100644
-index 0000000..8590344
+index 0000000..03f7fd0
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,79 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
 + ******************************************************************************
 + * Strictly local loopback (127.0.0.1 / localhost) integration connecting real
-+ * Xbox 360 Dashboard (dash.xex), Xbox Guide (hud.xex), and Xam.Community.xex
-+ * directly to Universal Console Hub's independent local services.
++ * Xbox 360 Dashboard (dash.xex), Xbox Guide (hud.xex), Xam.Community.xex,
++ * gamerprofile.xex, and Xbox 360 games directly to Universal Console Hub's
++ * independent local services.
 + *
 + * NEVER connects to official Microsoft Xbox Live servers.
 + ******************************************************************************
@@ -1796,30 +2868,142 @@ index 0000000..8590344
 +namespace uch {
 +
 +// Installs Universal Console Hub xam.xex import thunk hooks on a loaded Xbox
-+// 360 system module (dash.xex, hud.xex, Xam.Community.xex, gamerprofile.xex).
++// 360 system module (dash.xex, hud.xex, Xam.Community.xex, gamerprofile.xex)
++// or launched Xbox 360 game title module (when uch_live_hook_games is enabled).
 +// Preserves original LLE xam.xex entry addresses for every intercepted thunk.
 +void InstallModuleXamHooks(xe::Emulator* emulator,
 +                           xe::kernel::UserModule* module);
 +
-+// Starts the background Hub bootstrap handshake and periodic notification
-+// poller (strictly loopback-only, never contacts Microsoft).
++// Starts the background Hub bootstrap handshake, friends cache sync, and
++// periodic notification poller (strictly loopback-only, never Microsoft).
 +void StartBackgroundBridge(xe::Emulator* emulator);
++
++// Updates Hub presence and in-game notification cadence when a title boots.
++void NotifyTitleLoaded(xe::Emulator* emulator, uint32_t title_id,
++                       const std::string& title_name);
++
++// Reports a real emulator-earned achievement to Universal Console Hub and
++// queues a native Xbox 360 achievement notification toast when LLE xam is up.
++void NotifyAchievementUnlocked(xe::Emulator* emulator, uint64_t xuid,
++                               uint32_t title_id, uint32_t achievement_id,
++                               const std::string& title_name,
++                               const std::string& ach_name,
++                               const std::string& ach_desc,
++                               uint32_t gamerscore);
++
++// Lock-free / cached state queries safe to invoke from XAM HLE/LLE hot paths.
++bool IsHubConnected();
++bool IsVirtualGoldActive();
++bool CheckAreUsersFriendsCached(uint64_t target_xuid);
 +
 +// Cleanly stops all background polling and dialog workers before PowerOff /
 +// emulator shutdown so no thread touches guest memory after teardown.
 +void Shutdown();
 +
 +// Queues a native Xbox 360 system notification toast via real xam.xex
-+// XNotifyQueueUI (ordinal 0x290).
-+void QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
++// XNotifyQueueUI (ordinal 0x290). Returns true when xam accepted it (0x0).
++bool QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
 +                      const std::string& text_utf8);
 +
-+// Opens the interactive Universal Xbox Live Portal blade natively inside the
-+// Xbox 360 console via real xam.xex UI (controller-driven).
++// Opens interactive Universal Xbox Live blades natively inside Xbox 360 via
++// real xam.xex UI (100% Xbox 360 controller-driven).
 +void OpenHubPortal(xe::Emulator* emulator);
++void OpenProfileBlade(xe::Emulator* emulator);
++void OpenAchievementsBlade(xe::Emulator* emulator);
 +
 +}  // namespace uch
 +}  // namespace kernel
 +}  // namespace xe
 +
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
+diff --git a/src/xenia/kernel/xam/achievement_manager.cc b/src/xenia/kernel/xam/achievement_manager.cc
+index c489a6f..31e4c24 100644
+--- a/src/xenia/kernel/xam/achievement_manager.cc
++++ b/src/xenia/kernel/xam/achievement_manager.cc
+@@ -10,7 +10,9 @@
+ #include "xenia/kernel/xam/achievement_manager.h"
+ #include "xenia/emulator.h"
+ #include "xenia/gpu/graphics_system.h"
++#include "xenia/kernel/kernel_flags.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/uch_live_bridge.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xam/achievement_backends/gpd_achievement_backend.h"
+ #include "xenia/kernel/xam/xdbf/gpd_info.h"
+@@ -71,13 +73,25 @@ void AchievementManager::EarnAchievement(const uint64_t xuid,
+   default_achievements_backend_->EarnAchievement(xuid, title_id,
+                                                  achievement_id);
+ 
++  const auto achievement = default_achievements_backend_->GetAchievementInfo(
++      xuid, title_id, achievement_id);
++
++  if (cvars::uch_live_enabled) {
++    auto* emu = kernel_state()->emulator();
++    const std::string tname = emu ? emu->title_name() : "";
++    const std::string aname =
++        achievement ? xe::to_utf8(achievement->achievement_name) : "";
++    const std::string adesc =
++        achievement ? xe::to_utf8(achievement->unlocked_description) : "";
++    const uint32_t gs = achievement ? achievement->gamerscore : 0u;
++    kernel::uch::NotifyAchievementUnlocked(emu, xuid, title_id, achievement_id,
++                                           tname, aname, adesc, gs);
++  }
++
+   if (!cvars::show_achievement_notification) {
+     return;
+   }
+ 
+-  const auto achievement = default_achievements_backend_->GetAchievementInfo(
+-      xuid, title_id, achievement_id);
+-
+   if (!achievement) {
+     // Something went really wrong!
+     return;
+diff --git a/src/xenia/kernel/xam/xam_user.cc b/src/xenia/kernel/xam/xam_user.cc
+index 94ca0c2..185752b 100644
+--- a/src/xenia/kernel/xam/xam_user.cc
++++ b/src/xenia/kernel/xam/xam_user.cc
+@@ -11,7 +11,9 @@
+ 
+ #include "xenia/base/logging.h"
+ #include "xenia/emulator.h"
++#include "xenia/kernel/kernel_flags.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/uch_live_bridge.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xam/user_profile.h"
+ #include "xenia/kernel/xam/user_settings.h"
+@@ -425,6 +427,12 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
+     return X_ERROR_NO_SUCH_USER;
+   }
+ 
++  if (cvars::uch_live_enabled && kernel::uch::IsHubConnected() &&
++      kernel::uch::IsVirtualGoldActive()) {
++    *out_value = 1;
++    return X_ERROR_SUCCESS;
++  }
++
+   if (kernel_state()->xam_state()->GetUserProfile(user_index)->signin_state() !=
+       static_cast<uint32_t>(SignInState::SignedInToLive)) {
+     *out_value = 0;
+@@ -544,8 +552,18 @@ dword_result_t XamUserAreUsersFriends_entry(
+       const auto& user_profile =
+           kernel_state()->xam_state()->GetUserProfile(user_index);
+ 
+-      // Check if we are signed into live
+-      if (user_profile->signin_state() != 2) {
++      // Check if Universal Xbox Live Hub bridge is active
++      if (cvars::uch_live_enabled && kernel::uch::IsHubConnected() &&
++          xuids_ptr && xuids_count > 0 && xuids_count <= 32) {
++        are_friends = true;
++        for (uint32_t i = 0; i < xuids_count; ++i) {
++          if (!kernel::uch::CheckAreUsersFriendsCached(xuids_ptr[i])) {
++            are_friends = false;
++            break;
++          }
++        }
++        result = X_ERROR_SUCCESS;
++      } else if (user_profile->signin_state() != 2) {
+         result = X_ERROR_NOT_LOGGED_ON;
+       } else {
+         // No friends!

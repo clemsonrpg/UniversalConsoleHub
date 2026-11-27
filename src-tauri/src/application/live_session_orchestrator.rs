@@ -26,6 +26,8 @@ use crate::infrastructure::db::console_env_repo::{ConsoleEnvRepository, GameDeta
 use crate::infrastructure::db::console_profile_repo::ConsoleProfileRepository;
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::repositories::SqliteRepositories;
+use crate::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+use crate::infrastructure::db::xbox_live_repo::XboxLiveRepository;
 use crate::infrastructure::system::live_runner::{LiveEmulatorRunner, LiveProcessStopHandle};
 use crate::infrastructure::system::window_manager::{NoopWindowHook, WindowLifecycleHook};
 use crate::infrastructure::system::windows_gamepad::WindowsGamepadMonitor;
@@ -245,6 +247,8 @@ pub struct LiveSessionOrchestrator {
     profile_sync: ConsoleProfileSyncService,
     trophy_sync: TrophySyncService,
     xbox_live: XboxLiveService,
+    xbox_live_repo: XboxLiveRepository,
+    xbox_connected_repo: XboxConnectedRepository,
     adapters: AdapterRegistry,
     heartbeat_interval: Duration,
     runtime: Arc<Mutex<LiveSessionRuntime>>,
@@ -285,7 +289,9 @@ impl LiveSessionOrchestrator {
             session_service: SessionService::new(db.clone()),
             profile_sync: ConsoleProfileSyncService::new(db.clone(), cover_cache_dir.clone()),
             trophy_sync: TrophySyncService::new(db.clone(), cover_cache_dir.clone()),
-            xbox_live: XboxLiveService::new(db, cover_cache_dir, backup_dir),
+            xbox_live: XboxLiveService::new(db.clone(), cover_cache_dir, backup_dir),
+            xbox_live_repo: XboxLiveRepository::new(db.clone()),
+            xbox_connected_repo: XboxConnectedRepository::new(db),
             adapters,
             heartbeat_interval,
             runtime: Arc::new(Mutex::new(LiveSessionRuntime {
@@ -355,6 +361,26 @@ impl LiveSessionOrchestrator {
             let xuid_arg = format!("--uch_live_profile_xuid={xuid}");
             if !cmd.args.contains(&xuid_arg) {
                 cmd.args.push(xuid_arg);
+            }
+        }
+        // Issue a short-lived local session Bearer token (SHA-256 hashed in SQLite) and pass it
+        // ONLY through a child-process environment variable so credentials never appear in CLI args.
+        let target_profile = active_xuid
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|x| self.xbox_live_repo.get_profile_by_xuid(x).ok().flatten())
+            .or_else(|| self.xbox_live_repo.get_active_profile().ok().flatten());
+        if let Some(profile) = target_profile {
+            let raw_token = format!(
+                "uch_xl_{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if self
+                .xbox_connected_repo
+                .create_auth_session(&profile.id, &raw_token, "Xenia Guide HUD Console Bridge", 1)
+                .is_ok()
+            {
+                cmd.set_env("UCH_LIVE_BRIDGE_TOKEN", raw_token);
             }
         }
     }

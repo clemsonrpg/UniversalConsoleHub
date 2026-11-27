@@ -8,16 +8,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::domain::error::DomainError;
-use crate::domain::xbox_connected::NetworkLayerKind;
+use crate::domain::xbox_connected::{
+    DownloadStatus, MarketplaceContentType, NetworkLayerKind, XboxAvatarProfileRecord,
+};
 use crate::domain::xbox_live::{
-    XboxLiveProfile, XboxMessageType, XboxPresenceState, XboxSessionMode,
+    validate_xbox_title_id, XboxAchievementOrigin, XboxLiveProfile, XboxMessageType,
+    XboxPresenceState, XboxSessionMode,
 };
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::xbox_connected_repo::{
     build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
 };
 use crate::infrastructure::db::xbox_live_repo::{
-    CreateXboxSessionInput, SendXboxMessageInput, XboxLiveRepository,
+    CreateXboxSessionInput, SendXboxMessageInput, UpsertXboxAchievementInput, XboxLiveRepository,
 };
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
@@ -403,6 +406,55 @@ fn resolve_console_profile(
         .or_else(|| live_repo.list_profiles().ok().and_then(|v| v.into_iter().next()))
 }
 
+fn format_avatar_summary(av: &XboxAvatarProfileRecord) -> String {
+    let acc = if av.accessory == "none" {
+        String::new()
+    } else {
+        format!(", {}", av.accessory)
+    };
+    format!(
+        "{} | cabelo {} | {}{} ({})",
+        av.outfit_style, av.hair_style, av.expression, acc, av.backdrop_theme
+    )
+}
+
+/// Validates optional `Authorization: Bearer <token>` on `/api/v1/console/*` endpoints.
+/// When a Bearer header is supplied (always sent by Hub-launched Xenia via `UCH_LIVE_BRIDGE_TOKEN`),
+/// it MUST match an active, non-revoked, non-expired session in `xbox_live_auth_sessions`.
+fn verify_console_auth(
+    req: &ParsedRequest,
+    connected_repo: &XboxConnectedRepository,
+) -> Result<bool, HttpResponse> {
+    let Some(auth_hdr) = req.header("authorization") else {
+        return Ok(false);
+    };
+    let tok = auth_hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_hdr.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(token) = tok else {
+        return Err(HttpResponse::error(
+            401,
+            "Unauthorized",
+            "Header Authorization Bearer malformado",
+        ));
+    };
+    match connected_repo.verify_bearer_token(token) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Err(HttpResponse::error(
+            401,
+            "Unauthorized",
+            "Token Bearer do console inválido, revogado ou expirado",
+        )),
+        Err(err) => Err(HttpResponse::error(
+            500,
+            "Internal Server Error",
+            &err.to_string(),
+        )),
+    }
+}
+
 fn dispatch_request(
     req: &ParsedRequest,
     db: &DatabaseManager,
@@ -411,6 +463,15 @@ fn dispatch_request(
 ) -> HttpResponse {
     let live_repo = XboxLiveRepository::new(db.clone());
     let connected_repo = XboxConnectedRepository::new(db.clone());
+
+    let console_auth_verified = if req.path.starts_with("/api/v1/console/") {
+        match verify_console_auth(req, &connected_repo) {
+            Ok(verified) => verified,
+            Err(resp) => return resp,
+        }
+    } else {
+        false
+    };
 
     match (req.method.as_str(), req.path.as_str()) {
         // =====================================================================
@@ -431,6 +492,13 @@ fn dispatch_request(
                 .iter()
                 .filter(|f| f.presence_state.as_str() != "offline")
                 .count();
+            let friend_requests = connected_repo
+                .list_friend_requests(&profile.id)
+                .unwrap_or_default();
+            let pending_incoming_requests = friend_requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.recipient_profile_id == profile.id)
+                .count();
             let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
             let unread_messages = messages
                 .iter()
@@ -446,6 +514,14 @@ fn dispatch_request(
                 .list_marketplace_items(Some(&profile.id), None, None)
                 .map(|v| v.len())
                 .unwrap_or(0);
+            let avatar_summary = connected_repo
+                .get_or_default_avatar(&profile.id, profile.avatar_asset_pack_detected, None)
+                .map(|av| format_avatar_summary(&av))
+                .unwrap_or_else(|_| "padrao".to_string());
+            let titles_count = live_repo
+                .list_profile_titles(&profile.id)
+                .map(|v| v.len())
+                .unwrap_or(0);
             let is_gold = profile.subscription_state.enables_social_features();
             let tier_label = if is_gold { "Gold" } else { "Local" };
             let welcome_toast = format!(
@@ -457,26 +533,129 @@ fn dispatch_request(
                 "service": "universal-xbox-live",
                 "hubVersion": env!("CARGO_PKG_VERSION"),
                 "officialMicrosoftLive": false,
+                "authVerified": console_auth_verified,
                 "port": port,
                 "profile": {
                     "id": profile.id,
                     "xuid": profile.xuid,
                     "gamertag": profile.gamertag,
                     "gamerscore": profile.gamerscore,
+                    "nativeGamerscore": profile.native_gamerscore,
+                    "hubManualGamerscore": profile.hub_manual_gamerscore,
+                    "reputationStars": profile.reputation_stars,
                     "motto": profile.motto,
                     "bio": profile.bio,
                     "gamerZone": profile.gamer_zone,
                     "subscriptionState": profile.subscription_state,
+                    "nativeSyncStatus": profile.native_sync_status,
                     "isGold": is_gold,
                     "presenceState": profile.presence_state,
                     "activityText": profile.presence_activity_text,
+                    "avatarSummary": avatar_summary,
+                    "avatarPackDetected": profile.avatar_asset_pack_detected,
+                    "titlesPlayedCount": titles_count,
+                    "achievementsUnlockedCount": profile.achievements_unlocked_count,
                 },
                 "friendsOnlineCount": friends_online,
                 "friendsTotalCount": friends.len(),
+                "pendingRequestsCount": pending_incoming_requests,
                 "unreadMessagesCount": unread_messages,
                 "openSessionsCount": open_sessions,
                 "marketplaceItemsCount": catalog_count,
                 "welcomeToast": welcome_toast,
+            }))
+        }
+
+        ("GET", "/api/v1/console/profile") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(
+                    404,
+                    "Not Found",
+                    "nenhum perfil Universal Xbox Live disponível no Hub",
+                );
+            };
+            let avatar = connected_repo
+                .get_or_default_avatar(&profile.id, profile.avatar_asset_pack_detected, None)
+                .ok();
+            let avatar_summary = avatar
+                .as_ref()
+                .map(format_avatar_summary)
+                .unwrap_or_else(|| "padrao".to_string());
+            let titles = live_repo.list_profile_titles(&profile.id).unwrap_or_default();
+            let achievements = live_repo
+                .list_profile_achievements(&profile.id, None)
+                .unwrap_or_default();
+            let emulator_unlocked = achievements
+                .iter()
+                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Emulator)
+                .count();
+            let emulator_gs: i64 = achievements
+                .iter()
+                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Emulator)
+                .map(|a| a.gamerscore)
+                .sum();
+            let local_unlocked = achievements
+                .iter()
+                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Local)
+                .count();
+            let local_gs: i64 = achievements
+                .iter()
+                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Local)
+                .map(|a| a.gamerscore)
+                .sum();
+            let all_profiles: Vec<serde_json::Value> = live_repo
+                .list_profiles()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "xuid": p.xuid,
+                        "gamertag": p.gamertag,
+                        "gamerscore": p.gamerscore,
+                        "isActive": p.is_active,
+                        "presenceState": p.presence_state,
+                    })
+                })
+                .collect();
+            let is_gold = profile.subscription_state.enables_social_features();
+
+            HttpResponse::ok_json(&serde_json::json!({
+                "officialMicrosoftLive": false,
+                "authVerified": console_auth_verified,
+                "profile": {
+                    "id": profile.id,
+                    "xuid": profile.xuid,
+                    "gamertag": profile.gamertag,
+                    "gamerscore": profile.gamerscore,
+                    "nativeGamerscore": profile.native_gamerscore,
+                    "hubManualGamerscore": profile.hub_manual_gamerscore,
+                    "reputationStars": profile.reputation_stars,
+                    "motto": profile.motto,
+                    "bio": profile.bio,
+                    "gamerZone": profile.gamer_zone,
+                    "subscriptionState": profile.subscription_state,
+                    "nativeSyncStatus": profile.native_sync_status,
+                    "isGold": is_gold,
+                    "presenceState": profile.presence_state,
+                    "activityText": profile.presence_activity_text,
+                    "avatarSummary": avatar_summary,
+                    "avatarPackDetected": profile.avatar_asset_pack_detected,
+                    "saveCount": profile.save_count,
+                },
+                "avatar": avatar,
+                "achievementsSummary": {
+                    "emulatorUnlockedCount": emulator_unlocked,
+                    "emulatorGamerscore": emulator_gs,
+                    "localUnlockedCount": local_unlocked,
+                    "localGamerscore": local_gs,
+                    "totalUnlockedCount": emulator_unlocked + local_unlocked,
+                    "totalTrackedCount": achievements.len(),
+                },
+                "recentTitles": titles.iter().take(12).collect::<Vec<_>>(),
+                "recentAchievements": achievements.iter().take(20).collect::<Vec<_>>(),
+                "allProfiles": all_profiles,
             }))
         }
 
@@ -489,18 +668,56 @@ fn dispatch_request(
             let requests = connected_repo
                 .list_friend_requests(&profile.id)
                 .unwrap_or_default();
+            let all_profiles = live_repo.list_profiles().unwrap_or_default();
             let friends_json: Vec<serde_json::Value> = friends
                 .iter()
                 .map(|f| {
+                    let av_summary = f
+                        .friend_profile_id
+                        .as_deref()
+                        .and_then(|pid| connected_repo.get_or_default_avatar(pid, false, None).ok())
+                        .map(|av| format_avatar_summary(&av))
+                        .unwrap_or_else(|| "Avatar local".to_string());
                     serde_json::json!({
                         "id": f.id,
+                        "friendProfileId": f.friend_profile_id,
                         "xuid": f.friend_xuid,
                         "gamertag": f.friend_gamertag,
                         "gamerscore": f.gamerscore,
                         "presenceState": f.presence_state,
                         "currentActivity": f.current_activity,
+                        "avatarSummary": av_summary,
                         "isFavorite": f.is_favorite,
                         "recentGames": f.recent_games,
+                    })
+                })
+                .collect();
+            let incoming_requests: Vec<serde_json::Value> = requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.recipient_profile_id == profile.id)
+                .map(|r| serde_json::to_value(r).unwrap_or_default())
+                .collect();
+            let outgoing_requests: Vec<serde_json::Value> = requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.sender_profile_id == profile.id)
+                .map(|r| serde_json::to_value(r).unwrap_or_default())
+                .collect();
+            let friend_xuids: std::collections::HashSet<String> = friends
+                .iter()
+                .map(|f| f.friend_xuid.to_ascii_uppercase())
+                .collect();
+            let discoverable_profiles: Vec<serde_json::Value> = all_profiles
+                .iter()
+                .filter(|p| {
+                    p.id != profile.id && !friend_xuids.contains(&p.xuid.to_ascii_uppercase())
+                })
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "xuid": p.xuid,
+                        "gamertag": p.gamertag,
+                        "gamerscore": p.gamerscore,
+                        "presenceState": p.presence_state,
                     })
                 })
                 .collect();
@@ -513,9 +730,180 @@ fn dispatch_request(
                 "gamertag": profile.gamertag,
                 "onlineCount": online_count,
                 "totalCount": friends.len(),
-                "pendingRequestsCount": requests.iter().filter(|r| r.status == "pending").count(),
+                "pendingRequestsCount": incoming_requests.len(),
+                "outgoingRequestsCount": outgoing_requests.len(),
                 "friends": friends_json,
+                "incomingRequests": incoming_requests,
+                "outgoingRequests": outgoing_requests,
                 "requests": requests,
+                "discoverableProfiles": discoverable_profiles,
+            }))
+        }
+
+        ("POST", "/api/v1/console/friends/request") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para pedido de amizade");
+            };
+            let sender_xuid = payload
+                .get("xuid")
+                .or_else(|| payload.get("senderXuid"))
+                .and_then(|v| v.as_str());
+            let Some(sender) = resolve_console_profile(&live_repo, sender_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil remetente não encontrado");
+            };
+            let target_raw = payload
+                .get("targetGamertag")
+                .or_else(|| payload.get("targetXuid"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(target_key) = target_raw else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "informe targetGamertag ou targetXuid",
+                );
+            };
+            let message = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Pedido de amizade via Xbox 360 Guide");
+            if message.len() > 280 {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "mensagem do pedido de amizade excede 280 caracteres",
+                );
+            }
+            let profiles = live_repo.list_profiles().unwrap_or_default();
+            let Some(target) = profiles.iter().find(|p| {
+                p.gamertag.eq_ignore_ascii_case(target_key)
+                    || p.xuid.eq_ignore_ascii_case(target_key)
+                    || p.id == target_key
+            }) else {
+                return HttpResponse::error(
+                    404,
+                    "Not Found",
+                    &format!("perfil '{target_key}' não encontrado no Universal Console Hub"),
+                );
+            };
+            match connected_repo.send_friend_request(&sender.id, &target.id, message) {
+                Ok(req_rec) => HttpResponse::json(
+                    201,
+                    "Created",
+                    &serde_json::json!({
+                        "ok": true,
+                        "request": req_rec,
+                        "toast": format!("Solicitacao enviada para {}", target.gamertag),
+                    }),
+                ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/friends/respond") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para resposta de amizade");
+            };
+            let actor_xuid = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(actor) = resolve_console_profile(&live_repo, actor_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let Some(request_id) = payload
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "requestId obrigatório");
+            };
+            let action = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("accept");
+            match connected_repo.respond_friend_request(request_id, &actor.id, action) {
+                Ok(updated) => {
+                    let toast = match updated.status.as_str() {
+                        "accepted" => format!("Amigo adicionado: {}", updated.sender_gamertag),
+                        "declined" => format!("Solicitacao recusada: {}", updated.sender_gamertag),
+                        _ => format!("Solicitacao cancelada ({})", updated.recipient_gamertag),
+                    };
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "request": updated,
+                        "toast": toast,
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/friends/remove") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para remoção de amigo");
+            };
+            let owner_xuid = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(owner) = resolve_console_profile(&live_repo, owner_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let friend_id_opt = payload
+                .get("friendId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let friend_gt_opt = payload
+                .get("friendGamertag")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let friends = live_repo.list_friends(&owner.id).unwrap_or_default();
+            let Some(target_friend) = friends.into_iter().find(|f| {
+                friend_id_opt.is_some_and(|id| f.id == id)
+                    || friend_gt_opt.is_some_and(|gt| f.friend_gamertag.eq_ignore_ascii_case(gt))
+            }) else {
+                return HttpResponse::error(404, "Not Found", "amigo não encontrado na lista");
+            };
+            match live_repo.remove_friend(&owner.id, &target_friend.id) {
+                Ok(()) => {
+                    // Keep mutual friendship symmetric if the friend is another local Hub profile.
+                    if let Some(other_pid) = target_friend.friend_profile_id.as_deref() {
+                        if let Ok(other_friends) = live_repo.list_friends(other_pid) {
+                            if let Some(rev) = other_friends.into_iter().find(|rf| {
+                                rf.friend_profile_id.as_deref() == Some(owner.id.as_str())
+                                    || rf.friend_xuid.eq_ignore_ascii_case(&owner.xuid)
+                            }) {
+                                let _ = live_repo.remove_friend(other_pid, &rev.id);
+                            }
+                        }
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "removedFriendId": target_friend.id,
+                        "removedGamertag": target_friend.friend_gamertag,
+                        "toast": format!("Amigo removido: {}", target_friend.friend_gamertag),
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/friends/check") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::ok_json(&serde_json::json!({ "areFriends": false }));
+            };
+            let target_xuid = req.query_param("targetXuid").unwrap_or_default();
+            let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
+            let are_friends = !target_xuid.trim().is_empty()
+                && friends
+                    .iter()
+                    .any(|f| f.friend_xuid.eq_ignore_ascii_case(target_xuid.trim()));
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "targetXuid": target_xuid,
+                "areFriends": are_friends,
             }))
         }
 
@@ -529,12 +917,70 @@ fn dispatch_request(
                 .iter()
                 .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
                 .count();
+            let mut inbox = Vec::new();
+            let mut sent = Vec::new();
+            let mut enriched = Vec::new();
+            let mut conv_map = std::collections::BTreeMap::<String, (usize, usize, String)>::new();
+            for m in &messages {
+                let is_received = m.recipient_profile_id == profile.id;
+                let is_sent = m.sender_profile_id.as_deref() == Some(profile.id.as_str());
+                let direction = if is_received && !is_sent {
+                    "received"
+                } else if is_sent && !is_received {
+                    "sent"
+                } else {
+                    "received"
+                };
+                let peer = if direction == "sent" {
+                    m.recipient_gamertag.clone()
+                } else {
+                    m.sender_gamertag.clone()
+                };
+                let entry = conv_map
+                    .entry(peer)
+                    .or_insert_with(|| (0usize, 0usize, m.sent_at.clone()));
+                entry.0 += 1;
+                if is_received && !m.is_read {
+                    entry.1 += 1;
+                }
+                if m.sent_at > entry.2 {
+                    entry.2 = m.sent_at.clone();
+                }
+
+                let mut val = serde_json::to_value(m).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("direction".to_string(), serde_json::json!(direction));
+                }
+                if is_received {
+                    inbox.push(val.clone());
+                }
+                if is_sent {
+                    sent.push(val.clone());
+                }
+                enriched.push(val);
+            }
+            let conversations: Vec<serde_json::Value> = conv_map
+                .into_iter()
+                .map(|(peer, (count, unread_c, last_at))| {
+                    serde_json::json!({
+                        "peerGamertag": peer,
+                        "messageCount": count,
+                        "unreadCount": unread_c,
+                        "lastMessageAt": last_at,
+                    })
+                })
+                .collect();
             HttpResponse::ok_json(&serde_json::json!({
                 "xuid": profile.xuid,
                 "gamertag": profile.gamertag,
                 "unreadCount": unread,
-                "totalCount": messages.len(),
-                "messages": messages,
+                "inboxCount": inbox.len(),
+                "sentCount": sent.len(),
+                "totalCount": enriched.len(),
+                "inbox": inbox,
+                "sent": sent,
+                "conversations": conversations,
+                "messages": enriched,
             }))
         }
 
@@ -558,12 +1004,24 @@ fn dispatch_request(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Mensagem do Xbox 360");
+            if subject.len() > 120 {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "assunto da mensagem excede 120 caracteres",
+                );
+            }
             let body = payload
                 .get("body")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Oi do Xbox 360 Guide!");
+            let msg_type = payload
+                .get("messageType")
+                .and_then(|v| v.as_str())
+                .and_then(|raw| XboxMessageType::parse(raw).ok())
+                .unwrap_or(XboxMessageType::Text);
             let profiles = live_repo.list_profiles().unwrap_or_default();
             let recipient_id = profiles
                 .iter()
@@ -578,7 +1036,7 @@ fn dispatch_request(
                 recipient_gamertag: recipient_gt.to_string(),
                 subject: subject.to_string(),
                 body: body.to_string(),
-                message_type: XboxMessageType::Text,
+                message_type: msg_type,
             }) {
                 Ok(msg) => HttpResponse::json(
                     201,
@@ -589,6 +1047,31 @@ fn dispatch_request(
                         "toast": format!("Mensagem enviada para {}", recipient_gt),
                     }),
                 ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/messages/read") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                return HttpResponse::error(404, "Not Found", "perfil não encontrado");
+            };
+            let Some(message_id) = payload
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "messageId obrigatório");
+            };
+            match live_repo.mark_message_read(&profile.id, message_id) {
+                Ok(()) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "messageId": message_id,
+                })),
                 Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
             }
         }
@@ -709,6 +1192,10 @@ fn dispatch_request(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Grupo Xbox 360 (Universal Live)")
                 .to_string();
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .and_then(|t| validate_xbox_title_id(t).ok());
             let max_players = payload
                 .get("maxPlayers")
                 .and_then(|v| v.as_i64())
@@ -719,7 +1206,7 @@ fn dispatch_request(
             );
             match live_repo.create_session(&CreateXboxSessionInput {
                 host_profile_id: host_profile.id.clone(),
-                title_id_hex: None,
+                title_id_hex,
                 game_title: game_title.clone(),
                 session_mode: XboxSessionMode::LocalParty,
                 max_players,
@@ -741,6 +1228,142 @@ fn dispatch_request(
             }
         }
 
+        ("POST", "/api/v1/console/sessions/invite") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para convite");
+            };
+            let host_xuid = payload
+                .get("hostXuid")
+                .or_else(|| payload.get("xuid"))
+                .and_then(|v| v.as_str());
+            let Some(host) = resolve_console_profile(&live_repo, host_xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil host não encontrado");
+            };
+            let Some(recipient_gt) = payload
+                .get("recipientGamertag")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "recipientGamertag obrigatório");
+            };
+            let game_title = payload
+                .get("gameTitle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Grupo Xbox 360");
+            let join_code = payload
+                .get("joinCode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("LOCAL");
+            let profiles = live_repo.list_profiles().unwrap_or_default();
+            let recipient_id = profiles
+                .iter()
+                .find(|p| p.gamertag.eq_ignore_ascii_case(recipient_gt))
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| host.id.clone());
+
+            match live_repo.send_message(&SendXboxMessageInput {
+                sender_profile_id: Some(host.id.clone()),
+                sender_gamertag: host.gamertag.clone(),
+                recipient_profile_id: recipient_id,
+                recipient_gamertag: recipient_gt.to_string(),
+                subject: format!("Convite: {game_title}"),
+                body: format!(
+                    "{} convidou voce para {game_title} (Codigo: {join_code}).",
+                    host.gamertag
+                ),
+                message_type: XboxMessageType::PartyInvite,
+            }) {
+                Ok(msg) => HttpResponse::json(
+                    201,
+                    "Created",
+                    &serde_json::json!({
+                        "ok": true,
+                        "invite": msg,
+                        "toast": format!("Convite enviado para {}", recipient_gt),
+                    }),
+                ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/achievements/unlock") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para conquista");
+            };
+            let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                return HttpResponse::error(404, "Not Found", "perfil não encontrado");
+            };
+            let title_id_raw = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("00000000");
+            let Ok(title_id_hex) = validate_xbox_title_id(title_id_raw) else {
+                return HttpResponse::error(400, "Bad Request", "titleIdHex inválido");
+            };
+            let title_name = payload
+                .get("titleName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Titulo Xbox 360");
+            let achievement_id = payload
+                .get("achievementId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let name = payload
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Conquista Xbox 360");
+            let description = payload
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let gamerscore = payload
+                .get("gamerscore")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(0, 1000);
+
+            match live_repo.upsert_profile_achievement(&UpsertXboxAchievementInput {
+                profile_id: profile.id.clone(),
+                title_id_hex,
+                title_name: title_name.to_string(),
+                achievement_id,
+                name: name.to_string(),
+                description: description.to_string(),
+                locked_description: description.to_string(),
+                gamerscore,
+                is_secret: false,
+                is_unlocked: true,
+                unlocked_at: None,
+                icon_path: None,
+                origin: XboxAchievementOrigin::Emulator,
+                rarity_label: None,
+            }) {
+                Ok((record, newly_unlocked)) => {
+                    let total_gs = live_repo
+                        .recompute_profile_gamerscore(&profile.id)
+                        .unwrap_or(profile.gamerscore);
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "newlyUnlocked": newly_unlocked,
+                        "gamerscore": total_gs,
+                        "achievement": record,
+                        "toast": format!("Conquista desbloqueada: {} ({}G)", name, gamerscore),
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
         ("POST", "/api/v1/console/presence") => {
             let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
                 return HttpResponse::error(400, "Bad Request", "JSON inválido para presença");
@@ -753,12 +1376,27 @@ fn dispatch_request(
                 .get("presenceState")
                 .and_then(|v| v.as_str())
                 .unwrap_or("online");
-            let state = XboxPresenceState::parse(state_raw).unwrap_or(XboxPresenceState::Online);
-            let activity = payload
-                .get("activityText")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Dashboard Xbox 360");
-            match live_repo.set_presence_state(&profile.id, state, activity) {
+            let state = match state_raw.trim() {
+                "in_game" => XboxPresenceState::Playing,
+                other => XboxPresenceState::parse(other).unwrap_or(XboxPresenceState::Online),
+            };
+            let activity_owned = match (
+                payload
+                    .get("activityText")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                payload
+                    .get("titleName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(act), _) => act.to_string(),
+                (None, Some(title)) => format!("Jogando {title}"),
+                (None, None) => "Dashboard Xbox 360".to_string(),
+            };
+            match live_repo.set_presence_state(&profile.id, state, &activity_owned) {
                 Ok(updated) => HttpResponse::ok_json(&serde_json::json!({
                     "ok": true,
                     "xuid": updated.xuid,
@@ -775,18 +1413,48 @@ fn dispatch_request(
                 return HttpResponse::ok_json(&serde_json::json!({ "notifications": [] }));
             };
             let mut notifications = Vec::<serde_json::Value>::new();
+
+            // 1. Incoming pending friend requests
+            let requests = connected_repo
+                .list_friend_requests(&profile.id)
+                .unwrap_or_default();
+            for req_rec in requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.recipient_profile_id == profile.id)
+                .take(2)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("freq:{}", req_rec.id),
+                    "category": "friend_request",
+                    "notifyType": 0,
+                    "text": format!("Pedido de amizade: {}", req_rec.sender_gamertag),
+                }));
+            }
+
+            // 2. Unread messages and game/party invites
             let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
             for m in messages
                 .iter()
                 .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
                 .take(3)
             {
+                let is_invite = matches!(
+                    m.message_type,
+                    XboxMessageType::GameInvite | XboxMessageType::PartyInvite
+                );
                 notifications.push(serde_json::json!({
-                    "id": format!("msg:{}", m.id),
-                    "notifyType": 3,
-                    "text": format!("Mensagem de {}: {}", m.sender_gamertag, m.subject),
+                    "id": format!("{}:{}", if is_invite { "invite" } else { "msg" }, m.id),
+                    "category": if is_invite { "invite" } else { "message" },
+                    "notifyType": if is_invite { 2 } else { 3 },
+                    "text": if is_invite {
+                        format!("Convite de {}: {}", m.sender_gamertag, m.subject)
+                    } else {
+                        format!("Mensagem de {}: {}", m.sender_gamertag, m.subject)
+                    },
                 }));
             }
+
+            // 3. Online friends
             let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
             for f in friends
                 .iter()
@@ -800,10 +1468,65 @@ fn dispatch_request(
                 };
                 notifications.push(serde_json::json!({
                     "id": format!("friend_online:{}:{}", f.friend_xuid, f.presence_state.as_str()),
+                    "category": "friend_online",
                     "notifyType": 1,
                     "text": format!("{} esta online - {}", f.friend_gamertag, act),
                 }));
             }
+
+            // 4. Recently unlocked emulator achievements
+            let achievements = live_repo
+                .list_profile_achievements(&profile.id, None)
+                .unwrap_or_default();
+            for ach in achievements
+                .iter()
+                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Emulator)
+                .take(1)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("ach:{}", ach.id),
+                    "category": "achievement",
+                    "notifyType": 27,
+                    "text": format!("Conquista: {} ({}G)", ach.name, ach.gamerscore),
+                }));
+            }
+
+            // 5. Completed/installed Marketplace downloads
+            let downloads = connected_repo
+                .list_downloads(Some(&profile.id))
+                .unwrap_or_default();
+            for dl in downloads
+                .iter()
+                .filter(|d| matches!(d.status, DownloadStatus::Completed | DownloadStatus::Installed))
+                .take(1)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("dl:{}:{}", dl.id, dl.status.as_str()),
+                    "category": "download",
+                    "notifyType": 12,
+                    "text": format!("Download concluido: {}", dl.title),
+                }));
+            }
+
+            // 6. Available catalog updates (unacquired TitleUpdate / SystemContent)
+            let catalog = connected_repo
+                .list_marketplace_items(Some(&profile.id), None, None)
+                .unwrap_or_default();
+            if let Some(upd) = catalog.iter().find(|it| {
+                !it.owned_by_active_profile
+                    && matches!(
+                        it.content_type,
+                        MarketplaceContentType::TitleUpdate | MarketplaceContentType::SystemContent
+                    )
+            }) {
+                notifications.push(serde_json::json!({
+                    "id": format!("upd:{}:{}", upd.slug, upd.version),
+                    "category": "update",
+                    "notifyType": 12,
+                    "text": format!("Atualizacao disponivel: {} v{}", upd.title, upd.version),
+                }));
+            }
+
             HttpResponse::ok_json(&serde_json::json!({
                 "xuid": profile.xuid,
                 "notifications": notifications,

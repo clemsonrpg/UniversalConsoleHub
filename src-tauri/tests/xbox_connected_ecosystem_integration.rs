@@ -834,3 +834,258 @@ fn console_bridge_http_endpoints_and_binary_detection() {
 
     services.xbox_connected_service().shutdown_local_api();
 }
+
+#[test]
+fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integration() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = DatabaseManager::open(&tmp.path().join("phase4_guide.db")).expect("open db");
+    let services = AppServices::with_dirs(
+        db,
+        AdapterRegistry::with_default_adapters(),
+        tmp.path().join("backups"),
+        tmp.path().join("covers"),
+    );
+
+    let alice = services
+        .xbox_live_service()
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "GuideHeroOne".to_string(),
+            custom_xuid: None,
+            motto: Some("No Guide nativo".to_string()),
+            bio: Some("Perfil real do Hub".to_string()),
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create alice");
+
+    let bob = services
+        .xbox_live_service()
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "GuideAllyTwo".to_string(),
+            custom_xuid: None,
+            motto: Some("Pronto para jogar".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("create bob");
+
+    let issued = services
+        .xbox_connected_service()
+        .issue_auth_token(&alice.id, "Xenia Guide HUD Bridge Test", Some(1))
+        .expect("issue bearer token");
+    let auth_header = format!("Bearer {}", issued.bearer_token);
+    let port = services
+        .xbox_connected_service()
+        .local_api_port()
+        .expect("port");
+
+    // 1. Tampered Bearer token MUST be rejected with 401 Unauthorized
+    let (status, _, _) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/profile?xuid={}", alice.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", "Bearer uch_xl_invalid_token"),
+        ],
+        None,
+    );
+    assert_eq!(status, 401);
+
+    // 2. Valid Bearer token succeeds and exposes full Profile + honest Gamerscore separation
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/profile?xuid={}", alice.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        None,
+    );
+    assert_eq!(status, 200);
+    let prof_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(prof_json["authVerified"], true);
+    assert_eq!(prof_json["profile"]["gamertag"], "GuideHeroOne");
+    assert_eq!(prof_json["achievementsSummary"]["emulatorGamerscore"], 0);
+    assert_eq!(prof_json["achievementsSummary"]["localGamerscore"], 0);
+
+    // 3. Real friend request lifecycle (send -> incoming notification -> accept -> check -> remove)
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/friends/request",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"xuid":"{}","targetGamertag":"GuideAllyTwo","message":"Me aceita no Guide!"}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 201);
+    let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let request_id = req_json["request"]["id"].as_str().unwrap().to_string();
+
+    // Nonexistent gamertag returns honest 404 (never creates fake friends)
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/friends/request",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"xuid":"{}","targetGamertag":"GhostFakeUser"}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 404);
+
+    // Bob sees the pending friend request in notifications
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/notifications?xuid={}", bob.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("Pedido de amizade: GuideHeroOne"));
+
+    // Bob accepts the request -> mutual friendship persisted!
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/friends/respond",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        Some(&format!(
+            r#"{{"xuid":"{}","requestId":"{}","action":"accept"}}"#,
+            bob.xuid, request_id
+        )),
+    );
+    assert_eq!(status, 200);
+
+    // Game API check: XamUserAreUsersFriends backend returns true!
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/console/friends/check?xuid={}&targetXuid={}",
+            alice.xuid, bob.xuid
+        ),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        None,
+    );
+    assert_eq!(status, 200);
+    let chk: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(chk["areFriends"], true);
+
+    // 4. Send message & session invite -> verify inbox, sent, conversations, and notifications
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/messages/send",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"senderXuid":"{}","recipientGamertag":"GuideAllyTwo","subject":"Oi","body":"Mensagem real do Guide!"}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 201);
+
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/sessions/invite",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"hostXuid":"{}","recipientGamertag":"GuideAllyTwo","gameTitle":"Minecraft 360","joinCode":"UCH-TEST"}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 201);
+
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/v1/console/messages?xuid={}", bob.xuid),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let bob_msgs: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(bob_msgs["unreadCount"], 2);
+    assert_eq!(bob_msgs["inboxCount"], 2);
+    assert_eq!(bob_msgs["conversations"].as_array().unwrap().len(), 1);
+
+    // 5. Real emulator achievement unlock -> persists with origin=emulator and updates Gamerscore!
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/achievements/unlock",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"xuid":"{}","titleIdHex":"584111F7","titleName":"Minecraft Xbox 360","achievementId":1,"name":"Taking Inventory","description":"Open inventory","gamerscore":10}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 200);
+    let ach_res: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ach_res["newlyUnlocked"], true);
+    assert_eq!(ach_res["gamerscore"], 10);
+
+    // 6. Remove friend -> verify mutual removal
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/v1/console/friends/remove",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
+        Some(&format!(
+            r#"{{"xuid":"{}","friendGamertag":"GuideAllyTwo"}}"#,
+            alice.xuid
+        )),
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("Amigo removido: GuideAllyTwo"));
+
+    let (status, _, body) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/console/friends/check?xuid={}&targetXuid={}",
+            alice.xuid, bob.xuid
+        ),
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(status, 200);
+    let chk2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(chk2["areFriends"], false);
+
+    services.xbox_connected_service().shutdown_local_api();
+}

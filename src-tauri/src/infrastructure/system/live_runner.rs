@@ -161,6 +161,9 @@ impl LiveEmulatorRunner {
         if let Some(dir) = &cmd.working_dir {
             command.current_dir(dir);
         }
+        for (k, v) in &cmd.env_vars {
+            command.env(k, v);
+        }
 
         let mut child = command.spawn().map_err(|e| {
             DomainError::Process(format!(

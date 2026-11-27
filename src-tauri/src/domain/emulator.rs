@@ -11,6 +11,10 @@ pub struct LaunchCommand {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub working_dir: Option<PathBuf>,
+    /// Process-private environment variables (e.g., loopback session Bearer token).
+    /// Intentionally skipped during serialization so secrets never leak over IPC or logs.
+    #[serde(skip)]
+    pub env_vars: Vec<(String, String)>,
 }
 
 const DISALLOWED_SHELLS: &[&str] = &[
@@ -62,7 +66,22 @@ impl LaunchCommand {
             executable,
             args,
             working_dir,
+            env_vars: Vec::new(),
         })
+    }
+
+    /// Sets or replaces a process-private environment variable (never serialized to IPC/UI).
+    pub fn set_env(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let k = key.into();
+        let v = value.into();
+        if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
+            return;
+        }
+        if let Some(existing) = self.env_vars.iter_mut().find(|(ek, _)| ek == &k) {
+            existing.1 = v;
+        } else {
+            self.env_vars.push((k, v));
+        }
     }
 }
 
