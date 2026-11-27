@@ -24,10 +24,17 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_local_data_dir()
-                .map_err(|e| std::io::Error::other(format!("app_local_data_dir failed: {e}")))?;
+            let app_data_dir = std::env::var("UCH_DATA_DIR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    app.path()
+                        .app_local_data_dir()
+                        .map_err(|e| std::io::Error::other(format!("app_local_data_dir failed: {e}")))
+                })?;
             let db_path = app_data_dir.join("universal_console_hub.db");
             let backup_dir = app_data_dir.join("backups");
             let cover_cache_dir = app_data_dir.join("cache").join("covers");
@@ -196,6 +203,20 @@ pub fn run() {
             ipc::commands::resume_marketplace_download,
             ipc::commands::cancel_marketplace_download,
             ipc::commands::install_marketplace_download,
+            // Phase 5: Universal Xbox Live LAN Network & System Link commands
+            ipc::commands::get_xbox_lan_overview,
+            ipc::commands::rotate_xbox_lan_pairing_code,
+            ipc::commands::pair_xbox_lan_peer,
+            ipc::commands::revoke_xbox_lan_peer,
+            ipc::commands::send_xbox_lan_friend_request,
+            ipc::commands::respond_xbox_lan_friend_request,
+            ipc::commands::send_xbox_lan_message,
+            ipc::commands::create_xbox_lan_session,
+            ipc::commands::join_xbox_lan_session,
+            ipc::commands::leave_xbox_lan_session,
+            ipc::commands::invite_xbox_lan_peer_to_session,
+            ipc::commands::respond_xbox_lan_session_invite,
+            ipc::commands::reconcile_xbox_lan_peers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

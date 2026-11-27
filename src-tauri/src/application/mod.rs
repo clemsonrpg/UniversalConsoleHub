@@ -9,4 +9,5 @@ pub mod statistics_service;
 pub mod theme_service;
 pub mod trophy_sync_service;
 pub mod xbox_connected_service;
+pub mod xbox_lan_service;
 pub mod xbox_live_service;

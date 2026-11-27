@@ -98,7 +98,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -109,7 +109,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 42, "expected 42 STRICT tables at v6");
+        assert_eq!(tables.len(), 49, "expected 49 STRICT tables at v7");
         for t in [
             "xbox_live_auth_sessions",
             "xbox_live_avatar_profiles",
@@ -120,8 +120,15 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
             "xbox_live_profile_entitlements",
             "xbox_live_downloads",
             "xbox_live_network_logs",
+            "xbox_lan_identity",
+            "xbox_lan_peers",
+            "xbox_lan_sync_nonces",
+            "xbox_lan_remote_friend_requests",
+            "xbox_lan_remote_messages",
+            "xbox_lan_sessions",
+            "xbox_lan_session_invites",
         ] {
-            assert!(tables.contains(t), "missing v6 table {t}");
+            assert!(tables.contains(t), "missing v6/v7 table {t}");
         }
         Ok(())
     })

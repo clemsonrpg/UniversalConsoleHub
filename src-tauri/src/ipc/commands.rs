@@ -39,6 +39,10 @@ use crate::domain::xbox_connected::{
     XboxAvatarProfileRecord, XboxConnectedEcosystemDto, XboxDownloadRecord,
     XboxFriendRequestRecord, XboxNetworkStatusDto, XboxProfilePrivacyRecord,
 };
+use crate::domain::xbox_lan::{
+    LanInstallationIdentity, LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord,
+    LanSessionInviteRecord, LanSessionRecord, XboxLanNetworkOverviewDto,
+};
 use crate::domain::xbox_live::{
     XboxLiveAchievementRecord, XboxLiveFriendRecord, XboxLiveGroupRecord, XboxLiveMessageRecord,
     XboxLiveOverviewDto, XboxLiveProfile, XboxLiveProfileBackupReport, XboxLiveSessionRecord,
@@ -1148,4 +1152,203 @@ pub fn install_marketplace_download(
         .install_download(&download_id)?;
     let _ = app_handle.emit("xbox-live:updated", true);
     Ok(rec)
+}
+
+// ===== Phase 5: Universal Xbox Live LAN Network & System Link IPC Commands =====
+
+#[tauri::command]
+pub fn get_xbox_lan_overview(
+    profile_id: Option<String>,
+    services: State<'_, AppServices>,
+) -> Result<XboxLanNetworkOverviewDto, DomainError> {
+    services
+        .xbox_lan_service()
+        .get_overview(profile_id.as_deref())
+}
+
+#[tauri::command]
+pub fn rotate_xbox_lan_pairing_code(
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanInstallationIdentity, DomainError> {
+    let id = services.xbox_lan_service().rotate_pairing_code()?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn pair_xbox_lan_peer(
+    peer_installation_id: Option<String>,
+    peer_ip: Option<String>,
+    peer_port: Option<u16>,
+    pairing_code: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanPeerRecord, DomainError> {
+    let peer = services.xbox_lan_service().pair_with_peer(
+        peer_installation_id.as_deref(),
+        peer_ip.as_deref(),
+        peer_port,
+        &pairing_code,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(peer)
+}
+
+#[tauri::command]
+pub fn revoke_xbox_lan_peer(
+    peer_installation_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanPeerRecord, DomainError> {
+    let peer = services
+        .xbox_lan_service()
+        .revoke_peer(&peer_installation_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(peer)
+}
+
+#[tauri::command]
+pub fn send_xbox_lan_friend_request(
+    local_profile_id: Option<String>,
+    peer_installation_id: String,
+    message: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanRemoteFriendRequestRecord, DomainError> {
+    let req = services.xbox_lan_service().send_friend_request_to_peer(
+        local_profile_id.as_deref(),
+        &peer_installation_id,
+        &message,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(req)
+}
+
+#[tauri::command]
+pub fn respond_xbox_lan_friend_request(
+    request_id: String,
+    action: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanRemoteFriendRequestRecord, DomainError> {
+    let req = services
+        .xbox_lan_service()
+        .respond_remote_friend_request(&request_id, &action)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(req)
+}
+
+#[tauri::command]
+pub fn send_xbox_lan_message(
+    local_profile_id: Option<String>,
+    peer_installation_id: String,
+    subject: String,
+    body: String,
+    message_type: Option<String>,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanRemoteMessageRecord, DomainError> {
+    let msg = services.xbox_lan_service().send_message_to_peer(
+        local_profile_id.as_deref(),
+        &peer_installation_id,
+        &subject,
+        &body,
+        message_type.as_deref().unwrap_or("text"),
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(msg)
+}
+
+#[tauri::command]
+pub fn create_xbox_lan_session(
+    local_profile_id: Option<String>,
+    title_id_hex: Option<String>,
+    game_title: String,
+    session_mode: Option<String>,
+    max_players: Option<i64>,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanSessionRecord, DomainError> {
+    let sess = services.xbox_lan_service().create_lan_session(
+        local_profile_id.as_deref(),
+        title_id_hex.as_deref(),
+        &game_title,
+        session_mode.as_deref().unwrap_or("system_link_lan"),
+        max_players.unwrap_or(8),
+        "",
+        "",
+        "",
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn join_xbox_lan_session(
+    local_profile_id: Option<String>,
+    session_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanSessionRecord, DomainError> {
+    let sess = services
+        .xbox_lan_service()
+        .join_lan_session(local_profile_id.as_deref(), &session_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn leave_xbox_lan_session(
+    local_profile_id: Option<String>,
+    session_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanSessionRecord, DomainError> {
+    let sess = services
+        .xbox_lan_service()
+        .leave_lan_session(local_profile_id.as_deref(), &session_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn invite_xbox_lan_peer_to_session(
+    local_profile_id: Option<String>,
+    session_id: String,
+    peer_installation_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanSessionInviteRecord, DomainError> {
+    let inv = services.xbox_lan_service().invite_peer_to_session(
+        local_profile_id.as_deref(),
+        &session_id,
+        &peer_installation_id,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(inv)
+}
+
+#[tauri::command]
+pub fn respond_xbox_lan_session_invite(
+    invite_id: String,
+    action: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<LanSessionInviteRecord, DomainError> {
+    let inv = services
+        .xbox_lan_service()
+        .respond_session_invite(&invite_id, &action)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(inv)
+}
+
+#[tauri::command]
+pub fn reconcile_xbox_lan_peers(
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<usize, DomainError> {
+    let synced = services.xbox_lan_service().reconcile_all_paired_peers()?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(synced)
 }

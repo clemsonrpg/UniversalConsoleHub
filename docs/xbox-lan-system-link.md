@@ -1,0 +1,158 @@
+# Universal Xbox Live LAN Network & System Link Multiplayer (Fase 5)
+
+Este documento descreve a arquitetura, o protocolo de segurança, a camada **XNet / System Link** no fork do Xenia, a matriz honesta de compatibilidade e o guia prático de configuração em rede local (LAN) entre dois ou mais PCs executando **Universal Console Hub**.
+
+> **Regras Inegociáveis**: Zero conexão com servidores oficiais da Microsoft Xbox Live, zero login Microsoft, zero binários de emulador ou ativos proprietários/copyrighted versionados no repositório Git. Toda a experiência social, de pareamento LAN e de sessões acontece **dentro do Xbox 360 emulado** (Dashboard Metro 17559 + Xbox Guide `hud.xex`), controlada integralmente pelo controle Xbox 360.
+
+---
+
+## 1. Arquitetura Multi-Instância (Hub-to-Hub LAN + System Link)
+
+Cada computador executa sua própria instalação independente do **Universal Console Hub**, com banco de dados SQLite próprio (`v7`, `49` tabelas `STRICT`), identidade LAN própria (`installation_id` + MAC `02:36:xx:xx:xx:xx`) e processo próprio do `xenia_canary.exe`. As instâncias **nunca compartilham banco de dados**.
+
+```
++----------------------------------------------+         +----------------------------------------------+
+|                  PC A (Hub A)                |         |                  PC B (Hub B)                |
+|                                              |         |                                              |
+|  Xbox 360 Dashboard / Guide / Game           |         |  Xbox 360 Dashboard / Guide / Game           |
+|    └─ Xenia Guide HUD + uch_live_bridge      |         |    └─ Xenia Guide HUD + uch_live_bridge      |
+|         ├─ HTTP Loopback (Bearer SHA-256)    |         |         ├─ HTTP Loopback (Bearer SHA-256)    |
+|         │    http://127.0.0.1:36090          |         |         │    http://127.0.0.1:36090          |
+|         └─ uch_xnet_lan (58 NetDll_* hooks)  |         |         └─ uch_xnet_lan (58 NetDll_* hooks)  |
+|              ├─ System Link UDP/VDP :3074  <===========+===========> :3074  System Link UDP/VDP       |
+|              └─ UDP QoS Responder   :3174  <===========+===========> :3174  UDP QoS Responder         |
+|                                              |         |                                              |
+|  Universal Console Hub (Rust / SQLite v7)    |         |  Universal Console Hub (Rust / SQLite v7)    |
+|    ├─ Local Console API  127.0.0.1:36090     |         |    ├─ Local Console API  127.0.0.1:36090     |
+|    ├─ UDP Discovery      239.255.36.92:36092 <=========> 239.255.36.92:36092 UDP Discovery            |
+|    └─ LAN Peer HTTP API  0.0.0.0:36091     <===HMAC====> 0.0.0.0:36091       LAN Peer HTTP API        |
++----------------------------------------------+         +----------------------------------------------+
+```
+
+---
+
+## 2. Protocolo Hub-to-Hub LAN e Segurança
+
+### 2.1 Descoberta Automática na LAN (`UDP 36092`)
+- **Multicast**: grupo `239.255.36.92:<discovery_port>` (`SO_REUSEADDR` habilitado).
+- **Broadcast / Loopback**: fallback automático para `255.255.255.255:<discovery_port>` e `127.0.0.1:<discovery_port>` (permitindo testes multi-instância no mesmo PC).
+- **Beacon**: JSON enxuto contendo apenas metadados públicos de descoberta (`installationId`, `displayName`, `lanHttpPort`, `systemLinkUdpPort`, `localMacHex`, `activeGamertag`, `activeXuid`, `presenceState`, `currentGameTitle`, `currentTitleIdHex`). Nenhum segredo ou token é transmitido por UDP.
+
+### 2.2 Pareamento Mútuo com PIN de 6 Dígitos (`POST /api/v1/lan/pair/request`)
+1. Cada Hub gera e persiste um **PIN de 6 dígitos** (`xbox_lan_identity.pairing_code`), visível no console em **Xbox Guide → Join Xbox Live → Mais Opções → LAN & Sessões → Rede LAN & Pareamento** (e rotacionável a qualquer momento).
+2. Ao iniciar o pareamento a partir do PC A informando o PIN exibido no PC B:
+   - Um PIN incorreto é rejeitado imediatamente com `HTTP 400 Bad Request`.
+   - Com o PIN correto, ambos os Hubs derivam um segredo compartilhado de 256 bits via HMAC-SHA256 (`derive_pair_shared_secret`) e emitem tokens de sessão com expiração (`X-UCH-Session-Token`), marcando o peer como `trust_status = 'paired'` nos dois bancos SQLite independentes.
+
+### 2.3 Autenticação em 4 Fatores nas Rotas `/api/v1/lan/sync/*` e `/api/v1/lan/pair/revoke`
+Toda requisição Hub-to-Hub autenticada deve carregar e passar por 4 verificações simultâneas:
+1. **`X-UCH-Peer-Id`**: deve corresponder a um peer cadastrado com `trust_status = 'paired'`.
+2. **`X-UCH-Session-Token`**: token válido e não expirado emitido para o peer.
+3. **`X-UCH-Timestamp` + `X-UCH-Nonce`**: timestamp UTC dentro da janela de tolerância (±120s) e nonce inédito registrado em `xbox_lan_sync_nonces` (reuso retorna **`409 Conflict`** — proteção anti-replay).
+4. **`X-UCH-Signature`**: assinatura **RFC 2104 HMAC-SHA256** comparada em tempo constante (`constant_time_eq`) sobre:
+   ```
+   <HTTP_METHOD>\n<REQUEST_PATH>\n<TIMESTAMP>\n<NONCE>\n<SHA256_HEX(BODY)>
+   ```
+
+### 2.4 Rotas da API LAN (`0.0.0.0:36091`) e da API Local do Console (`127.0.0.1:36090`)
+- **LAN Peer Server (`0.0.0.0:36091`)**:
+  - `GET /api/v1/lan/health` — metadados públicos de identidade LAN.
+  - `POST /api/v1/lan/pair/request` — handshake mútuo com validação de PIN de 6 dígitos.
+  - `POST /api/v1/lan/pair/revoke` — revogação autenticada do pareamento.
+  - `POST /api/v1/lan/sync/presence` — atualização de presença, jogo e `titleIdHex`.
+  - `POST /api/v1/lan/sync/friend-request` & `POST /api/v1/lan/sync/friend-response` — pedidos de amizade cross-Hub e aceite/recusa mútuos.
+  - `POST /api/v1/lan/sync/message` — entrega de mensagens diretas cross-Hub + geração de notificação nativa `XNotifyQueueUI`.
+  - `POST /api/v1/lan/sync/session` & `POST /api/v1/lan/sync/session-invite` & `POST /api/v1/lan/sync/session-invite-response` — sincronização de sessões LAN/System Link e convites.
+  - `POST /api/v1/lan/sync/reconcile` — reconciliação sob demanda de estado entre peers pareados.
+- **Console Bridge Loopback (`127.0.0.1:36090`)**:
+  - `GET /api/v1/console/lan/peers`, `POST /api/v1/console/lan/pair`, `POST /api/v1/console/lan/revoke`, `POST /api/v1/console/lan/rotate-pin`, `POST /api/v1/console/lan/reconcile`.
+  - `POST /api/v1/console/sessions/join`, `POST /api/v1/console/sessions/leave`, `POST /api/v1/console/sessions/invite/respond`.
+  - `GET /api/v1/console/systemlink/peers`, `POST /api/v1/console/systemlink/announce`.
+  - Endpoints existentes (`/bootstrap`, `/friends`, `/messages`, `/sessions`, `/notifications`, `/presence`) fazem merge automático de dados locais + remotos LAN.
+
+---
+
+## 3. Camada XNet e System Link no Xenia (`uch_xnet_lan.{h,cc}`)
+
+### 3.1 Cobertura Dupla LLE (`xam.xex`) + HLE (`xam_net.cc` / `xsocket.cc`)
+Sob o Dashboard Retail 17559 com `lle_xam = "SYS:\\xam.xex"`, os jogos vinculam `NetDll_*` diretamente à `xam.xex` carregada em LLE. Para garantir funcionamento tanto em LLE quanto em HLE:
+- **`uch_live_bridge.cc`** arma **58 hooks `NetDll_*`** (`HookKind::kXNetLanDispatch`) em módulos de jogo (`is_game && --uch_xnet_lan_enabled=true`), totalizando **70 hooks** em títulos como `Minecraft` (`584111F7`), além de 26 hooks em `dash`, 14 em `hud` (incluindo `XamUserLogon` e `XamShowLiveUpsellUIEx`), 7 em `signin` e 6 em `Xam.Community`.
+- **`xam_net.cc`** e **`xsocket.cc`** também delegam para `uch_xnet_lan` quando `uch_xnet_lan_enabled=true`, corrigindo a conversão big-endian de IPv4/porta em `XSocket::SendTo` e implementando `NetDll_WSARecvFrom` real.
+
+### 3.2 Recursos Implementados em `uch_xnet_lan`
+- **Identidade de Rede Real**: `XNetStartup` obtém o IPv4 real da interface LAN ativa, faz parse do `localMacHex` (formato `XX:XX:XX:XX:XX:XX`) vindo do Hub para `XNADDR::abEnet` e abre o responder UDP QoS em `0.0.0.0:<sl_port + 100>`.
+- **Separação Dashboard vs. Jogo em `XNetGetTitleXnAddr`**:
+  - No Dashboard (`0xFFFE07D1`), retorna `ETHERNET | STATIC` (sem `ONLINE/DNS/GATEWAY`) para que `signin.xex` jamais tente autenticação automática nos servidores da Microsoft (eliminando `"Your console can't connect to Xbox Live"` e `Status Code: d000000f`).
+  - Dentro de jogos (`title_id != 0xFFFE07D1`), retorna `ETHERNET | STATIC | GATEWAY | DNS | ONLINE`.
+- **Virtualização de Porta System Link & Broadcast Fan-Out**:
+  - Jogos Xbox 360 enviam broadcasts System Link para a porta lógica `3074` (ou configurada via `XNetSetSystemLinkPort`, como `1000`).
+  - O motor virtualiza a porta lógica para a porta real do processo (`--uch_xnet_system_link_port`, padrão `3074`; ex.: `30750` e `30751` em testes no mesmo PC) e replica pacotes de broadcast (`255.255.255.255` / `INADDR_BROADCAST`) em unicast direto para cada `(lastIp, systemLinkUdpPort)` retornado por `/api/v1/console/systemlink/peers`, além do broadcast LAN real.
+- **Chaves, NAT Virtual & QoS Real**:
+  - `XNetCreateKey` (CSPRNG), `XNetRegisterKey` / `XNetReplaceKey` / `XNetUnregisterKey`.
+  - Mapeamento NAT virtual `10.36.x.y` (`XNetXnAddrToInAddr`, `XNetInAddrToXnAddr`, `XNetUnregisterInAddr`, `XNetInAddrToString`, `XNetConnect`, `XNetGetConnectStatus`).
+  - `XNetQosListen`, `XNetQosLookup`, `XNetQosRelease` com sondas UDP reais e medição de RTT em milissegundos.
+- **Tabela Winsock2 UDP / VDP / TCP**:
+  - `WSAStartup`, `WSACleanup`, `socket` (incluindo protocolo VDP `254` sobre UDP com cabeçalho de 2 bytes de comprimento de dados), `closesocket`, `bind`, `connect`, `listen`, `accept`, `setsockopt`, `getsockopt`, `ioctlsocket`, `getsockname`, `getpeername`, `send`, `sendto`, `WSASendTo`, `recv`, `recvfrom`, `WSARecvFrom`, `select`, `WSAEventSelect`, `WSACreateEvent`, `WSACloseEvent`, `WSASetEvent`, `WSAResetEvent`, `WSAWaitForMultipleEvents`, `WSAGetLastError`, `WSASetLastError`.
+
+---
+
+## 4. Matriz Honesta de Compatibilidade (Fase 5)
+
+| Recurso | Camada Automatizada (Rust/Vitest/E2E) | Ao Vivo — 2 Processos Mesmo PC | Ao Vivo — 2 PCs Físicos na LAN |
+|---|---|---|---|
+| Descoberta automática UDP multicast/broadcast | ✅ Verificado (`xbox_lan_network_integration.rs`) | ✅ Verificado (`2x universal-console-hub.exe`) | ⏳ Pronto; depende de 2º PC físico |
+| Pareamento mútuo PIN 6 dígitos + rejeição PIN inválido (`400`) | ✅ Verificado | ✅ Verificado (HTTP 400 + pareamento OK) | ⏳ Pronto; depende de 2º PC físico |
+| HMAC-SHA256 + Token expirável + Anti-replay (`409`) + Revogação | ✅ Verificado (Testes A–E) | ✅ Verificado | ⏳ Pronto; depende de 2º PC físico |
+| Pedidos de amizade & aceite mútuo cross-Hub | ✅ Verificado | ✅ Verificado + toast `XNotifyQueueUI` | ⏳ Pronto; depende de 2º PC físico |
+| Mensagens diretas cross-Hub com toast nativo no Xbox 360 | ✅ Verificado | ✅ Verificado + PNG (`Mensagem LAN de BetaLive360`) | ⏳ Pronto; depende de 2º PC físico |
+| Presença em tempo real (`playing` / `in_dashboard`) sem sobrescrita | ✅ Verificado | ✅ Verificado (`2x xenia_canary.exe` + Minecraft) | ⏳ Pronto; depende de 2º PC físico |
+| Sessões LAN & Convites no Xbox Guide (Criar / Entrar / Sair / Aceitar) | ✅ Verificado | ✅ Verificado (API + blades nativas) | ⏳ Pronto; depende de 2º PC físico |
+| Xbox Guide `Join Xbox Live` sem `d000000f` + Blade `Rede LAN` | — (GUI real do emulador) | ✅ Verificado ao vivo + PNGs (`v7_1..v7_14`) | ⏳ Pronto; depende de 2º PC físico |
+| Camada XNet / System Link UDP/VDP + QoS + 58 hooks `NetDll_*` | ✅ Compilado Release D3D12 (`/WX`, 0 warnings) | ✅ Verificado em `2x xenia_canary.exe` (MACs e portas QoS/SL distintos) | ⏳ Aguarda validação com 2 PCs físicos + título System Link |
+| Partida multiplayer real System Link entre dois PCs (ex.: Halo 3 / CoD / Gears) | — | ❌ Não executada neste ambiente (somente `Minecraft` XBLA disponível, que usa `XSession*` e não lobby System Link clássico) | ❌ Pendente de 2º PC físico + ISO System Link legal do usuário |
+
+---
+
+## 5. Guia de Configuração e Teste em 2 PCs na LAN
+
+### 5.1 Portas no Firewall do Windows (Perfil Privado / LAN)
+Nos dois computadores na mesma sub-rede (ex.: `192.168.1.x`), libere as seguintes portas de entrada no Firewall do Windows Defender:
+
+| Porta | Protocolo | Serviço |
+|---|---|---|
+| `36091` | TCP | API HTTP Hub-to-Hub LAN autenticada por HMAC-SHA256 |
+| `36092` | UDP | Descoberta automática LAN (`239.255.36.92` multicast + broadcast) |
+| `3074` | UDP | Tráfego System Link UDP/VDP do Xbox 360 (`--uch_xnet_system_link_port`) |
+| `3174` | UDP | Responder UDP QoS (`sl_port + 100`) |
+
+> A porta `36090/TCP` permanece vinculada exclusivamente a `127.0.0.1` e **nunca** deve ser exposta na rede.
+
+### 5.2 Pareamento Diretamente Dentro do Xbox 360 (Controle)
+1. Inicie o **Universal Console Hub** e abra o **Xbox 360** nos dois PCs.
+2. No PC B, abra o **Xbox Guide** (botão Guide do controle) → **Join Xbox Live** → **Mais Opções** → **LAN & Sessões** → **Rede LAN & Pareamento** e anote o **PIN de 6 dígitos**.
+3. No PC A, abra o mesmo menu **Rede LAN & Pareamento**: o PC B aparecerá listado automaticamente como `[DESCOBERTO]`.
+4. Selecione **Parear Peer**, digite o PIN de 6 dígitos usando o teclado virtual nativo do Xbox 360 (`XamShowKeyboardUI`) e confirme.
+5. Ambos os consoles exibirão **`[PAREADO/ON]`** e começarão a sincronizar presença, pedidos de amizade, mensagens, sessões e convites automaticamente com notificações nativas (`XNotifyQueueUI`).
+
+### 5.3 Executando 2 Instâncias Independentes no Mesmo PC (Desenvolvimento / Diagnóstico)
+Use variáveis de ambiente para isolar diretórios de dados e portas sem alterar sua instalação pessoal:
+
+```powershell
+# Terminal 1 — Instância A
+$env:UCH_DATA_DIR="C:\temp\uch_a"; $env:UCH_HTTP_PORT="36790"; $env:UCH_LAN_PORT="36791"
+$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_SYSTEM_LINK_PORT="30750"; $env:UCH_HUB_NAME="Hub-Alpha"
+.\src-tauri\target\release\universal-console-hub.exe
+
+# Terminal 2 — Instância B
+$env:UCH_DATA_DIR="C:\temp\uch_b"; $env:UCH_HTTP_PORT="36890"; $env:UCH_LAN_PORT="36891"
+$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_SYSTEM_LINK_PORT="30751"; $env:UCH_HUB_NAME="Hub-Beta"
+.\src-tauri\target\release\universal-console-hub.exe
+```
+
+---
+
+## 6. Limitações Conhecidas e Transparência Técnica
+
+1. **System Link vs. Xbox Live `XSession*` Matchmaking**: A camada `uch_xnet_lan` cobre XNet, VDP/UDP, broadcast System Link fan-out, NAT virtual e QoS para jogos compatíveis com **System Link** (ex.: *Halo 3*, *Halo: Reach*, *Call of Duty*, *Gears of War*, *Borderlands*, *Left 4 Dead*). Títulos XBLA que dependem exclusivamente de matchmaking Xbox Live (`XSessionCreate` / `XSessionSearch` / `XLive*`, como *Minecraft: Xbox 360 Edition*) não possuem navegador de lobby System Link clássico e continuarão exigindo uma camada dedicada de sessão/matchmaking `XOnline` em fase futura.
+2. **Validação em Dois PCs Físicos**: Todo o stack de rede LAN e System Link foi verificado em testes automatizados reais (2 bancos SQLite + 2 servidores HTTP/UDP reais) e em execução ao vivo de 2 processos `universal-console-hub.exe` + 2 processos `xenia_canary.exe` na mesma máquina; o teste final de partida jogável em **dois PCs físicos distintos** com um título System Link permanece como etapa de validação de campo do usuário.
+3. **Sem WAN / Sem Servidores Microsoft**: O sistema é 100% independente e local/LAN; túneis WAN (VPN/ZeroTier/WireGuard) ou voz VoIP não estão implementados nesta fase.

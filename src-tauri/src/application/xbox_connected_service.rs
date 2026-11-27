@@ -30,7 +30,7 @@ use crate::infrastructure::db::xbox_connected_repo::{
 use crate::infrastructure::db::xbox_live_repo::XboxLiveRepository;
 use crate::infrastructure::system::security::SecurityManager;
 use crate::infrastructure::system::xbox_live_http_server::{
-    XboxLiveHttpServer, DEFAULT_XBOX_LIVE_HTTP_PORT,
+    XboxLanBridge, XboxLiveHttpServer, DEFAULT_XBOX_LIVE_HTTP_PORT,
 };
 
 use super::theme_service::ThemePackageService;
@@ -102,6 +102,7 @@ pub struct XboxConnectedService {
     downloads_dir: PathBuf,
     http_server: Arc<Mutex<Option<XboxLiveHttpServer>>>,
     download_controls: Arc<Mutex<HashMap<String, Arc<AtomicU8>>>>,
+    lan_bridge: Option<Arc<dyn XboxLanBridge>>,
 }
 
 impl XboxConnectedService {
@@ -109,6 +110,15 @@ impl XboxConnectedService {
         db: DatabaseManager,
         downloads_dir: PathBuf,
         theme_service: ThemePackageService,
+    ) -> Self {
+        Self::new_with_lan(db, downloads_dir, theme_service, None)
+    }
+
+    pub fn new_with_lan(
+        db: DatabaseManager,
+        downloads_dir: PathBuf,
+        theme_service: ThemePackageService,
+        lan_bridge: Option<Arc<dyn XboxLanBridge>>,
     ) -> Self {
         let connected_repo = XboxConnectedRepository::new(db.clone());
         let _ = connected_repo.seed_default_hub_catalog();
@@ -123,6 +133,7 @@ impl XboxConnectedService {
             downloads_dir,
             http_server,
             download_controls,
+            lan_bridge: lan_bridge.clone(),
         };
         let svc_for_console = svc.clone();
         let console_dl_cb: crate::infrastructure::system::xbox_live_http_server::ConsoleMarketplaceDownloadFn =
@@ -144,10 +155,16 @@ impl XboxConnectedService {
                     "toast": format!("Download concluido: {}", final_dl.title),
                 }))
             });
-        let server = XboxLiveHttpServer::start_with_console_downloader(
+        let preferred_port = std::env::var("UCH_HTTP_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p >= 1024)
+            .unwrap_or(DEFAULT_XBOX_LIVE_HTTP_PORT);
+        let server = XboxLiveHttpServer::start_with_console_downloader_and_lan(
             db,
-            DEFAULT_XBOX_LIVE_HTTP_PORT,
+            preferred_port,
             Some(console_dl_cb),
+            lan_bridge,
         )
         .ok();
         if let Ok(mut guard) = svc.http_server.lock() {
@@ -572,6 +589,60 @@ impl XboxConnectedService {
                     .count()
             })
             .unwrap_or(0);
+        if let Some(lan) = self.lan_bridge.as_ref() {
+            if let Ok(ov) = lan.get_overview(None) {
+                let paired_online = ov
+                    .peers
+                    .iter()
+                    .filter(|p| {
+                        p.trust_status == crate::domain::xbox_lan::LanTrustStatus::Paired
+                            && p.is_online
+                    })
+                    .count();
+                let paired_total = ov
+                    .peers
+                    .iter()
+                    .filter(|p| p.trust_status == crate::domain::xbox_lan::LanTrustStatus::Paired)
+                    .count();
+                let lan_open_sessions = ov
+                    .lan_sessions
+                    .iter()
+                    .filter(|s| s.status != "closed")
+                    .count();
+                let total_open = open_sessions + lan_open_sessions;
+                return NetworkLayerProbe {
+                    layer: NetworkLayerKind::PeerLan,
+                    title: "4. Rede LAN Universal + System Link".to_string(),
+                    connected: ov.lan_server_running && ov.discovery_running,
+                    status_label: if paired_online > 0 {
+                        format!(
+                            "LAN ativa ({paired_online} pareado(s) online, {total_open} salas)"
+                        )
+                    } else if ov.lan_server_running {
+                        format!(
+                            "LAN ativa ({} descoberto(s), {paired_total} pareado(s), {total_open} salas)",
+                            ov.peers.len()
+                        )
+                    } else {
+                        "Servidor LAN parado".to_string()
+                    },
+                    endpoint: Some(format!(
+                        "{}:{} (UDP {} / System Link {})",
+                        ov.identity.local_lan_ip,
+                        ov.identity.lan_http_port,
+                        ov.identity.discovery_port,
+                        ov.identity.system_link_port
+                    )),
+                    latency_ms: None,
+                    detail: format!(
+                        "Instalação '{}' ({}) com descoberta UDP multicast/broadcast, pareamento por PIN + HMAC-SHA256 e transporte System Link UDP na porta {}.",
+                        ov.identity.display_name,
+                        ov.identity.identity_fingerprint,
+                        ov.identity.system_link_port
+                    ),
+                };
+            }
+        }
         if netplay.supports_system_link_lan || netplay.supports_netplay_api {
             NetworkLayerProbe {
                 layer: NetworkLayerKind::PeerLan,
@@ -590,7 +661,7 @@ impl XboxConnectedService {
                 status_label: format!("Apenas Grupo Local no Hub ({open_sessions} salas)"),
                 endpoint: self.local_api_base_url().map(|u| format!("{u}/sessions")),
                 latency_ms: None,
-                detail: "Multiplayer remoto console-a-console não está disponível no build Xenia Guide LLE atual. Salas de Grupo Local (Party Hub) funcionam localmente no aplicativo e ficam expostas em /sessions para futuros forks Netplay.".to_string(),
+                detail: "Camada LAN Hub-to-Hub inativa nesta instância.".to_string(),
             }
         }
     }

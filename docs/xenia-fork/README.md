@@ -1,6 +1,6 @@
-# Xenia Guide HUD Fork — Universal Console Hub In-Console Xbox Live Bridge (`uch_live_bridge`)
+# Xenia Guide HUD Fork — Universal Console Hub In-Console Xbox Live & LAN/System Link Bridge (`uch_live_bridge` + `uch_xnet_lan`)
 
-This directory documents the clean, minimal C++ patchset applied locally to [`c373z/xenia-guide-hud`](https://github.com/c373z/xenia-guide-hud) (branch `xam-lle-dashboard`, base commit `9498cff93c4e7fba45d96e64d76c6f35e69318bd`) to deliver **Universal Xbox Live directly inside the original Xbox 360 Metro 17559 Dashboard (`dash.xex`), Xbox Guide (`hud.xex`), and Xbox 360 games**.
+This directory documents the clean, minimal C++ patchset applied locally to [`c373z/xenia-guide-hud`](https://github.com/c373z/xenia-guide-hud) (branch `xam-lle-dashboard`, base commit `9498cff93c4e7fba45d96e64d76c6f35e69318bd`) to deliver **Universal Xbox Live, Hub-to-Hub LAN networking, and XNet/System Link UDP/VDP infrastructure directly inside the original Xbox 360 Metro 17559 Dashboard (`dash.xex`), Xbox Guide (`hud.xex`), and Xbox 360 games**.
 
 > **Zero Binaries / Zero Proprietary Assets Policy**: No emulator executables (`.exe`), PDBs, console firmware, BIOS, NAND, XEX files, or copyrighted game assets are ever committed to this repository.
 
@@ -9,45 +9,45 @@ This directory documents the clean, minimal C++ patchset applied locally to [`c3
 ```
 Xbox 360 Dashboard (dash.xex 17559), Xbox Guide (hud.xex 17559) & Games
        │  (Hardware Guide button 0x0400 -> kernel_xinputd -> hud.xex
-       │   + 52+ LLE xam.xex import thunks + HLE xam_user fallback
+       │   + 53 LLE xam.xex social/Guide thunks + 58 LLE NetDll_* XNet/System Link thunks
+       │   + HLE xam_user / xam_net / xsocket fallbacks
        │   + AchievementManager::EarnAchievement + native XNotifyQueueUI /
        │     XamShowMessageBoxUI / XamShowKeyboardUI)
        ▼
-Xenia Guide HUD + uch_live_bridge (src/xenia/kernel/uch_live_bridge.{h,cc})
-       │  (Strictly loopback HTTP/1.1 http://127.0.0.1:36090,
-       │   header X-UCH-Console-Bridge: xenia-guide-hud,
-       │   Authorization: Bearer <UCH_LIVE_BRIDGE_TOKEN> from process-private env var)
-       ▼
-Universal Console Hub Local Server (src-tauri/src/infrastructure/system/xbox_live_http_server.rs)
-       │  (SQLite v6 / 42 STRICT tables, SHA-256 Bearer session verification,
-       │   SHA-256 resumable downloader, audit layer = 'xenia_process')
-       ▼
-Native Xbox 360 UI Response Rendered Inside the Console
+Xenia Guide HUD + uch_live_bridge + uch_xnet_lan
+  (src/xenia/kernel/uch_live_bridge.{h,cc} & src/xenia/kernel/uch_xnet_lan.{h,cc})
+       ├── Loopback HTTP/1.1 http://127.0.0.1:36090 (Bearer UCH_LIVE_BRIDGE_TOKEN)
+       │     -> Universal Console Hub Local Server (SQLite v7 / 49 STRICT tables)
+       │        -> Authenticated LAN Peer HTTP (0.0.0.0:36091, HMAC-SHA256) + UDP Discovery (36092)
+       └── Winsock2 System Link UDP/VDP (:3074 / virtualized OS port) + UDP QoS Responder (:3174)
+             -> Direct unicast fan-out to paired LAN peers + LAN broadcast
 ```
 
 ## Security & Authenticity Boundaries
 
-1. **Loopback-Only Enforcement & Zero Microsoft Traffic**: `uch_live_bridge.cc` rejects any URL whose host is not `127.0.0.1`, `localhost`, or `::1`, and intercepts `NetDll_XHttpConnect` so zero requests ever contact official Microsoft Xbox Live servers.
+1. **Loopback-Only Control Plane & Zero Microsoft Traffic**: `uch_live_bridge.cc` rejects any Hub URL whose host is not `127.0.0.1`, `localhost`, or `::1`, intercepts `NetDll_XHttpConnect`, and reports pure LAN `ETHERNET | STATIC` (without `ONLINE/DNS/GATEWAY`) on Dashboard `0xFFFE07D1` so `signin.xex` never attempts automatic Microsoft Xbox Live authentication or triggers `Status Code: d000000f`.
 2. **Process-Private Bearer Authentication**: Universal Console Hub generates a 24-hour SHA-256-hashed session token in `xbox_live_auth_sessions` and passes the raw token to Xenia exclusively via child environment variable `UCH_LIVE_BRIDGE_TOKEN` (never on CLI arguments, never logged).
 3. **Authentic Console Rendering Only**: Every Guide tab (`hud.xex`), toast (`XNotifyQueueUI`, ordinal `0x290`), interactive blade (`XamShowMessageBoxUI`, ordinal `0x2CA`), and virtual keyboard (`XamShowKeyboardUI`, ordinal `0x2C1`) is rendered by the console's own LLE `xam.xex` / `hud.xex` / `huduiskin.xex` / `ximecore.xex` and controlled exclusively with the Xbox 360 gamepad.
-4. **Guide System UI Lock Handoff**: When an online action is triggered inside the open Xbox Guide (`hud.xex`), `ShowNativeMessageBoxBlocking` / `ShowNativeKeyboardBlocking` detect XAM's `ERROR_ACCESS_DENIED (0x5)` lock, automatically dismiss `hud.xex` via `GuideDeliverXenonButton(0x10000000u, 0u, 0u)`, and open the requested native Hub blade seamlessly.
+4. **Guide System UI Lock Handoff**: When an online action (`Join Xbox Live`, `Profile`, `Friends`, `Messages`, `Marketplace`, etc.) is triggered inside the open Xbox Guide (`hud.xex`), `ShowNativeMessageBoxBlocking` / `ShowNativeKeyboardBlocking` detect XAM's `ERROR_ACCESS_DENIED (0x5)` lock, dismiss `hud.xex` via `GuideDeliverXenonButton(0x10000000u, 0u, 0u)`, and open the requested native Hub blade seamlessly.
 5. **Non-Destructive Backup**: Before deploying a custom-built `xenia_canary.exe` into `emulators/XENIA_GUIDE_HUD/`, the original executable is always preserved at `emulators/XENIA_GUIDE_HUD/xenia_canary.exe.orig.bak`.
 
 ## Modified / Added Files in Upstream `c373z/xenia-guide-hud`
 
-All 15 modified/added source files are captured as a clean UTF-8 patch in [`uch_live_bridge.patch`](./uch_live_bridge.patch):
+All 19 modified/added source files are captured as a clean UTF-8 patch in [`uch_live_bridge.patch`](./uch_live_bridge.patch):
 
-- `src/xenia/kernel/uch_live_bridge.h` / `src/xenia/kernel/uch_live_bridge.cc` — Loopback WinHTTP client with `UCH_LIVE_BRIDGE_TOKEN` Bearer auth, `hud.xex` readiness barrier (`NotifyHudLoaded`), title presence reporting (`NotifyTitleLoaded`), real achievement sync (`NotifyAchievementUnlocked`), native `xam.xex` toast (`XNotifyQueueUI` gated on user-0 sign-in + return check) / dialog (`XamShowMessageBoxUI` with automatic Guide `0x5` lock handoff) / virtual keyboard (`XamShowKeyboardUI`), 52 runtime-verified `xam.xex` import thunk trampolines across `dash.xex` (26), `Xam.Community.xex` (6), `hud.xex` (13), and `signin.xex` (7) plus safe game module hooking (`--uch_live_hook_games=true`), full interactive blades (`Perfil & Conquistas`, `Amigos & Pedidos` with add/accept/decline/remove, `Mensagens` inbox/sent/conversations/compose, `Marketplace`, `Grupos & Presenca`, `Offline + Reconectar`), and background notification poller with exponential backoff reconnection.
-- `src/xenia/kernel/kernel_flags.{h,cc}` — Adds `--uch_live_enabled`, `--uch_live_api_url`, `--uch_live_profile_xuid`, `--uch_live_override_signin_state`, `--uch_live_guide_online_mode` (default `false` so retail 17559 `hud.xex` preserves its crisp 4-tab layout), `--uch_live_hook_games` (default `true`), `--uch_live_poll_interval_seconds`.
-- `src/xenia/kernel/xam/achievement_manager.cc` — Hooks `AchievementManager::EarnAchievement` to forward real unlocked Xbox 360 achievements to `uch::NotifyAchievementUnlocked` (native console toast + `POST /api/v1/console/achievements/unlock`).
-- `src/xenia/kernel/xam/xam_user.cc` — HLE fallbacks for `XamUserCheckPrivilege_entry` and `XamUserAreUsersFriends_entry` aligned with Universal Xbox Live Hub state.
-- `src/xenia/kernel/CMakeLists.txt` — Links `winhttp` on Windows.
-- `src/xenia/emulator.cc` — Chains `uch::InstallModuleXamHooks` onto `user_module_loaded_hook` and `hud.xex` loading, calls `uch::NotifyTitleLoaded` on title launch, deduplicates hardware Guide button `0x0400` with `kernel_xinputd`, preserves `LB + RB + Back` (`0x0320`) fast portal chord, starts `uch::StartBackgroundBridge`, and calls `uch::Shutdown` in `Emulator::PowerOff`.
-- `CMakeLists.txt`, `src/xenia/CMakeLists.txt`, `src/xenia/gpu/CMakeLists.txt`, `src/xenia/gpu/null/CMakeLists.txt`, `src/xenia/app/CMakeLists.txt`, `src/xenia/gpu/null/null_graphics_system.cc`, `src/xenia/app/xenia_main.cc` — Adds optional `-DXENIA_ENABLE_VULKAN=OFF` for clean Windows D3D12 builds with Visual Studio BuildTools + Windows SDK `fxc.exe`.
+- `src/xenia/kernel/uch_live_bridge.h` / `src/xenia/kernel/uch_live_bridge.cc` — Loopback WinHTTP client with `UCH_LIVE_BRIDGE_TOKEN` Bearer auth, `hud.xex` readiness barrier (`NotifyHudLoaded`), title presence reporting (`NotifyTitleLoaded`) with `g_in_game` preservation so direct game boot never gets overwritten by `in_dashboard`, real achievement sync (`NotifyAchievementUnlocked`), native `xam.xex` toasts/dialogs/virtual keyboard, 53 system/Guide `xam.xex` import hooks (`dash`: 26, `hud`: 14 including `XamUserLogon` + `XamShowLiveUpsellUIEx`, `signin`: 7, `Xam.Community`: 6) plus 58 game `NetDll_*` hooks (`kMaxHookSlots = 512`), full interactive blades (`Perfil & Conquistas`, `Amigos & Pedidos`, `Mensagens`, `Marketplace`, `Sessoes & Convites`, **`Rede LAN & Pareamento`** with live PIN + peer pairing/revocation, `Offline + Reconectar`), and background notification poller.
+- `src/xenia/kernel/uch_xnet_lan.h` / `src/xenia/kernel/uch_xnet_lan.cc` — Real Winsock2-backed XNet + System Link UDP/VDP engine: real LAN IPv4 + unique colon-parsed MAC from Hub `localMacHex`, CSPRNG `XNetCreateKey`, `XNetRegisterKey`/`UnregisterKey`, virtual `10.36.x.y` NAT table, logical-to-OS System Link port virtualization (`3074`/`1000` <-> `--uch_xnet_system_link_port`), paired-peer unicast broadcast fan-out via `/api/v1/console/systemlink/{peers,announce}`, real UDP QoS responder (`sl_port + 100`) + `XNetQosListen`/`Lookup`/`Release`, Dashboard vs. Game `XNetGetTitleXnAddr` flags, and Winsock2 UDP/VDP/TCP socket table (`WSASendTo`, `WSARecvFrom`, `select`, `WSAEventSelect`).
+- `src/xenia/kernel/xam/xam_net.cc` / `src/xenia/kernel/xsocket.cc` — HLE fallback delegation to `uch_xnet_lan`, real HLE `NetDll_WSARecvFrom`, missing `XNet*` exports, and IPv4/port endian fix in `XSocket::SendTo`.
+- `src/xenia/kernel/kernel_flags.{h,cc}` — Adds `--uch_live_enabled`, `--uch_live_api_url`, `--uch_live_profile_xuid`, `--uch_live_override_signin_state`, `--uch_live_guide_online_mode` (default `false`), `--uch_live_hook_games` (default `true`), `--uch_live_poll_interval_seconds`, `--uch_xnet_lan_enabled`, `--uch_xnet_lan_ip`, and `--uch_xnet_system_link_port`.
+- `src/xenia/kernel/xam/achievement_manager.cc` — Hooks `AchievementManager::EarnAchievement` to forward real unlocked Xbox 360 achievements to `uch::NotifyAchievementUnlocked`.
+- `src/xenia/kernel/xam/xam_user.cc` — HLE fallbacks for `XamUserCheckPrivilege_entry` and `XamUserAreUsersFriends_entry`.
+- `src/xenia/kernel/CMakeLists.txt` — Links `winhttp` and `ws2_32` on Windows.
+- `src/xenia/emulator.cc` — Chains `uch::InstallModuleXamHooks`, `uch::NotifyTitleLoaded`, hardware Guide button deduplication (`0x0400`), `LB + RB + Back` (`0x0320`) fast portal chord, `uch::StartBackgroundBridge`, and clean shutdown.
+- `CMakeLists.txt`, `src/xenia/CMakeLists.txt`, `src/xenia/gpu/CMakeLists.txt`, `src/xenia/gpu/null/CMakeLists.txt`, `src/xenia/app/CMakeLists.txt`, `src/xenia/gpu/null/null_graphics_system.cc`, `src/xenia/app/xenia_main.cc` — Optional `-DXENIA_ENABLE_VULKAN=OFF` support for clean Windows D3D12 builds with Visual Studio BuildTools + Windows SDK `fxc.exe`.
 
 ## In-Console Controller Access
 
-- **Authentic Xbox Guide Button (`0x0400`)**: Press the Xbox Guide button on your Xbox 360 controller in the Dashboard or inside games to open/close the real Xbox 360 Guide (`hud.xex`). Inside the Guide, selecting **`Join Xbox Live`**, **`Profile`**, **`Achievements`**, **`Friends`**, **`Messages`**, **`Party`**, or **`Marketplace`** hands off seamlessly into the corresponding Universal Xbox Live native blade backed by `127.0.0.1:36090`.
+- **Authentic Xbox Guide Button (`0x0400`)**: Press the Xbox Guide button on your Xbox 360 controller in the Dashboard or inside games to open the real Xbox 360 Guide (`hud.xex`). Selecting **`Join Xbox Live`** cleanly opens the authenticated **`Universal Xbox Live - Conectado`** portal (zero `d000000f`), with full controller access to **Perfil & Conquistas**, **Amigos & Pedidos**, **Mensagens**, **Marketplace**, **Sessões & Convites**, and **Rede LAN & Pareamento**.
 - **Fast Portal Chord (anywhere inside Dashboard, Guide, or Game)**: Hold **`LB + RB + Back`** to open the native **Universal Xbox Live** Portal directly, navigated with `D-Pad`, `A`, and `B`.
 
 ## Reproducing the Local Windows D3D12 Build

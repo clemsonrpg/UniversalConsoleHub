@@ -234,7 +234,7 @@ index b5059db..33934b8 100644
  #else
    // This is a null graphics system, but we still setup vulkan because UI needs
 diff --git a/src/xenia/kernel/CMakeLists.txt b/src/xenia/kernel/CMakeLists.txt
-index 452ae48..45c18bc 100644
+index 452ae48..24025c9 100644
 --- a/src/xenia/kernel/CMakeLists.txt
 +++ b/src/xenia/kernel/CMakeLists.txt
 @@ -18,6 +18,9 @@ endif()
@@ -242,16 +242,16 @@ index 452ae48..45c18bc 100644
    aes_128 fmt zlib-ng pugixml xenia-apu xenia-base xenia-cpu xenia-hid xenia-vfs
  )
 +if(WIN32)
-+  target_link_libraries(xenia-kernel PUBLIC winhttp)
++  target_link_libraries(xenia-kernel PUBLIC winhttp ws2_32)
 +endif()
  xe_target_defaults(xenia-kernel)
  
  if(XENIA_BUILD_TESTS)
 diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
-index 16c4b0b..bdcc46b 100644
+index 16c4b0b..f7f98b6 100644
 --- a/src/xenia/kernel/kernel_flags.cc
 +++ b/src/xenia/kernel/kernel_flags.cc
-@@ -3187,3 +3187,40 @@ DEFINE_bool(kernel_oobe_force, false,
+@@ -3187,3 +3187,55 @@ DEFINE_bool(kernel_oobe_force, false,
              "later guest xconfig write persists the whole block, so point it "
              "at a scratch run folder, never the user's own (phase 1099z165).",
              "Kernel");
@@ -292,11 +292,26 @@ index 16c4b0b..bdcc46b 100644
 +             "Polling interval in seconds for Universal Console Hub console "
 +             "notifications.",
 +             "Guide");
++
++DEFINE_bool(uch_xnet_lan_enabled, true,
++            "Enable Universal Console Hub real XNet + System Link UDP/VDP LAN "
++            "networking engine for Xbox 360 titles (zero Microsoft servers).",
++            "Guide");
++
++DEFINE_int32(uch_xnet_system_link_port, 3074,
++             "Local UDP port used by Universal Console Hub XNet / System Link "
++             "(default 3074; override for multiple local instances).",
++             "Guide");
++
++DEFINE_string(uch_xnet_lan_ip, "",
++              "Optional LAN IPv4 address advertised by XNetGetTitleXnAddr "
++              "(auto-detected from host NIC when empty).",
++              "Guide");
 diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
-index 7f0d4c0..6931d97 100644
+index 7f0d4c0..e6d7b13 100644
 --- a/src/xenia/kernel/kernel_flags.h
 +++ b/src/xenia/kernel/kernel_flags.h
-@@ -424,5 +424,12 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+@@ -424,5 +424,15 @@ DECLARE_bool(guide_rerun_sysapp_pass);
  DECLARE_bool(guide_watch_write_early);
  DECLARE_bool(kernel_oobe_on_fresh_console);
  DECLARE_bool(kernel_oobe_force);
@@ -307,14 +322,17 @@ index 7f0d4c0..6931d97 100644
 +DECLARE_bool(uch_live_guide_online_mode);
 +DECLARE_bool(uch_live_hook_games);
 +DECLARE_int32(uch_live_poll_interval_seconds);
++DECLARE_bool(uch_xnet_lan_enabled);
++DECLARE_int32(uch_xnet_system_link_port);
++DECLARE_string(uch_xnet_lan_ip);
  
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..a3e6649
+index 0000000..30911d4
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,2516 @@
+@@ -0,0 +1,2876 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -337,6 +355,7 @@ index 0000000..a3e6649
 + */
 +
 +#include "xenia/kernel/uch_live_bridge.h"
++#include "xenia/kernel/uch_xnet_lan.h"
 +
 +#include <algorithm>
 +#include <array>
@@ -1047,6 +1066,7 @@ index 0000000..a3e6649
 +                            const std::string& preset_target);
 +void RunMarketplaceBlade(xe::Emulator* emulator);
 +void RunSessionsBlade(xe::Emulator* emulator);
++void RunLanNetworkBlade(xe::Emulator* emulator);
 +void RunHubPortalBlade(xe::Emulator* emulator);
 +
 +void RunPresenceToggleFlow(xe::Emulator* emulator) {
@@ -1788,10 +1808,184 @@ index 0000000..a3e6649
 +  }
 +}
 +
++void RunLanNetworkBlade(xe::Emulator* emulator) {
++  for (int loop = 0; loop < 10 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/lan/peers" + ActiveXuidQuery());
++    if (!r.ok) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Rede LAN Universal")) {
++        continue;
++      }
++      return;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject()) {
++      return;
++    }
++
++    std::string my_name = "Universal Hub";
++    std::string my_ip = "127.0.0.1";
++    std::string my_pin = "------";
++    std::string my_fp = "";
++    int64_t my_http_port = 36091;
++    int64_t my_sl_port = 3074;
++    if (doc.HasMember("identity") && doc["identity"].IsObject()) {
++      const auto& id = doc["identity"];
++      my_name = JsonString(id, "displayName", "Universal Hub");
++      my_ip = JsonString(id, "localLanIp", "127.0.0.1");
++      my_pin = JsonString(id, "pairingCode", "------");
++      my_fp = JsonString(id, "identityFingerprint");
++      my_http_port = JsonInt64(id, "lanHttpPort", 36091);
++      my_sl_port = JsonInt64(id, "systemLinkPort", 3074);
++    }
++
++    struct PeerItem {
++      std::string id;
++      std::string name;
++      std::string ip;
++      int64_t http_port;
++      std::string trust;
++      std::string gamertag;
++      bool online;
++    };
++    std::vector<PeerItem> peers;
++    if (doc.HasMember("peers") && doc["peers"].IsArray()) {
++      for (const auto& p : doc["peers"].GetArray()) {
++        peers.push_back(PeerItem{
++            JsonString(p, "installationId"),
++            JsonString(p, "displayName", "Hub LAN"),
++            JsonString(p, "lastIp"),
++            JsonInt64(p, "lanHttpPort", 36091),
++            JsonString(p, "trustStatus", "discovered"),
++            JsonString(p, "activeGamertag"),
++            JsonBool(p, "isOnline", false),
++        });
++      }
++    }
++
++    std::string body = fmt::format(
++        "REDE LAN UNIVERSAL XBOX LIVE (Zero Microsoft)\n"
++        "Este PC: {} ({}:{} | SL {})\n"
++        "PIN de Pareamento: {} | ID: {}\n\n",
++        my_name, my_ip, my_http_port, my_sl_port, my_pin, my_fp.substr(0, 14));
++
++    if (peers.empty()) {
++      body += "Nenhum outro Hub descoberto na rede local ainda.\n"
++              "Abra o Universal Console Hub em outro PC na mesma rede "
++              "ou use Parear via IP.";
++    } else {
++      size_t shown = 0;
++      for (const auto& p : peers) {
++        const char* st = (p.trust == "paired")
++                             ? (p.online ? "PAREADO/ON" : "PAREADO/OFF")
++                             : (p.trust == "revoked" ? "REVOGADO" : "DESCOBERTO");
++        body += fmt::format("- {} [{}] {} ({})\n", p.name, st,
++                            p.gamertag.empty() ? "sem perfil" : p.gamertag,
++                            p.ip);
++        if (++shown >= 4) break;
++      }
++    }
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Universal Live - Rede LAN", body,
++        {"Parear Peer", "Novo PIN / Revogar", "Voltar"});
++    if (btn == 0) {
++      std::string target_id;
++      std::string target_ip;
++      int64_t target_port = 36091;
++      for (const auto& p : peers) {
++        if (p.trust != "paired") {
++          target_id = p.id;
++          target_ip = p.ip;
++          target_port = p.http_port;
++          break;
++        }
++      }
++      if (target_id.empty()) {
++        if (!ShowNativeKeyboardBlocking(
++                emulator, "IP do Outro Computador LAN",
++                "Digite o IPv4 local do outro Universal Console Hub:",
++                "192.168.1.", &target_ip)) {
++          continue;
++        }
++      }
++      std::string pin;
++      if (!ShowNativeKeyboardBlocking(
++              emulator, "PIN de Pareamento (6 digitos)",
++              "Digite o PIN exibido no outro Universal Console Hub:", "",
++              &pin)) {
++        continue;
++      }
++      const std::string payload = target_id.empty()
++                                      ? fmt::format(
++                                            "{{\"peerIp\":{},\"peerPort\":{},"
++                                            "\"pairingCode\":{}}}",
++                                            EscapeJsonString(target_ip),
++                                            target_port, EscapeJsonString(pin))
++                                      : fmt::format(
++                                            "{{\"peerInstallationId\":{},"
++                                            "\"pairingCode\":{}}}",
++                                            EscapeJsonString(target_id),
++                                            EscapeJsonString(pin));
++      const HttpResult pr =
++          HttpRequestLocalHub("POST", "/api/v1/console/lan/pair", payload);
++      if (pr.ok) {
++        QueueNativeToast(emulator, 1u, "Peer LAN pareado com sucesso!");
++      } else {
++        QueueNativeToast(emulator, 12u, "Pareamento LAN recusado (PIN/rede)");
++      }
++      continue;
++    } else if (btn == 1) {
++      std::string first_paired_id;
++      std::string first_paired_name;
++      for (const auto& p : peers) {
++        if (p.trust == "paired") {
++          first_paired_id = p.id;
++          first_paired_name = p.name;
++          break;
++        }
++      }
++      const int abtn = ShowNativeMessageBoxBlocking(
++          emulator, "Rede LAN - Seguranca",
++          fmt::format("PIN atual: {}\n\nEscolha uma acao de seguranca LAN:",
++                      my_pin),
++          {"Gerar Novo PIN",
++           first_paired_id.empty() ? "Sincronizar Peers"
++                                   : ("Revogar " + first_paired_name.substr(0, 12)),
++           "Voltar"});
++      if (abtn == 0) {
++        const HttpResult rr =
++            HttpRequestLocalHub("POST", "/api/v1/console/lan/rotate-pin", "{}");
++        if (rr.ok) {
++          QueueNativeToast(emulator, 3u, "Novo PIN LAN gerado");
++        }
++      } else if (abtn == 1) {
++        if (!first_paired_id.empty()) {
++          const std::string rpay = fmt::format(
++              "{{\"peerInstallationId\":{}}}", EscapeJsonString(first_paired_id));
++          const HttpResult rv =
++              HttpRequestLocalHub("POST", "/api/v1/console/lan/revoke", rpay);
++          if (rv.ok) {
++            QueueNativeToast(emulator, 12u,
++                             "Peer LAN revogado: " + first_paired_name);
++          }
++        } else {
++          HttpRequestLocalHub("POST", "/api/v1/console/lan/reconcile", "{}");
++          QueueNativeToast(emulator, 3u, "Peers LAN sincronizados");
++        }
++      }
++      continue;
++    } else {
++      return;
++    }
++  }
++}
++
 +void RunSessionsBlade(xe::Emulator* emulator) {
-+  for (int loop = 0; loop < 6 && !g_stop.load(); ++loop) {
-+    const HttpResult r =
-+        HttpRequestLocalHub("GET", "/api/v1/console/sessions");
++  for (int loop = 0; loop < 8 && !g_stop.load(); ++loop) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/sessions" + ActiveXuidQuery());
 +    if (!r.ok) {
 +      if (ShowOfflineNoticeWithReconnect(emulator, "Grupos e Sessoes")) {
 +        continue;
@@ -1803,11 +1997,61 @@ index 0000000..a3e6649
 +    if (doc.HasParseError() || !doc.IsObject()) {
 +      return;
 +    }
++
++    // Handle pending incoming LAN session invites first
++    if (doc.HasMember("incomingInvites") && doc["incomingInvites"].IsArray() &&
++        !doc["incomingInvites"].GetArray().Empty()) {
++      const auto& inv = doc["incomingInvites"].GetArray()[0];
++      const std::string inv_id = JsonString(inv, "id");
++      const std::string sender = JsonString(inv, "senderGamertag", "Amigo");
++      const std::string game = JsonString(inv, "gameTitle", "Sessao LAN");
++      const std::string code = JsonString(inv, "joinCode");
++      const int ibtn = ShowNativeMessageBoxBlocking(
++          emulator, "Convite de Sessao LAN",
++          fmt::format("CONVITE RECEBIDO ({} pendente(s))\n\n"
++                      "De: {}\nJogo: {}\nCodigo: {}\n\n"
++                      "Aceitar entra automaticamente na sessao LAN/System Link.",
++                      doc["incomingInvites"].GetArray().Size(), sender, game,
++                      code),
++          {"Aceitar Convite", "Recusar", "Ver Sessoes"});
++      if (ibtn == 0 || ibtn == 1) {
++        const std::string payload = fmt::format(
++            "{{\"inviteId\":{},\"action\":{}}}", EscapeJsonString(inv_id),
++            EscapeJsonString(ibtn == 0 ? "accept" : "decline"));
++        const HttpResult rr = HttpRequestLocalHub(
++            "POST", "/api/v1/console/sessions/invite/respond", payload);
++        if (rr.ok) {
++          QueueNativeToast(
++              emulator, 2u,
++              ibtn == 0 ? ("Entrou na sessao: " + game)
++                        : ("Convite recusado: " + game));
++        }
++        continue;
++      } else if (ibtn != 2) {
++        return;
++      }
++    }
++
 +    const int64_t open_cnt = JsonInt64(doc, "openCount");
 +    std::string body = fmt::format(
-+        "Grupos e Sessoes Locais (Universal Xbox Live)\n"
++        "Sessoes LAN & System Link (Universal Xbox Live)\n"
 +        "Salas abertas: {}\n\n",
 +        open_cnt);
++
++    struct SessItem {
++      std::string id;
++      std::string title;
++      std::string host;
++      std::string code;
++      std::string status;
++      std::string lan_ip;
++      int64_t sl_port;
++      size_t players;
++      int64_t max_players;
++      bool is_lan;
++    };
++    std::vector<SessItem> list;
++    std::string latest_id;
 +    std::string latest_code = "LOCAL";
 +    std::string latest_title;
 +    {
@@ -1817,27 +2061,45 @@ index 0000000..a3e6649
 +    if (doc.HasMember("sessions") && doc["sessions"].IsArray()) {
 +      const auto& arr = doc["sessions"].GetArray();
 +      if (arr.Empty()) {
-+        body += "Nenhuma sala ativa no momento. Crie um grupo abaixo!";
++        body += "Nenhuma sala ativa na LAN ou Hub. Crie uma abaixo!";
 +      } else {
 +        size_t shown = 0;
 +        for (const auto& s : arr) {
++          const std::string sid = JsonString(s, "id");
 +          const std::string title = JsonString(s, "gameTitle", "Sessao");
 +          const std::string host = JsonString(s, "hostGamertag", "Host");
 +          const std::string code = JsonString(s, "joinCode");
 +          const std::string st = JsonString(s, "status", "open");
-+          if (shown == 0 && !code.empty()) {
-+            latest_code = code;
-+            latest_title = title;
++          const std::string ip = JsonString(s, "hostLanIp");
++          const int64_t slp = JsonInt64(s, "systemLinkPort", 3074);
++          const int64_t maxp = JsonInt64(s, "maxPlayers", 8);
++          const bool is_lan = JsonBool(s, "isLan", false);
++          size_t pcnt = 1;
++          if (s.HasMember("participants") && s["participants"].IsArray()) {
++            pcnt = s["participants"].GetArray().Size();
 +          }
-+          body += fmt::format("- {} (Host: {}, Cod: {}, {})\n", title, host,
-+                              code, st);
-+          if (++shown >= 5) break;
++          if (st != "closed") {
++            list.push_back(SessItem{sid, title, host, code, st, ip, slp, pcnt,
++                                    maxp, is_lan});
++            if (latest_id.empty()) {
++              latest_id = sid;
++              latest_code = code;
++              latest_title = title;
++            }
++          }
++          if (shown < 4) {
++            body += fmt::format("- {} {} ({}/{} | Host: {} | {})\n",
++                                is_lan ? "[LAN]" : "[Local]",
++                                title.substr(0, 22), pcnt, maxp, host, code);
++            ++shown;
++          }
 +        }
 +      }
 +    }
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Grupos", body,
-+        {"Criar Grupo", "Convidar Amigo", "Fechar"});
++        emulator, "Universal Live - Sessoes LAN", body,
++        {"Criar Sessao LAN", list.empty() ? "Convidar Amigo" : "Entrar / Sair",
++         "Convidar Amigo"});
 +    if (btn == 0) {
 +      std::string title_now;
 +      uint32_t tid_now = 0;
@@ -1848,7 +2110,7 @@ index 0000000..a3e6649
 +      }
 +      const std::string payload = fmt::format(
 +          "{{\"hostXuid\":{},\"titleIdHex\":\"{:08X}\",\"gameTitle\":{},"
-+          "\"maxPlayers\":8}}",
++          "\"sessionMode\":\"system_link_lan\",\"isLan\":true,\"maxPlayers\":8}}",
 +          EscapeJsonString(ActiveXuidValue()), tid_now,
 +          EscapeJsonString(title_now));
 +      const HttpResult cr = HttpRequestLocalHub(
@@ -1857,25 +2119,53 @@ index 0000000..a3e6649
 +        rapidjson::Document cdoc;
 +        cdoc.Parse(cr.body.c_str(), cr.body.size());
 +        const std::string toast =
-+            JsonString(cdoc, "toast", "Grupo local criado no Universal Live");
++            JsonString(cdoc, "toast", "Sessao LAN criada no Universal Live");
 +        QueueNativeToast(emulator, 3u, toast);
 +      }
 +      continue;
-+    } else if (btn == 1) {
++    } else if (btn == 1 && !list.empty()) {
++      const auto& s = list[0];
++      const std::string sbody = fmt::format(
++          "Sessao: {} ({})\nHost: {} | Jogadores: {}/{}\n"
++          "Endpoint System Link: {}:{}\nCodigo: {}",
++          s.title, s.is_lan ? "LAN / System Link" : "Grupo Local", s.host,
++          s.players, s.max_players, s.lan_ip.empty() ? "127.0.0.1" : s.lan_ip,
++          s.sl_port, s.code);
++      const int sbtn = ShowNativeMessageBoxBlocking(
++          emulator, "Sessao - " + s.code, sbody,
++          {"Entrar", "Sair da Sessao", "Voltar"});
++      if (sbtn == 0 || sbtn == 1) {
++        const std::string ep = (sbtn == 0) ? "/api/v1/console/sessions/join"
++                                           : "/api/v1/console/sessions/leave";
++        const std::string pay = fmt::format(
++            "{{\"xuid\":{},\"sessionId\":{}}}",
++            EscapeJsonString(ActiveXuidValue()), EscapeJsonString(s.id));
++        const HttpResult sr = HttpRequestLocalHub("POST", ep, pay);
++        if (sr.ok) {
++          QueueNativeToast(emulator, 3u,
++                           sbtn == 0 ? ("Entrou em " + s.title)
++                                     : ("Saiu de " + s.title));
++        }
++      }
++      continue;
++    } else if (btn == 1 || btn == 2) {
 +      std::string target_gt;
 +      if (ShowNativeKeyboardBlocking(
-+              emulator, "Convidar Amigo para Grupo",
-+              "Digite o Gamertag do amigo para enviar convite:", "",
++              emulator, "Convidar Amigo para Sessao",
++              "Digite o Gamertag do amigo (local ou LAN pareado):", "",
 +              &target_gt)) {
 +        const std::string payload = fmt::format(
-+            "{{\"hostXuid\":{},\"recipientGamertag\":{},\"gameTitle\":{},"
-+            "\"joinCode\":{}}}",
-+            EscapeJsonString(ActiveXuidValue()), EscapeJsonString(target_gt),
-+            EscapeJsonString(latest_title), EscapeJsonString(latest_code));
++            "{{\"hostXuid\":{},\"sessionId\":{},\"recipientGamertag\":{},"
++            "\"gameTitle\":{},\"joinCode\":{}}}",
++            EscapeJsonString(ActiveXuidValue()), EscapeJsonString(latest_id),
++            EscapeJsonString(target_gt), EscapeJsonString(latest_title),
++            EscapeJsonString(latest_code));
 +        const HttpResult ir = HttpRequestLocalHub(
 +            "POST", "/api/v1/console/sessions/invite", payload);
 +        if (ir.ok) {
 +          QueueNativeToast(emulator, 2u, "Convite enviado para " + target_gt);
++        } else {
++          QueueNativeToast(emulator, 12u, "Falha ao convidar " + target_gt);
 +        }
 +      }
 +      continue;
@@ -1908,6 +2198,10 @@ index 0000000..a3e6649
 +    int64_t pending_reqs = 0;
 +    int64_t unread_msgs = 0;
 +    int64_t mkt_cnt = 0;
++    int64_t lan_paired = 0;
++    int64_t lan_online = 0;
++    int64_t sl_port = 3074;
++    std::string lan_pin = "------";
 +    if (!doc.HasParseError() && doc.IsObject()) {
 +      g_hub_connected.store(true);
 +      auth_ok = JsonBool(doc, "authVerified", false);
@@ -1933,6 +2227,10 @@ index 0000000..a3e6649
 +      pending_reqs = JsonInt64(doc, "pendingRequestsCount");
 +      unread_msgs = JsonInt64(doc, "unreadMessagesCount");
 +      mkt_cnt = JsonInt64(doc, "marketplaceItemsCount");
++      lan_paired = JsonInt64(doc, "lanPeersPairedCount");
++      lan_online = JsonInt64(doc, "lanPeersOnlineCount");
++      sl_port = JsonInt64(doc, "lanSystemLinkPort", 3074);
++      lan_pin = JsonString(doc, "lanPairingCode", "------");
 +    }
 +
 +    const std::string body = fmt::format(
@@ -1940,10 +2238,11 @@ index 0000000..a3e6649
 +        "Servidor: {} (Zero servidores Microsoft)\n\n"
 +        "Perfil: {} ({}) | Presenca: {}\n"
 +        "XUID: {} | Gamerscore: {}G\n"
-+        "Amigos online: {} | Pedidos: {} | Mensagens: {} | Loja: {}",
++        "Amigos online: {} | Pedidos: {} | Mensagens: {}\n"
++        "Rede LAN: {} pareado(s) ({} on) | PIN: {} | SL: {}",
 +        auth_ok ? "Autenticado" : "Rede Local", NormalizeBaseUrl(), gt,
 +        is_gold ? "Gold Virtual" : "Conta Local", pres, xuid, gs, friends_on,
-+        pending_reqs, unread_msgs, mkt_cnt);
++        pending_reqs, unread_msgs, lan_paired, lan_online, lan_pin, sl_port);
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
 +        emulator, "Universal Xbox Live - Conectado", body,
@@ -1956,20 +2255,32 @@ index 0000000..a3e6649
 +      return;
 +    } else if (btn == 2) {
 +      const std::string body2 = fmt::format(
-+          "Universal Xbox Live — Servicos do Console\n\n"
-+          "Mensagens nao lidas: {}\n"
-+          "Itens no Marketplace: {}\n"
++          "Universal Xbox Live — Servicos & Rede LAN\n\n"
++          "Mensagens nao lidas: {} | Marketplace: {} itens\n"
++          "Peers LAN: {} pareado(s) | PIN: {} | System Link: {}\n"
 +          "Presenca atual: {} ({})",
-+          unread_msgs, mkt_cnt, pres, gt);
++          unread_msgs, mkt_cnt, lan_paired, lan_pin, sl_port, pres, gt);
 +      const int btn2 = ShowNativeMessageBoxBlocking(
 +          emulator, "Universal Xbox Live - Servicos", body2,
-+          {"Mensagens", "Marketplace", "Grupos & Presenca"});
++          {"Mensagens", "LAN & Sessoes", "Marketplace"});
 +      if (btn2 == 0) {
 +        RunMessagesBlade(emulator);
 +      } else if (btn2 == 1) {
-+        RunMarketplaceBlade(emulator);
++        const int btn3 = ShowNativeMessageBoxBlocking(
++            emulator, "Universal Live - LAN & Sessoes",
++            fmt::format("PIN LAN deste PC: {}\nSystem Link UDP: {}\n\n"
++                        "Escolha o servico LAN:",
++                        lan_pin, sl_port),
++            {"Sessoes & Convites", "Rede LAN & Pareamento", "Alterar Presenca"});
++        if (btn3 == 0) {
++          RunSessionsBlade(emulator);
++        } else if (btn3 == 1) {
++          RunLanNetworkBlade(emulator);
++        } else if (btn3 == 2) {
++          RunPresenceToggleFlow(emulator);
++        }
 +      } else if (btn2 == 2) {
-+        RunSessionsBlade(emulator);
++        RunMarketplaceBlade(emulator);
 +      }
 +      return;
 +    } else {
@@ -2017,6 +2328,7 @@ index 0000000..a3e6649
 +  kShowGamerCardUI,
 +  kShowAchievementsUI,
 +  kShowLivePortalUI,
++  kHudUserLogon,
 +  kGetMembershipTier,
 +  kGetMembershipTierFromXuid,
 +  kGetSubscriptionType,
@@ -2026,17 +2338,19 @@ index 0000000..a3e6649
 +  kGetSigninState,
 +  kXNetEthernetLinkStatus,
 +  kXHttpConnectBlockMicrosoft,
++  kXNetLanDispatch,
 +};
 +
 +struct ThunkHookSlot {
 +  HookKind kind = HookKind::kNone;
 +  uint32_t real_addr = 0;
++  uint32_t ordinal = 0;
 +  bool is_hud_module = false;
 +  bool is_game_module = false;
 +  std::string name;
 +};
 +
-+constexpr size_t kMaxHookSlots = 256;
++constexpr size_t kMaxHookSlots = 512;
 +ThunkHookSlot g_slots[kMaxHookSlots];
 +std::atomic<size_t> g_slots_used{0};
 +
@@ -2106,6 +2420,41 @@ index 0000000..a3e6649
 +      SpawnConsoleBlade(&RunHubPortalBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
++
++    case HookKind::kHudUserLogon: {
++      // Retail 17559 hud.xex invokes XamUserLogon when user selects "Join Xbox
++      // Live" inside the Guide. Authenticate directly against our independent
++      // Universal Console Hub (ZERO Microsoft traffic) and open the authenticated
++      // Universal Xbox Live Portal cleanly (eliminating Status Code d000000f!).
++      XELOGI("[UCH-Live] Intercepted hud {} -> authenticating Universal Xbox Live session",
++             slot->name);
++      if (RefreshBootstrapFromHub()) {
++        RefreshFriendsCacheFromHub();
++        SpawnConsoleBlade(&RunHubPortalBlade, true);
++      } else {
++        SpawnConsoleBlade(
++            [](xe::Emulator* emu) {
++              if (ShowOfflineNoticeWithReconnect(
++                      emu, "Entrar no Universal Xbox Live")) {
++                RunHubPortalBlade(emu);
++              }
++            },
++            true);
++      }
++      ctx->r[3] = kXErrorSuccess;
++      return;
++    }
++
++    case HookKind::kXNetLanDispatch: {
++      if (uch_xnet::DispatchLleNetDllHook(ctx, ks, slot->ordinal, slot->name,
++                                          slot->real_addr)) {
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
 +
 +    case HookKind::kGetMembershipTier:
 +    case HookKind::kGetMembershipTierFromXuid:
@@ -2288,7 +2637,10 @@ index 0000000..a3e6649
 +const auto g_trampolines =
 +    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
 +
-+HookKind ClassifyXamExport(const std::string& name, bool is_game) {
++HookKind ClassifyXamExport(const std::string& name, bool is_game, bool is_hud) {
++  if (is_hud && (name == "XamUserLogon" || name == "XamUserLogonEx")) {
++    return HookKind::kHudUserLogon;
++  }
 +  if (name == "XamShowFriendsUI" || name == "XamShowFriendsUIp" ||
 +      name == "XamShowSocialPostUI") {
 +    return HookKind::kShowFriendsUI;
@@ -2349,6 +2701,10 @@ index 0000000..a3e6649
 +  }
 +  if (name == "NetDll_XHttpConnect") {
 +    return HookKind::kXHttpConnectBlockMicrosoft;
++  }
++  if (is_game && cvars::uch_xnet_lan_enabled &&
++      uch_xnet::IsGameNetDllExportHookable(name)) {
++    return HookKind::kXNetLanDispatch;
 +  }
 +  return HookKind::kNone;
 +}
@@ -2537,6 +2893,7 @@ index 0000000..a3e6649
 +    g_state.active_title_name = clean_title;
 +    g_state.active_presence = next_state;
 +  }
++  uch_xnet::SetActiveTitle(title_id, clean_title);
 +  XELOGI("[UCH-Live] Title loaded {:08X} '{}' -> updating Hub presence '{}'",
 +         title_id, clean_title, next_state);
 +  std::thread([title_id, clean_title, next_state, is_dash]() {
@@ -2635,7 +2992,7 @@ index 0000000..a3e6649
 +      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
 +      if (!ex || !ex->name) continue;
 +      const std::string exp_name(ex->name);
-+      const HookKind kind = ClassifyXamExport(exp_name, is_game);
++      const HookKind kind = ClassifyXamExport(exp_name, is_game, is_hud);
 +      if (kind == HookKind::kNone) continue;
 +
 +      const uint32_t w0 = xe::load_and_swap<uint32_t>(
@@ -2659,6 +3016,7 @@ index 0000000..a3e6649
 +
 +      g_slots[slot_idx].kind = kind;
 +      g_slots[slot_idx].real_addr = real_addr;
++      g_slots[slot_idx].ordinal = fn.ordinal;
 +      g_slots[slot_idx].is_hud_module = is_hud;
 +      g_slots[slot_idx].is_game_module = is_game;
 +      g_slots[slot_idx].name = exp_name;
@@ -2712,11 +3070,30 @@ index 0000000..a3e6649
 +    std::string welcome_toast;
 +    if (RefreshBootstrapFromHub(&welcome_toast)) {
 +      RefreshFriendsCacheFromHub();
-+      const std::string pres_payload = fmt::format(
-+          "{{\"xuid\":{},\"presenceState\":\"in_dashboard\",\"activityText\":"
-+          "\"Dashboard Xbox 360 (Metro 17559)\"}}",
-+          EscapeJsonString(ActiveXuidValue()));
-+      HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
++      // Preserve real in-game presence if a game ISO booted directly before
++      // hud.xex finished loading (NEVER overwrite "playing" with "in_dashboard"!).
++      if (g_in_game.load()) {
++        uint32_t tid_now = 0;
++        std::string title_now;
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          tid_now = g_state.active_title_id;
++          title_now = g_state.active_title_name;
++        }
++        const std::string pres_payload = fmt::format(
++            "{{\"xuid\":{},\"presenceState\":\"playing\",\"activityText\":{},"
++            "\"titleIdHex\":\"{:08X}\",\"titleName\":{}}}",
++            EscapeJsonString(ActiveXuidValue()),
++            EscapeJsonString("Jogando " + title_now), tid_now,
++            EscapeJsonString(title_now));
++        HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
++      } else {
++        const std::string pres_payload = fmt::format(
++            "{{\"xuid\":{},\"presenceState\":\"in_dashboard\",\"activityText\":"
++            "\"Dashboard Xbox 360 (Metro 17559)\"}}",
++            EscapeJsonString(ActiveXuidValue()));
++        HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
++      }
 +    }
 +
 +    const int base_interval =
@@ -2811,6 +3188,7 @@ index 0000000..a3e6649
 +
 +void Shutdown() {
 +  g_stop.store(true);
++  uch_xnet::Shutdown();
 +  for (int i = 0; i < 200 && g_active_workers.load() > 0; ++i) {
 +    xe::threading::Sleep(std::chrono::milliseconds(15));
 +  }
@@ -2916,6 +3294,2642 @@ index 0000000..03f7fd0
 +}  // namespace xe
 +
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
+diff --git a/src/xenia/kernel/uch_xnet_lan.cc b/src/xenia/kernel/uch_xnet_lan.cc
+new file mode 100644
+index 0000000..f5f598b
+--- /dev/null
++++ b/src/xenia/kernel/uch_xnet_lan.cc
+@@ -0,0 +1,2524 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — Real XNet + System Link UDP/VDP LAN Engine for Xenia
++ ******************************************************************************
++ * Implements real Xbox 360 XNet networking, cryptographic session keys,
++ * UDP QoS listening/lookup, System Link port virtualization & broadcast
++ * fan-out, and real Winsock2 UDP/VDP/TCP sockets backed by Universal Console
++ * Hub's authenticated Hub-to-Hub LAN layer.
++ *
++ * Strictly local LAN & loopback only — ZERO official Microsoft Xbox Live
++ * servers are ever contacted.
++ ******************************************************************************
++ */
++
++#include "xenia/kernel/uch_xnet_lan.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <random>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include "third_party/fmt/include/fmt/format.h"
++
++#define RAPIDJSON_HAS_STDSTRING 1
++#include "third_party/rapidjson/include/rapidjson/document.h"
++#include "third_party/rapidjson/include/rapidjson/stringbuffer.h"
++#include "third_party/rapidjson/include/rapidjson/writer.h"
++
++#include "xenia/base/byte_order.h"
++#include "xenia/base/logging.h"
++#include "xenia/base/platform.h"
++#include "xenia/base/string.h"
++#include "xenia/base/threading.h"
++#include "xenia/cpu/ppc/ppc_context.h"
++#include "xenia/kernel/kernel_flags.h"
++#include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
++#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
++#include "xenia/kernel/xevent.h"
++#include "xenia/kernel/xthread.h"
++#include "xenia/memory.h"
++
++#if XE_PLATFORM_WIN32
++#include "xenia/base/platform_win.h"
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <winhttp.h>
++#endif
++
++namespace xe {
++namespace kernel {
++namespace uch_xnet {
++
++namespace {
++
++// Xbox 360 XNet status / flag constants
++constexpr uint32_t kXNetLinkActive = 0x01u;
++constexpr uint32_t kXNetLink100Mbps = 0x02u;
++constexpr uint32_t kXNetLinkFullDuplex = 0x08u;
++constexpr uint32_t kXNetEthernetUp =
++    kXNetLinkActive | kXNetLink100Mbps | kXNetLinkFullDuplex;
++
++constexpr uint32_t kXNetGetXnAddrEthernet = 0x00000002u;
++constexpr uint32_t kXNetGetXnAddrStatic = 0x00000004u;
++constexpr uint32_t kXNetGetXnAddrGateway = 0x00000020u;
++constexpr uint32_t kXNetGetXnAddrDns = 0x00000040u;
++constexpr uint32_t kXNetGetXnAddrOnline = 0x00000080u;
++
++constexpr uint32_t kXNetConnectStatusIdle = 0u;
++constexpr uint32_t kXNetConnectStatusPending = 1u;
++constexpr uint32_t kXNetConnectStatusConnected = 2u;
++constexpr uint32_t kXNetConnectStatusLost = 3u;
++
++constexpr uint32_t kXNetQosListenEnable = 0x00000001u;
++constexpr uint32_t kXNetQosListenDisable = 0x00000002u;
++constexpr uint32_t kXNetQosListenSetData = 0x00000004u;
++constexpr uint32_t kXNetQosListenRelease = 0x00000008u;
++
++constexpr uint8_t kXNetQosInfoComplete = 0x01u;
++constexpr uint8_t kXNetQosInfoTargetContacted = 0x02u;
++constexpr uint8_t kXNetQosInfoTargetDisabled = 0x04u;
++constexpr uint8_t kXNetQosInfoDataReceived = 0x08u;
++
++constexpr uint32_t kSocketHandleBase = 0x55430001u;  // "UC\0\1"
++constexpr uint32_t kProtoVdp = 254u;
++constexpr uint16_t kQosPortOffset = 100u;
++constexpr uint32_t kQosMagic = 0x55434851u;  // "UCHQ"
++
++// Exact Xbox 360 big-endian XNADDR (36 bytes)
++#pragma pack(push, 1)
++struct GuestXnAddr {
++  uint8_t ina[4];        // IPv4 in network byte order (big-endian bytes)
++  uint8_t ina_online[4]; // Online IPv4 in network byte order
++  xe::be<uint16_t> port_online;
++  uint8_t ab_enet[6];    // 6-byte Ethernet MAC
++  uint8_t ab_online[20]; // 20-byte online console ID
++};
++static_assert(sizeof(GuestXnAddr) == 36, "XNADDR must be 36 bytes");
++
++struct GuestSockAddrIn {
++  xe::be<uint16_t> sin_family;
++  xe::be<uint16_t> sin_port;
++  uint8_t sin_addr[4];  // network byte order
++  uint8_t sin_zero[8];
++};
++static_assert(sizeof(GuestSockAddrIn) == 16, "XSOCKADDR_IN must be 16 bytes");
++
++struct GuestWsaBuf {
++  xe::be<uint32_t> len;
++  xe::be<uint32_t> buf_ptr;
++};
++
++struct GuestWsaOverlapped {
++  xe::be<uint32_t> internal;
++  xe::be<uint32_t> internal_high;
++  xe::be<uint32_t> offset_low;
++  xe::be<uint32_t> offset_high;
++  xe::be<uint32_t> event_handle;
++};
++
++struct GuestXnqosInfo {
++  uint8_t flags;
++  uint8_t reserved;
++  xe::be<uint16_t> probes_xmit;
++  xe::be<uint16_t> probes_recv;
++  xe::be<uint16_t> data_len;
++  xe::be<uint32_t> data_ptr;
++  xe::be<uint16_t> rtt_min_ms;
++  xe::be<uint16_t> rtt_med_ms;
++  xe::be<uint32_t> up_bps;
++  xe::be<uint32_t> down_bps;
++};
++static_assert(sizeof(GuestXnqosInfo) == 0x18, "XNQOSINFO must be 0x18 bytes");
++
++struct GuestFdSet {
++  xe::be<uint32_t> fd_count;
++  xe::be<uint32_t> fd_array[64];
++};
++#pragma pack(pop)
++
++// PowerPC ABI argument helper (matches shim_utils.h verbatim!)
++uint32_t ReadPpcArg32(xe::cpu::ppc::PPCContext* ctx, xe::Memory* mem,
++                      int ordinal) {
++  if (ordinal <= 7) {
++    return static_cast<uint32_t>(ctx->r[3 + ordinal]);
++  }
++  const uint32_t stack_ptr =
++      static_cast<uint32_t>(ctx->r[1]) + 0x54u +
++      static_cast<uint32_t>(ordinal - 8) * 8u;
++  return xe::load_and_swap<uint32_t>(mem->TranslateVirtual(stack_ptr));
++}
++
++// Convert Xbox 360 PPC IN_ADDR (passed in register as host-order u32 where
++// MSB is octet 0) <-> Winsock network-order 4-byte IPv4.
++uint32_t PpcInAddrToNetBe(uint32_t ppc_reg_val) {
++  return htonl(ppc_reg_val);
++}
++
++uint32_t NetBeToPpcInAddr(uint32_t net_be) {
++  return ntohl(net_be);
++}
++
++uint32_t ParseIpv4ToHostOrder(const std::string& ip_str) {
++  if (ip_str.empty()) return 0;
++  unsigned int a = 0, b = 0, c = 0, d = 0;
++  if (std::sscanf(ip_str.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
++      a <= 255 && b <= 255 && c <= 255 && d <= 255) {
++    return (a << 24) | (b << 16) | (c << 8) | d;
++  }
++  return 0;
++}
++
++std::string HostOrderIpv4ToString(uint32_t host_ip) {
++  return fmt::format("{}.{}.{}.{}", (host_ip >> 24) & 0xFFu,
++                     (host_ip >> 16) & 0xFFu, (host_ip >> 8) & 0xFFu,
++                     host_ip & 0xFFu);
++}
++
++std::string BytesToHex(const uint8_t* data, size_t len) {
++  static const char kHex[] = "0123456789ABCDEF";
++  std::string out;
++  out.reserve(len * 2);
++  for (size_t i = 0; i < len; ++i) {
++    out.push_back(kHex[(data[i] >> 4) & 0x0F]);
++    out.push_back(kHex[data[i] & 0x0F]);
++  }
++  return out;
++}
++
++std::vector<uint8_t> HexToBytes(const std::string& hex) {
++  std::vector<uint8_t> out;
++  auto nib = [](char c) -> int {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++    return -1;
++  };
++  int hi = -1;
++  for (char c : hex) {
++    int v = nib(c);
++    if (v < 0) continue;  // skip ':', '-', spaces
++    if (hi < 0) {
++      hi = v;
++    } else {
++      out.push_back(static_cast<uint8_t>((hi << 4) | v));
++      hi = -1;
++    }
++  }
++  return out;
++}
++
++void FillRandomBytes(uint8_t* dst, size_t len) {
++  std::random_device rd;
++  std::mt19937_64 gen(rd());
++  std::uniform_int_distribution<uint32_t> dist(0, 255);
++  for (size_t i = 0; i < len; ++i) {
++    dst[i] = static_cast<uint8_t>(dist(gen));
++  }
++}
++
++uint32_t DetectLocalLanIpv4HostOrder() {
++  if (!cvars::uch_xnet_lan_ip.empty()) {
++    uint32_t parsed = ParseIpv4ToHostOrder(cvars::uch_xnet_lan_ip);
++    if (parsed != 0) return parsed;
++  }
++#if XE_PLATFORM_WIN32
++  SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++  if (s != INVALID_SOCKET) {
++    sockaddr_in dst = {};
++    dst.sin_family = AF_INET;
++    dst.sin_port = htons(80);
++    dst.sin_addr.s_addr = htonl(0x08080808u);  // 8.8.8.8 (no packet sent)
++    if (::connect(s, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
++        0) {
++      sockaddr_in local = {};
++      int len = sizeof(local);
++      if (::getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
++        uint32_t ip = ntohl(local.sin_addr.s_addr);
++        ::closesocket(s);
++        if (ip != 0 && ip != 0x7F000001u) {
++          return ip;
++        }
++      }
++    }
++    ::closesocket(s);
++  }
++#endif
++  return 0x7F000001u;  // 127.0.0.1 fallback
++}
++
++struct PeerEndpointInfo {
++  std::string installation_id;
++  std::string display_name;
++  uint32_t real_ipv4_host = 0;
++  uint16_t system_link_port = 3074;
++  uint32_t virtual_ipv4_host = 0;
++  std::array<uint8_t, 6> mac = {};
++  bool is_online = false;
++};
++
++struct SyncedSessionInfo {
++  std::string session_id;
++  uint32_t host_ipv4_host = 0;
++  uint16_t system_link_port = 3074;
++  std::array<uint8_t, 8> xnkid = {};
++  std::array<uint8_t, 16> xnkey = {};
++  std::vector<uint8_t> qos_payload;
++};
++
++struct NatMapping {
++  uint32_t virtual_ip_host = 0;
++  uint32_t real_ip_host = 0;
++  uint16_t real_port = 3074;
++  GuestXnAddr xnaddr = {};
++  std::array<uint8_t, 8> xnkid = {};
++  uint32_t connect_status = kXNetConnectStatusConnected;
++};
++
++struct ManagedSocket {
++#if XE_PLATFORM_WIN32
++  SOCKET native = INVALID_SOCKET;
++#else
++  int native = -1;
++#endif
++  uint32_t af = 2;
++  uint32_t type = 2;
++  uint32_t protocol = 17;
++  bool is_vdp = false;
++  bool is_broadcast = false;
++  bool non_blocking = false;
++  uint16_t logical_bound_port = 0;
++  uint16_t os_bound_port = 0;
++  uint32_t event_handle = 0;
++  uint32_t event_mask = 0;
++};
++
++struct QosListenerEntry {
++  std::array<uint8_t, 8> xnkid = {};
++  std::vector<uint8_t> payload;
++  uint32_t bits_per_sec = 0;
++  bool enabled = true;
++};
++
++struct XNetState {
++  std::mutex mu;
++  bool wsa_initialized = false;
++  bool xnet_started = false;
++  uint16_t logical_system_link_port = 3074;
++  uint16_t os_system_link_port = 3074;
++  uint32_t local_lan_ip_host = 0x7F000001u;
++  uint32_t local_virtual_ip_host = 0x0A240001u;  // 10.36.0.1
++  std::array<uint8_t, 6> local_mac = {0x02, 0x36, 0x00, 0x00, 0x00, 0x01};
++  std::string local_installation_id;
++  uint32_t active_title_id = 0;
++  std::string active_title_name = "Xbox 360 Title";
++
++  std::chrono::steady_clock::time_point last_hub_sync{};
++  std::vector<PeerEndpointInfo> hub_peers;
++  std::vector<SyncedSessionInfo> hub_sessions;
++
++  std::map<std::array<uint8_t, 8>, std::array<uint8_t, 16>> registered_keys;
++  std::unordered_map<uint32_t, NatMapping> virt_to_nat;
++  uint32_t next_virtual_host_id = 0x0A240101u;  // 10.36.1.1+
++
++  std::unordered_map<uint32_t, ManagedSocket> sockets;
++  uint32_t next_socket_handle = kSocketHandleBase;
++
++  std::map<std::array<uint8_t, 8>, QosListenerEntry> qos_listeners;
++  std::atomic<bool> qos_stop{false};
++  bool qos_thread_running = false;
++#if XE_PLATFORM_WIN32
++  SOCKET qos_socket = INVALID_SOCKET;
++#endif
++  std::thread qos_thread;
++};
++
++XNetState g_xnet;
++thread_local uint32_t t_last_wsa_error = 0;
++
++void EnsureWsaStartedLocked() {
++#if XE_PLATFORM_WIN32
++  if (!g_xnet.wsa_initialized) {
++    WSADATA wsa = {};
++    if (::WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
++      g_xnet.wsa_initialized = true;
++    }
++  }
++#endif
++}
++
++std::string NormalizeHubUrl() {
++  std::string base = cvars::uch_live_api_url;
++  while (!base.empty() && base.back() == '/') {
++    base.pop_back();
++  }
++  return base;
++}
++
++std::string EscapeJson(const std::string& value) {
++  rapidjson::StringBuffer sb;
++  rapidjson::Writer<rapidjson::StringBuffer> w(sb);
++  w.String(value.c_str(), static_cast<rapidjson::SizeType>(value.size()));
++  return sb.GetString();
++}
++
++#if XE_PLATFORM_WIN32
++std::wstring ReadBearerTokenW() {
++  wchar_t buf[256] = {};
++  DWORD len = GetEnvironmentVariableW(L"UCH_LIVE_BRIDGE_TOKEN", buf, 256);
++  if (len > 0 && len < 256) {
++    return std::wstring(buf, len);
++  }
++  return L"";
++}
++
++bool HubHttpLoopback(const std::string& method,
++                     const std::string& path_and_query,
++                     const std::string& body, std::string* out_body) {
++  const std::string base = NormalizeHubUrl();
++  if (base.empty()) return false;
++  const std::string full = base + path_and_query;
++  const std::u16string u16 = xe::to_utf16(full);
++  const auto* wurl = reinterpret_cast<const wchar_t*>(u16.c_str());
++
++  URL_COMPONENTS parts = {};
++  parts.dwStructSize = sizeof(parts);
++  parts.dwHostNameLength = DWORD(-1);
++  parts.dwUrlPathLength = DWORD(-1);
++  parts.dwExtraInfoLength = DWORD(-1);
++  if (!WinHttpCrackUrl(wurl, 0, 0, &parts)) return false;
++  if (parts.nScheme != INTERNET_SCHEME_HTTP) return false;
++  const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
++  if (host != L"127.0.0.1" && host != L"localhost" && host != L"LOCALHOST") {
++    return false;
++  }
++  std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
++  if (parts.lpszExtraInfo && parts.dwExtraInfoLength > 0) {
++    path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
++  }
++  const std::u16string m16 = xe::to_utf16(method);
++  HINTERNET ses = WinHttpOpen(L"UCH-XNet-LAN/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
++                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
++                              0);
++  if (!ses) return false;
++  WinHttpSetTimeouts(ses, 600, 600, 1200, 1800);
++  HINTERNET conn = WinHttpConnect(ses, host.c_str(), parts.nPort, 0);
++  HINTERNET req =
++      conn ? WinHttpOpenRequest(
++                 conn, reinterpret_cast<const wchar_t*>(m16.c_str()),
++                 path.c_str(), nullptr, WINHTTP_NO_REFERER,
++                 WINHTTP_DEFAULT_ACCEPT_TYPES, 0)
++           : nullptr;
++
++  std::wstring hdrs =
++      L"X-UCH-Console-Bridge: xenia-xnet-lan\r\n"
++      L"Content-Type: application/json\r\n";
++  const std::wstring tok = ReadBearerTokenW();
++  if (!tok.empty()) {
++    hdrs += L"Authorization: Bearer " + tok + L"\r\n";
++  }
++  bool ok = false;
++  if (req &&
++      WinHttpSendRequest(
++          req, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
++          body.empty() ? WINHTTP_NO_REQUEST_DATA
++                       : const_cast<void*>(static_cast<const void*>(body.data())),
++          static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) &&
++      WinHttpReceiveResponse(req, nullptr)) {
++    DWORD status = 0;
++    DWORD sz = sizeof(status);
++    WinHttpQueryHeaders(req,
++                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
++                        WINHTTP_NO_HEADER_INDEX);
++    std::string resp;
++    for (;;) {
++      DWORD avail = 0;
++      if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
++      const size_t off = resp.size();
++      resp.resize(off + avail);
++      DWORD rd = 0;
++      if (!WinHttpReadData(req, resp.data() + off, avail, &rd)) break;
++      resp.resize(off + rd);
++    }
++    ok = (status >= 200 && status < 300);
++    if (ok && out_body) {
++      *out_body = std::move(resp);
++    }
++  }
++  if (req) WinHttpCloseHandle(req);
++  if (conn) WinHttpCloseHandle(conn);
++  WinHttpCloseHandle(ses);
++  return ok;
++}
++#else
++bool HubHttpLoopback(const std::string&, const std::string&,
++                     const std::string&, std::string*) {
++  return false;
++}
++#endif
++
++// Refreshes local System Link identity, paired LAN peers, and open sessions
++// from local Hub (`GET /api/v1/console/systemlink/peers`) at most every 2s.
++void RefreshHubSystemLinkCache(bool force = false) {
++  auto now = std::chrono::steady_clock::now();
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    EnsureWsaStartedLocked();
++    if (g_xnet.os_system_link_port == 3074 &&
++        cvars::uch_xnet_system_link_port >= 1024 &&
++        cvars::uch_xnet_system_link_port <= 65535) {
++      g_xnet.os_system_link_port =
++          static_cast<uint16_t>(cvars::uch_xnet_system_link_port);
++    }
++    if (!force &&
++        (now - g_xnet.last_hub_sync) < std::chrono::milliseconds(2000)) {
++      return;
++    }
++    g_xnet.last_hub_sync = now;
++  }
++
++  std::string body;
++  if (!HubHttpLoopback("GET", "/api/v1/console/systemlink/peers", "", &body)) {
++    // Offline fallback: ensure unique deterministic MAC & detected LAN IP
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    if (g_xnet.local_lan_ip_host == 0x7F000001u) {
++      g_xnet.local_lan_ip_host = DetectLocalLanIpv4HostOrder();
++    }
++    const uint16_t p = g_xnet.os_system_link_port;
++    g_xnet.local_mac = {0x02, 0x36, 0x01, 0x00, static_cast<uint8_t>(p >> 8),
++                        static_cast<uint8_t>(p & 0xFF)};
++    return;
++  }
++
++  rapidjson::Document doc;
++  doc.Parse(body.c_str(), body.size());
++  if (doc.HasParseError() || !doc.IsObject()) return;
++
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  if (doc.HasMember("installationId") && doc["installationId"].IsString()) {
++    g_xnet.local_installation_id = doc["installationId"].GetString();
++  }
++  if (doc.HasMember("localLanIp") && doc["localLanIp"].IsString()) {
++    uint32_t ip = ParseIpv4ToHostOrder(doc["localLanIp"].GetString());
++    if (ip != 0) g_xnet.local_lan_ip_host = ip;
++  }
++  if (g_xnet.local_lan_ip_host == 0x7F000001u) {
++    g_xnet.local_lan_ip_host = DetectLocalLanIpv4HostOrder();
++  }
++  if (doc.HasMember("localSystemLinkPort") &&
++      doc["localSystemLinkPort"].IsUint()) {
++    uint32_t p = doc["localSystemLinkPort"].GetUint();
++    if (p >= 1024 && p <= 65535 && cvars::uch_xnet_system_link_port == 3074) {
++      g_xnet.os_system_link_port = static_cast<uint16_t>(p);
++    }
++  }
++  if (doc.HasMember("localVirtualIpv4") && doc["localVirtualIpv4"].IsString()) {
++    uint32_t vip = ParseIpv4ToHostOrder(doc["localVirtualIpv4"].GetString());
++    if (vip != 0) g_xnet.local_virtual_ip_host = vip;
++  }
++  if (doc.HasMember("localMacHex") && doc["localMacHex"].IsString()) {
++    auto mac = HexToBytes(doc["localMacHex"].GetString());
++    if (mac.size() == 6) {
++      std::copy(mac.begin(), mac.end(), g_xnet.local_mac.begin());
++    }
++  }
++
++  g_xnet.hub_peers.clear();
++  if (doc.HasMember("peers") && doc["peers"].IsArray()) {
++    for (const auto& p : doc["peers"].GetArray()) {
++      if (!p.IsObject()) continue;
++      PeerEndpointInfo info;
++      if (p.HasMember("installationId") && p["installationId"].IsString())
++        info.installation_id = p["installationId"].GetString();
++      if (p.HasMember("displayName") && p["displayName"].IsString())
++        info.display_name = p["displayName"].GetString();
++      if (p.HasMember("lanIp") && p["lanIp"].IsString())
++        info.real_ipv4_host = ParseIpv4ToHostOrder(p["lanIp"].GetString());
++      if (p.HasMember("systemLinkPort") && p["systemLinkPort"].IsUint())
++        info.system_link_port =
++            static_cast<uint16_t>(p["systemLinkPort"].GetUint());
++      if (p.HasMember("virtualIpv4") && p["virtualIpv4"].IsString())
++        info.virtual_ipv4_host =
++            ParseIpv4ToHostOrder(p["virtualIpv4"].GetString());
++      if (p.HasMember("macHex") && p["macHex"].IsString()) {
++        auto m = HexToBytes(p["macHex"].GetString());
++        if (m.size() == 6) std::copy(m.begin(), m.end(), info.mac.begin());
++      }
++      if (p.HasMember("isOnline") && p["isOnline"].IsBool())
++        info.is_online = p["isOnline"].GetBool();
++      if (info.real_ipv4_host != 0) {
++        g_xnet.hub_peers.push_back(std::move(info));
++      }
++    }
++  }
++
++  g_xnet.hub_sessions.clear();
++  if (doc.HasMember("sessions") && doc["sessions"].IsArray()) {
++    for (const auto& s : doc["sessions"].GetArray()) {
++      if (!s.IsObject()) continue;
++      SyncedSessionInfo si;
++      if (s.HasMember("id") && s["id"].IsString())
++        si.session_id = s["id"].GetString();
++      if (s.HasMember("hostLanIp") && s["hostLanIp"].IsString())
++        si.host_ipv4_host = ParseIpv4ToHostOrder(s["hostLanIp"].GetString());
++      if (s.HasMember("systemLinkPort") && s["systemLinkPort"].IsUint())
++        si.system_link_port =
++            static_cast<uint16_t>(s["systemLinkPort"].GetUint());
++      if (s.HasMember("xnkidHex") && s["xnkidHex"].IsString()) {
++        auto b = HexToBytes(s["xnkidHex"].GetString());
++        if (b.size() == 8) std::copy(b.begin(), b.end(), si.xnkid.begin());
++      }
++      if (s.HasMember("xnkeyHex") && s["xnkeyHex"].IsString()) {
++        auto b = HexToBytes(s["xnkeyHex"].GetString());
++        if (b.size() == 16) std::copy(b.begin(), b.end(), si.xnkey.begin());
++      }
++      if (s.HasMember("qosPayloadHex") && s["qosPayloadHex"].IsString()) {
++        si.qos_payload = HexToBytes(s["qosPayloadHex"].GetString());
++      }
++      g_xnet.hub_sessions.push_back(std::move(si));
++    }
++  }
++}
++
++uint16_t MapLogicalPortToOsPortLocked(uint16_t logical_port) {
++  if (logical_port == 0) return 0;
++  const int delta =
++      static_cast<int>(g_xnet.os_system_link_port) -
++      static_cast<int>(g_xnet.logical_system_link_port);
++  if (delta == 0) return logical_port;
++  if (logical_port == g_xnet.logical_system_link_port ||
++      logical_port == 3074u || logical_port == 1000u) {
++    int mapped = static_cast<int>(logical_port) + delta;
++    if (mapped >= 1024 && mapped <= 65535) {
++      return static_cast<uint16_t>(mapped);
++    }
++  }
++  return logical_port;
++}
++
++uint16_t MapOsPortToPeerPortLocked(uint16_t logical_dst_port,
++                                   uint16_t peer_sl_port) {
++  if (logical_dst_port == 3074u ||
++      logical_dst_port == g_xnet.logical_system_link_port) {
++    return peer_sl_port;
++  }
++  if (logical_dst_port == 1000u) {
++    int mapped = 1000 + (static_cast<int>(peer_sl_port) - 3074);
++    if (mapped >= 1000 && mapped <= 65535) {
++      return static_cast<uint16_t>(mapped);
++    }
++  }
++  return logical_dst_port;
++}
++
++void BuildLocalXnAddrLocked(GuestXnAddr* out) {
++  std::memset(out, 0, sizeof(*out));
++  const uint32_t ip = g_xnet.local_lan_ip_host;
++  out->ina[0] = static_cast<uint8_t>((ip >> 24) & 0xFF);
++  out->ina[1] = static_cast<uint8_t>((ip >> 16) & 0xFF);
++  out->ina[2] = static_cast<uint8_t>((ip >> 8) & 0xFF);
++  out->ina[3] = static_cast<uint8_t>(ip & 0xFF);
++  std::memcpy(out->ina_online, out->ina, 4);
++  out->port_online = g_xnet.os_system_link_port;
++  std::memcpy(out->ab_enet, g_xnet.local_mac.data(), 6);
++  // Deterministic 20-byte online ID carrying our MAC + System Link port
++  out->ab_online[0] = 'U';
++  out->ab_online[1] = 'C';
++  out->ab_online[2] = 'H';
++  out->ab_online[3] = '1';
++  std::memcpy(out->ab_online + 4, g_xnet.local_mac.data(), 6);
++  out->ab_online[18] =
++      static_cast<uint8_t>((g_xnet.os_system_link_port >> 8) & 0xFF);
++  out->ab_online[19] =
++      static_cast<uint8_t>(g_xnet.os_system_link_port & 0xFF);
++}
++
++uint32_t RegisterOrFindNatMappingLocked(const GuestXnAddr& xnaddr,
++                                        const std::array<uint8_t, 8>& xnkid) {
++  uint32_t real_ip = (static_cast<uint32_t>(xnaddr.ina[0]) << 24) |
++                     (static_cast<uint32_t>(xnaddr.ina[1]) << 16) |
++                     (static_cast<uint32_t>(xnaddr.ina[2]) << 8) |
++                     static_cast<uint32_t>(xnaddr.ina[3]);
++  if (real_ip == 0) {
++    real_ip = (static_cast<uint32_t>(xnaddr.ina_online[0]) << 24) |
++              (static_cast<uint32_t>(xnaddr.ina_online[1]) << 16) |
++              (static_cast<uint32_t>(xnaddr.ina_online[2]) << 8) |
++              static_cast<uint32_t>(xnaddr.ina_online[3]);
++  }
++  uint16_t real_port = static_cast<uint16_t>(xnaddr.port_online);
++  if (real_port == 0) {
++    real_port = g_xnet.os_system_link_port;
++  }
++
++  // Match against Hub paired peers by MAC or IP for authoritative port/VIP
++  uint32_t preferred_vip = 0;
++  for (const auto& p : g_xnet.hub_peers) {
++    if (std::memcmp(p.mac.data(), xnaddr.ab_enet, 6) == 0 ||
++        (real_ip != 0 && p.real_ipv4_host == real_ip &&
++         (real_port == p.system_link_port || real_port == 3074))) {
++      real_ip = p.real_ipv4_host;
++      real_port = p.system_link_port;
++      preferred_vip = p.virtual_ipv4_host;
++      break;
++    }
++  }
++  if (real_ip == 0) {
++    real_ip = 0x7F000001u;
++  }
++
++  for (auto& kv : g_xnet.virt_to_nat) {
++    if (kv.second.real_ip_host == real_ip &&
++        kv.second.real_port == real_port) {
++      kv.second.xnaddr = xnaddr;
++      kv.second.xnkid = xnkid;
++      return kv.first;
++    }
++  }
++
++  uint32_t vip = preferred_vip ? preferred_vip : g_xnet.next_virtual_host_id++;
++  while (g_xnet.virt_to_nat.count(vip) > 0) {
++    vip = g_xnet.next_virtual_host_id++;
++  }
++  NatMapping m;
++  m.virtual_ip_host = vip;
++  m.real_ip_host = real_ip;
++  m.real_port = real_port;
++  m.xnaddr = xnaddr;
++  m.xnkid = xnkid;
++  m.connect_status = kXNetConnectStatusConnected;
++  g_xnet.virt_to_nat[vip] = m;
++  return vip;
++}
++
++void EnsureQosResponderStarted() {
++#if XE_PLATFORM_WIN32
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  if (g_xnet.qos_thread_running) return;
++  EnsureWsaStartedLocked();
++  uint16_t qos_port =
++      static_cast<uint16_t>(g_xnet.os_system_link_port + kQosPortOffset);
++  SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++  if (s == INVALID_SOCKET) return;
++  BOOL reuse = TRUE;
++  ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
++               sizeof(reuse));
++  DWORD rcv_to = 300;
++  ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to),
++               sizeof(rcv_to));
++  sockaddr_in bind_addr = {};
++  bind_addr.sin_family = AF_INET;
++  bind_addr.sin_addr.s_addr = INADDR_ANY;
++  bind_addr.sin_port = htons(qos_port);
++  if (::bind(s, reinterpret_cast<const sockaddr*>(&bind_addr),
++             sizeof(bind_addr)) != 0) {
++    ::closesocket(s);
++    return;
++  }
++  g_xnet.qos_socket = s;
++  g_xnet.qos_stop.store(false);
++  g_xnet.qos_thread_running = true;
++  XELOGI("[UCH-XNet] UDP QoS responder listening on 0.0.0.0:{}", qos_port);
++  g_xnet.qos_thread = std::thread([s]() {
++    xe::threading::set_name("UCH-XNet-QoS");
++    uint8_t buf[1500];
++    while (!g_xnet.qos_stop.load()) {
++      sockaddr_in from = {};
++      int from_len = sizeof(from);
++      int n = ::recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0,
++                         reinterpret_cast<sockaddr*>(&from), &from_len);
++      if (n < 12) continue;
++      uint32_t magic = (static_cast<uint32_t>(buf[0]) << 24) |
++                       (static_cast<uint32_t>(buf[1]) << 16) |
++                       (static_cast<uint32_t>(buf[2]) << 8) | buf[3];
++      if (magic != kQosMagic) continue;
++      std::array<uint8_t, 8> req_xnkid = {};
++      std::memcpy(req_xnkid.data(), buf + 4, 8);
++      std::vector<uint8_t> reply;
++      {
++        std::lock_guard<std::mutex> lock(g_xnet.mu);
++        auto it = g_xnet.qos_listeners.find(req_xnkid);
++        if (it == g_xnet.qos_listeners.end() || !it->second.enabled) {
++          // Respond with first active listener if wildcard probe
++          bool found = false;
++          for (const auto& kv : g_xnet.qos_listeners) {
++            if (kv.second.enabled) {
++              it = g_xnet.qos_listeners.find(kv.first);
++              found = true;
++              break;
++            }
++          }
++          if (!found) continue;
++        }
++        const auto& payload = it->second.payload;
++        reply.reserve(14 + payload.size());
++        reply.push_back('U');
++        reply.push_back('C');
++        reply.push_back('H');
++        reply.push_back('R');  // QoS Reply
++        reply.insert(reply.end(), req_xnkid.begin(), req_xnkid.end());
++        reply.push_back(static_cast<uint8_t>((payload.size() >> 8) & 0xFF));
++        reply.push_back(static_cast<uint8_t>(payload.size() & 0xFF));
++        reply.insert(reply.end(), payload.begin(), payload.end());
++      }
++      ::sendto(s, reinterpret_cast<const char*>(reply.data()),
++               static_cast<int>(reply.size()), 0,
++               reinterpret_cast<const sockaddr*>(&from), from_len);
++    }
++  });
++#endif
++}
++
++bool SendUdpQosProbe(uint32_t target_ip_host, uint16_t target_sl_port,
++                     const std::array<uint8_t, 8>& xnkid,
++                     uint16_t* out_rtt_ms, std::vector<uint8_t>* out_payload) {
++#if XE_PLATFORM_WIN32
++  SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++  if (s == INVALID_SOCKET) return false;
++  DWORD rcv_to = 350;
++  ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to),
++               sizeof(rcv_to));
++  uint8_t probe[12];
++  probe[0] = 'U';
++  probe[1] = 'C';
++  probe[2] = 'H';
++  probe[3] = 'Q';
++  std::memcpy(probe + 4, xnkid.data(), 8);
++
++  sockaddr_in dst = {};
++  dst.sin_family = AF_INET;
++  dst.sin_addr.s_addr = htonl(target_ip_host);
++  dst.sin_port = htons(static_cast<uint16_t>(target_sl_port + kQosPortOffset));
++
++  auto t0 = std::chrono::steady_clock::now();
++  ::sendto(s, reinterpret_cast<const char*>(probe), sizeof(probe), 0,
++           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
++
++  uint8_t resp[1500];
++  sockaddr_in from = {};
++  int from_len = sizeof(from);
++  int n = ::recvfrom(s, reinterpret_cast<char*>(resp), sizeof(resp), 0,
++                     reinterpret_cast<sockaddr*>(&from), &from_len);
++  ::closesocket(s);
++  if (n >= 14 && resp[0] == 'U' && resp[1] == 'C' && resp[2] == 'H' &&
++      resp[3] == 'R') {
++    auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
++                  std::chrono::steady_clock::now() - t0)
++                  .count();
++    *out_rtt_ms = static_cast<uint16_t>(std::clamp<int64_t>(dt, 1, 9999));
++    uint16_t plen = (static_cast<uint16_t>(resp[12]) << 8) | resp[13];
++    if (14 + plen <= n && out_payload) {
++      out_payload->assign(resp + 14, resp + 14 + plen);
++    }
++    return true;
++  }
++#endif
++  return false;
++}
++
++uint32_t TranslateWsaOptionLevel(uint32_t xbox_level) {
++  if (xbox_level == 0xFFFFu) return SOL_SOCKET;
++  return xbox_level;
++}
++
++uint32_t TranslateWsaSocketOpt(uint32_t level, uint32_t opt) {
++  if (level == 0xFFFFu) {
++    switch (opt) {
++      case 0x0004u:
++        return SO_REUSEADDR;
++      case 0x0020u:
++        return SO_BROADCAST;
++      case 0x0080u:
++        return SO_LINGER;
++      case 0x1001u:
++        return SO_SNDBUF;
++      case 0x1002u:
++        return SO_RCVBUF;
++      case 0x1005u:
++        return SO_SNDTIMEO;
++      case 0x1006u:
++        return SO_RCVTIMEO;
++      default:
++        return opt;
++    }
++  }
++  return opt;
++}
++
++// Sends a UDP datagram with full virtual-IP NAT & System Link broadcast fan-out
++int SendDatagramWithSystemLink(ManagedSocket& sock, const uint8_t* data,
++                               int len, int flags,
++                               const GuestSockAddrIn* guest_to) {
++#if XE_PLATFORM_WIN32
++  if (!guest_to) {
++    int sent =
++        ::send(sock.native, reinterpret_cast<const char*>(data), len, flags);
++    if (sent == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    return sent;
++  }
++
++  const uint32_t dst_ip_host =
++      (static_cast<uint32_t>(guest_to->sin_addr[0]) << 24) |
++      (static_cast<uint32_t>(guest_to->sin_addr[1]) << 16) |
++      (static_cast<uint32_t>(guest_to->sin_addr[2]) << 8) |
++      static_cast<uint32_t>(guest_to->sin_addr[3]);
++  const uint16_t dst_port = static_cast<uint16_t>(guest_to->sin_port);
++
++  const bool is_broadcast =
++      (dst_ip_host == 0xFFFFFFFFu) || ((dst_ip_host & 0xFFu) == 0xFFu);
++
++  if (is_broadcast) {
++    RefreshHubSystemLinkCache(false);
++    // 1. Real OS LAN broadcast
++    BOOL bcast = TRUE;
++    ::setsockopt(sock.native, SOL_SOCKET, SO_BROADCAST,
++                 reinterpret_cast<const char*>(&bcast), sizeof(bcast));
++    sockaddr_in b_addr = {};
++    b_addr.sin_family = AF_INET;
++    b_addr.sin_addr.s_addr = htonl(dst_ip_host);
++    b_addr.sin_port = htons(dst_port);
++    int sent = ::sendto(sock.native, reinterpret_cast<const char*>(data), len,
++                        flags, reinterpret_cast<const sockaddr*>(&b_addr),
++                        sizeof(b_addr));
++
++    // 2. Direct unicast fan-out to every paired Hub LAN peer (works across
++    //    Wi-Fi broadcast filters AND dual same-machine Xenia instances!)
++    std::vector<std::pair<uint32_t, uint16_t>> targets;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      for (const auto& p : g_xnet.hub_peers) {
++        if (!p.is_online || p.real_ipv4_host == 0) continue;
++        uint16_t peer_port =
++            MapOsPortToPeerPortLocked(dst_port, p.system_link_port);
++        // Never loop broadcast back to our own OS port on the same IP
++        if (p.real_ipv4_host == g_xnet.local_lan_ip_host &&
++            peer_port == sock.os_bound_port) {
++          continue;
++        }
++        targets.emplace_back(p.real_ipv4_host, peer_port);
++      }
++    }
++    for (const auto& [tip, tport] : targets) {
++      sockaddr_in u_addr = {};
++      u_addr.sin_family = AF_INET;
++      u_addr.sin_addr.s_addr = htonl(tip);
++      u_addr.sin_port = htons(tport);
++      int u_sent = ::sendto(sock.native, reinterpret_cast<const char*>(data),
++                            len, flags,
++                            reinterpret_cast<const sockaddr*>(&u_addr),
++                            sizeof(u_addr));
++      if (u_sent >= 0 && sent < 0) sent = u_sent;
++    }
++    if (sent == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    return sent >= 0 ? sent : len;
++  }
++
++  // Unicast: resolve virtual IP (10.36.x.y) or paired peer IP to real (ip, port)
++  uint32_t real_ip = dst_ip_host;
++  uint16_t real_port = dst_port;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.virt_to_nat.find(dst_ip_host);
++    if (it != g_xnet.virt_to_nat.end()) {
++      real_ip = it->second.real_ip_host;
++      real_port = MapOsPortToPeerPortLocked(dst_port, it->second.real_port);
++    } else {
++      for (const auto& p : g_xnet.hub_peers) {
++        if (p.virtual_ipv4_host == dst_ip_host ||
++            p.real_ipv4_host == dst_ip_host) {
++          real_ip = p.real_ipv4_host;
++          real_port = MapOsPortToPeerPortLocked(dst_port, p.system_link_port);
++          break;
++        }
++      }
++    }
++  }
++
++  sockaddr_in nto = {};
++  nto.sin_family = AF_INET;
++  nto.sin_addr.s_addr = htonl(real_ip);
++  nto.sin_port = htons(real_port);
++  int sent = ::sendto(sock.native, reinterpret_cast<const char*>(data), len,
++                      flags, reinterpret_cast<const sockaddr*>(&nto),
++                      sizeof(nto));
++  if (sent == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++  return sent;
++#else
++  return -1;
++#endif
++}
++
++// Translates a received OS sockaddr_in back into guest XSOCKADDR_IN (reversing
++// virtual IP & logical System Link port if sender is a known LAN peer).
++void FillGuestFromAddr(const sockaddr_in& nfrom, GuestSockAddrIn* out_guest) {
++  std::memset(out_guest, 0, sizeof(*out_guest));
++  out_guest->sin_family = static_cast<uint16_t>(nfrom.sin_family);
++  uint32_t src_ip_host = ntohl(nfrom.sin_addr.s_addr);
++  uint16_t src_port = ntohs(nfrom.sin_port);
++
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    for (const auto& kv : g_xnet.virt_to_nat) {
++      if (kv.second.real_ip_host == src_ip_host &&
++          (kv.second.real_port == src_port ||
++           MapOsPortToPeerPortLocked(1000u, kv.second.real_port) == src_port)) {
++        src_ip_host = kv.first;
++        if (src_port == kv.second.real_port) {
++          src_port = g_xnet.logical_system_link_port;
++        } else if (src_port ==
++                   MapOsPortToPeerPortLocked(1000u, kv.second.real_port)) {
++          src_port = 1000u;
++        }
++        break;
++      }
++    }
++  }
++  out_guest->sin_port = src_port;
++  out_guest->sin_addr[0] = static_cast<uint8_t>((src_ip_host >> 24) & 0xFF);
++  out_guest->sin_addr[1] = static_cast<uint8_t>((src_ip_host >> 16) & 0xFF);
++  out_guest->sin_addr[2] = static_cast<uint8_t>((src_ip_host >> 8) & 0xFF);
++  out_guest->sin_addr[3] = static_cast<uint8_t>(src_ip_host & 0xFF);
++}
++
++}  // namespace
++
++// ============================================================================
++// Public HLE & LLE Shared XNet Core Functions
++// ============================================================================
++
++void SetActiveTitle(uint32_t title_id, const std::string& title_name) {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  g_xnet.active_title_id = title_id;
++  if (!title_name.empty()) {
++    g_xnet.active_title_name = title_name;
++  }
++}
++
++uint32_t HleXNetStartup(uint32_t /*params_ptr*/, xe::kernel::KernelState*) {
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    EnsureWsaStartedLocked();
++    g_xnet.xnet_started = true;
++    if (cvars::uch_xnet_system_link_port >= 1024 &&
++        cvars::uch_xnet_system_link_port <= 65535) {
++      g_xnet.os_system_link_port =
++          static_cast<uint16_t>(cvars::uch_xnet_system_link_port);
++    }
++  }
++  RefreshHubSystemLinkCache(true);
++  EnsureQosResponderStarted();
++  XELOGI("[UCH-XNet] XNetStartup ready (lan_ip={}, sl_port={}, mac={})",
++         HostOrderIpv4ToString(g_xnet.local_lan_ip_host),
++         g_xnet.os_system_link_port,
++         BytesToHex(g_xnet.local_mac.data(), 6));
++  return 0u;
++}
++
++uint32_t HleXNetCleanup() {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  g_xnet.xnet_started = false;
++  return 0u;
++}
++
++uint32_t HleXNetGetEthernetLinkStatus() {
++  if (!cvars::uch_xnet_lan_enabled) return 0u;
++  return kXNetEthernetUp;
++}
++
++uint32_t HleXNetGetTitleXnAddr(uint32_t xnaddr_ptr,
++                               xe::kernel::KernelState* ks) {
++  if (!xnaddr_ptr || !ks || !ks->memory()) return 1u;  // XNET_GET_XNADDR_NONE
++  RefreshHubSystemLinkCache(false);
++  auto* dst = ks->memory()->TranslateVirtual<GuestXnAddr*>(xnaddr_ptr);
++  if (!dst) return 1u;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    BuildLocalXnAddrLocked(dst);
++  }
++  // On Dashboard (0xFFFE07D1), report pure LAN Ethernet+Static without
++  // XNET_GET_XNADDR_ONLINE/DNS/GATEWAY so retail 17559 signin.xex NEVER
++  // attempts automatic Microsoft Live Kerberos logon (which would otherwise
++  // trigger "Your console can't connect to Xbox Live" / d000000f). Inside
++  // games, expose full Ethernet+Static+Gateway+DNS+Online for System Link
++  // and multiplayer title checks.
++  const uint32_t tid = ks->title_id();
++  const bool in_game = (tid != 0u && tid != 0xFFFE07D1u);
++  if (!in_game) {
++    return kXNetGetXnAddrEthernet | kXNetGetXnAddrStatic;
++  }
++  return kXNetGetXnAddrEthernet | kXNetGetXnAddrStatic |
++         kXNetGetXnAddrGateway | kXNetGetXnAddrDns | kXNetGetXnAddrOnline;
++}
++
++uint32_t HleXNetCreateKey(uint32_t xnkid_ptr, uint32_t xnkey_ptr,
++                          xe::kernel::KernelState* ks) {
++  if (!ks || !ks->memory()) return 1u;
++  std::array<uint8_t, 8> kid = {};
++  std::array<uint8_t, 16> key = {};
++  FillRandomBytes(kid.data(), kid.size());
++  FillRandomBytes(key.data(), key.size());
++  // Mark top nibble 0xA_ (Xbox 360 System Link style key ID, guaranteed != 0)
++  kid[0] = static_cast<uint8_t>((kid[0] & 0x0Fu) | 0xA0u);
++  if (xnkid_ptr) {
++    std::memcpy(ks->memory()->TranslateVirtual(xnkid_ptr), kid.data(), 8);
++  }
++  if (xnkey_ptr) {
++    std::memcpy(ks->memory()->TranslateVirtual(xnkey_ptr), key.data(), 16);
++  }
++  XELOGI("[UCH-XNet] XNetCreateKey -> xnkid={}", BytesToHex(kid.data(), 8));
++  return 0u;
++}
++
++uint32_t HleXNetRegisterKey(uint32_t xnkid_ptr, uint32_t xnkey_ptr,
++                            xe::kernel::KernelState* ks) {
++  if (!xnkid_ptr || !xnkey_ptr || !ks || !ks->memory()) return 1u;
++  std::array<uint8_t, 8> kid = {};
++  std::array<uint8_t, 16> key = {};
++  std::memcpy(kid.data(), ks->memory()->TranslateVirtual(xnkid_ptr), 8);
++  std::memcpy(key.data(), ks->memory()->TranslateVirtual(xnkey_ptr), 16);
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    g_xnet.registered_keys[kid] = key;
++  }
++  XELOGI("[UCH-XNet] XNetRegisterKey xnkid={}", BytesToHex(kid.data(), 8));
++  return 0u;
++}
++
++uint32_t HleXNetUnregisterKey(uint32_t xnkid_ptr, xe::kernel::KernelState* ks) {
++  if (!xnkid_ptr || !ks || !ks->memory()) return 0u;
++  std::array<uint8_t, 8> kid = {};
++  std::memcpy(kid.data(), ks->memory()->TranslateVirtual(xnkid_ptr), 8);
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  g_xnet.registered_keys.erase(kid);
++  return 0u;
++}
++
++uint32_t HleXNetXnAddrToInAddr(uint32_t xnaddr_ptr, uint32_t xnkid_ptr,
++                               uint32_t in_addr_ptr,
++                               xe::kernel::KernelState* ks) {
++  if (!xnaddr_ptr || !in_addr_ptr || !ks || !ks->memory()) return 1u;
++  RefreshHubSystemLinkCache(false);
++  GuestXnAddr xn = {};
++  std::memcpy(&xn, ks->memory()->TranslateVirtual(xnaddr_ptr), sizeof(xn));
++  std::array<uint8_t, 8> kid = {};
++  if (xnkid_ptr) {
++    std::memcpy(kid.data(), ks->memory()->TranslateVirtual(xnkid_ptr), 8);
++  }
++  uint32_t vip = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    vip = RegisterOrFindNatMappingLocked(xn, kid);
++  }
++  auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(in_addr_ptr);
++  dst[0] = static_cast<uint8_t>((vip >> 24) & 0xFF);
++  dst[1] = static_cast<uint8_t>((vip >> 16) & 0xFF);
++  dst[2] = static_cast<uint8_t>((vip >> 8) & 0xFF);
++  dst[3] = static_cast<uint8_t>(vip & 0xFF);
++  XELOGI("[UCH-XNet] XNetXnAddrToInAddr -> virtual {}",
++         HostOrderIpv4ToString(vip));
++  return 0u;
++}
++
++uint32_t HleXNetInAddrToXnAddr(uint32_t in_addr_ppc, uint32_t xnaddr_ptr,
++                               uint32_t xnkid_ptr,
++                               xe::kernel::KernelState* ks) {
++  if (!ks || !ks->memory()) return 1u;
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  auto it = g_xnet.virt_to_nat.find(in_addr_ppc);
++  if (it == g_xnet.virt_to_nat.end()) {
++    // Also check paired peers directly
++    for (const auto& p : g_xnet.hub_peers) {
++      if (p.virtual_ipv4_host == in_addr_ppc ||
++          p.real_ipv4_host == in_addr_ppc) {
++        GuestXnAddr xn = {};
++        xn.ina[0] = static_cast<uint8_t>((p.real_ipv4_host >> 24) & 0xFF);
++        xn.ina[1] = static_cast<uint8_t>((p.real_ipv4_host >> 16) & 0xFF);
++        xn.ina[2] = static_cast<uint8_t>((p.real_ipv4_host >> 8) & 0xFF);
++        xn.ina[3] = static_cast<uint8_t>(p.real_ipv4_host & 0xFF);
++        std::memcpy(xn.ina_online, xn.ina, 4);
++        xn.port_online = p.system_link_port;
++        std::memcpy(xn.ab_enet, p.mac.data(), 6);
++        if (xnaddr_ptr) {
++          std::memcpy(ks->memory()->TranslateVirtual(xnaddr_ptr), &xn,
++                      sizeof(xn));
++        }
++        if (xnkid_ptr) {
++          std::memset(ks->memory()->TranslateVirtual(xnkid_ptr), 0, 8);
++        }
++        return 0u;
++      }
++    }
++    return 1u;
++  }
++  if (xnaddr_ptr) {
++    std::memcpy(ks->memory()->TranslateVirtual(xnaddr_ptr), &it->second.xnaddr,
++                sizeof(GuestXnAddr));
++  }
++  if (xnkid_ptr) {
++    std::memcpy(ks->memory()->TranslateVirtual(xnkid_ptr),
++                it->second.xnkid.data(), 8);
++  }
++  return 0u;
++}
++
++uint32_t HleXNetServerToInAddr(uint32_t in_addr_ppc, uint32_t /*service_id*/,
++                               uint32_t out_in_addr_ptr,
++                               xe::kernel::KernelState* ks) {
++  if (!out_in_addr_ptr || !ks || !ks->memory()) return 1u;
++  auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(out_in_addr_ptr);
++  dst[0] = static_cast<uint8_t>((in_addr_ppc >> 24) & 0xFF);
++  dst[1] = static_cast<uint8_t>((in_addr_ppc >> 16) & 0xFF);
++  dst[2] = static_cast<uint8_t>((in_addr_ppc >> 8) & 0xFF);
++  dst[3] = static_cast<uint8_t>(in_addr_ppc & 0xFF);
++  return 0u;
++}
++
++void HleXNetInAddrToString(uint32_t in_addr_ppc, uint32_t str_ptr,
++                           uint32_t str_size, xe::kernel::KernelState* ks) {
++  if (!str_ptr || str_size == 0 || !ks || !ks->memory()) return;
++  const std::string formatted = HostOrderIpv4ToString(in_addr_ppc);
++  auto* dst = ks->memory()->TranslateVirtual<char*>(str_ptr);
++  std::snprintf(dst, str_size, "%s", formatted.c_str());
++}
++
++uint32_t HleXNetUnregisterInAddr(uint32_t in_addr_ppc) {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  g_xnet.virt_to_nat.erase(in_addr_ppc);
++  return 0u;
++}
++
++uint32_t HleXNetXnAddrToMachineId(uint32_t xnaddr_ptr, uint32_t machine_id_ptr,
++                                  xe::kernel::KernelState* ks) {
++  if (!xnaddr_ptr || !machine_id_ptr || !ks || !ks->memory()) return 1u;
++  GuestXnAddr xn = {};
++  std::memcpy(&xn, ks->memory()->TranslateVirtual(xnaddr_ptr), sizeof(xn));
++  uint64_t mid = 0xFA00000000000000ULL;
++  for (int i = 0; i < 6; ++i) {
++    mid |= static_cast<uint64_t>(xn.ab_enet[i]) << (8 * (5 - i));
++  }
++  xe::store_and_swap<uint64_t>(ks->memory()->TranslateVirtual(machine_id_ptr),
++                               mid);
++  return 0u;
++}
++
++uint32_t HleXNetConnect(uint32_t in_addr_ppc) {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  auto it = g_xnet.virt_to_nat.find(in_addr_ppc);
++  if (it != g_xnet.virt_to_nat.end()) {
++    it->second.connect_status = kXNetConnectStatusConnected;
++  }
++  return 0u;
++}
++
++uint32_t HleXNetGetConnectStatus(uint32_t in_addr_ppc) {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  auto it = g_xnet.virt_to_nat.find(in_addr_ppc);
++  if (it != g_xnet.virt_to_nat.end()) {
++    return it->second.connect_status;
++  }
++  if (in_addr_ppc == 0) return kXNetConnectStatusIdle;
++  return kXNetConnectStatusConnected;
++}
++
++uint32_t HleXNetSetSystemLinkPort(uint16_t port) {
++  std::lock_guard<std::mutex> lock(g_xnet.mu);
++  if (port != 0) {
++    g_xnet.logical_system_link_port = port;
++  }
++  XELOGI("[UCH-XNet] XNetSetSystemLinkPort(logical={}, os={})",
++         g_xnet.logical_system_link_port, g_xnet.os_system_link_port);
++  return 0u;
++}
++
++uint32_t HleXNetGetSystemLinkPort(uint32_t port_ptr,
++                                  xe::kernel::KernelState* ks) {
++  if (!port_ptr || !ks || !ks->memory()) return 1u;
++  uint16_t p = 3074;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    p = g_xnet.logical_system_link_port;
++  }
++  xe::store_and_swap<uint16_t>(ks->memory()->TranslateVirtual(port_ptr), p);
++  return 0u;
++}
++
++uint32_t HleXNetQosListen(uint32_t xnkid_ptr, uint32_t data_ptr,
++                          uint32_t data_len, uint32_t bits_per_sec,
++                          uint32_t flags, xe::kernel::KernelState* ks) {
++  if (!xnkid_ptr || !ks || !ks->memory()) return 1u;
++  std::array<uint8_t, 8> kid = {};
++  std::memcpy(kid.data(), ks->memory()->TranslateVirtual(xnkid_ptr), 8);
++
++  if (flags & kXNetQosListenRelease) {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    g_xnet.qos_listeners.erase(kid);
++    XELOGI("[UCH-XNet] XNetQosListen RELEASE xnkid={}",
++           BytesToHex(kid.data(), 8));
++    return 0u;
++  }
++
++  std::vector<uint8_t> payload;
++  if (data_ptr && data_len > 0 && data_len <= 1024) {
++    payload.resize(data_len);
++    std::memcpy(payload.data(), ks->memory()->TranslateVirtual(data_ptr),
++                data_len);
++  }
++
++  std::string xnkid_hex = BytesToHex(kid.data(), 8);
++  std::string xnkey_hex;
++  std::string qos_hex;
++  uint32_t title_id = 0;
++  std::string title_name;
++  uint16_t sl_port = 3074;
++
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto& entry = g_xnet.qos_listeners[kid];
++    entry.xnkid = kid;
++    if ((flags & kXNetQosListenSetData) || !payload.empty()) {
++      entry.payload = payload;
++    }
++    if (bits_per_sec > 0) entry.bits_per_sec = bits_per_sec;
++    if (flags & kXNetQosListenDisable) {
++      entry.enabled = false;
++    } else if (flags & kXNetQosListenEnable) {
++      entry.enabled = true;
++    }
++    qos_hex = BytesToHex(entry.payload.data(), entry.payload.size());
++    auto key_it = g_xnet.registered_keys.find(kid);
++    if (key_it != g_xnet.registered_keys.end()) {
++      xnkey_hex = BytesToHex(key_it->second.data(), 16);
++    }
++    title_id = g_xnet.active_title_id;
++    title_name = g_xnet.active_title_name;
++    sl_port = g_xnet.os_system_link_port;
++  }
++
++  EnsureQosResponderStarted();
++
++  // Publish active System Link host session to Hub so paired LAN peers see it
++  std::thread([title_id, title_name, xnkid_hex, xnkey_hex, qos_hex, sl_port]() {
++    const std::string body = fmt::format(
++        "{{\"titleIdHex\":\"{:08X}\",\"gameTitle\":{},\"xnkidHex\":{},"
++        "\"xnkeyHex\":{},\"qosPayloadHex\":{},\"systemLinkPort\":{}}}",
++        title_id, EscapeJson(title_name), EscapeJson(xnkid_hex),
++        EscapeJson(xnkey_hex), EscapeJson(qos_hex), sl_port);
++    HubHttpLoopback("POST", "/api/v1/console/systemlink/announce", body,
++                    nullptr);
++  }).detach();
++
++  XELOGI("[UCH-XNet] XNetQosListen xnkid={} flags={:#X} data={}B", xnkid_hex,
++         flags, payload.size());
++  return 0u;
++}
++
++uint32_t HleXNetQosLookup(uint32_t cxna, uint32_t apxna_ptr,
++                          uint32_t apxnkid_ptr, uint32_t /*apxnkey_ptr*/,
++                          uint32_t cina, uint32_t aina_ptr,
++                          uint32_t /*adw_service_id_ptr*/,
++                          uint32_t /*bits_per_sec*/, uint32_t /*flags*/,
++                          uint32_t event_handle, uint32_t pp_qos_ptr,
++                          xe::kernel::KernelState* ks) {
++  if (!pp_qos_ptr || !ks || !ks->memory()) return 1u;
++  RefreshHubSystemLinkCache(true);
++
++  const uint32_t total = std::min<uint32_t>(cxna + cina, 32u);
++  const uint32_t alloc_bytes =
++      8u + std::max<uint32_t>(total, 1u) * static_cast<uint32_t>(sizeof(GuestXnqosInfo));
++  auto* mem = ks->memory();
++  const uint32_t qos_guest = mem->SystemHeapAlloc(alloc_bytes);
++  if (!qos_guest) return 1u;
++  std::memset(mem->TranslateVirtual(qos_guest), 0, alloc_bytes);
++
++  xe::store_and_swap<uint32_t>(mem->TranslateVirtual(qos_guest + 0), total);
++  xe::store_and_swap<uint32_t>(mem->TranslateVirtual(qos_guest + 4), 0u);
++
++  auto* infos = reinterpret_cast<GuestXnqosInfo*>(
++      mem->TranslateVirtual<uint8_t*>(qos_guest + 8));
++
++  for (uint32_t i = 0; i < total; ++i) {
++    uint32_t target_ip = 0;
++    uint16_t target_port = 3074;
++    std::array<uint8_t, 8> target_kid = {};
++
++    if (i < cxna && apxna_ptr) {
++      const uint32_t xna_ptr = xe::load_and_swap<uint32_t>(
++          mem->TranslateVirtual(apxna_ptr + i * 4u));
++      if (xna_ptr) {
++        GuestXnAddr xn = {};
++        std::memcpy(&xn, mem->TranslateVirtual(xna_ptr), sizeof(xn));
++        target_ip = (static_cast<uint32_t>(xn.ina[0]) << 24) |
++                    (static_cast<uint32_t>(xn.ina[1]) << 16) |
++                    (static_cast<uint32_t>(xn.ina[2]) << 8) | xn.ina[3];
++        target_port = static_cast<uint16_t>(xn.port_online);
++        if (target_port == 0) target_port = 3074;
++      }
++      if (apxnkid_ptr) {
++        const uint32_t kid_ptr = xe::load_and_swap<uint32_t>(
++            mem->TranslateVirtual(apxnkid_ptr + i * 4u));
++        if (kid_ptr) {
++          std::memcpy(target_kid.data(), mem->TranslateVirtual(kid_ptr), 8);
++        }
++      }
++    } else if (aina_ptr) {
++      const uint32_t idx = i - cxna;
++      const auto* raw = mem->TranslateVirtual<const uint8_t*>(aina_ptr + idx * 4u);
++      target_ip = (static_cast<uint32_t>(raw[0]) << 24) |
++                  (static_cast<uint32_t>(raw[1]) << 16) |
++                  (static_cast<uint32_t>(raw[2]) << 8) | raw[3];
++    }
++
++    uint16_t rtt_ms = 2;
++    std::vector<uint8_t> payload;
++    bool contacted = false;
++    if (target_ip != 0) {
++      contacted = SendUdpQosProbe(target_ip, target_port, target_kid, &rtt_ms,
++                                  &payload);
++    }
++    if (!contacted) {
++      // Fallback to synced Hub session QoS payload if peer matches
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      for (const auto& s : g_xnet.hub_sessions) {
++        if ((s.xnkid == target_kid &&
++             std::any_of(target_kid.begin(), target_kid.end(),
++                         [](uint8_t b) { return b != 0; })) ||
++            (target_ip != 0 && s.host_ipv4_host == target_ip)) {
++          contacted = true;
++          payload = s.qos_payload;
++          break;
++        }
++      }
++    }
++
++    GuestXnqosInfo& qi = infos[i];
++    qi.flags = kXNetQosInfoComplete;
++    qi.probes_xmit = 1u;
++    if (contacted) {
++      qi.flags |= kXNetQosInfoTargetContacted;
++      qi.probes_recv = 1u;
++      qi.rtt_min_ms = rtt_ms;
++      qi.rtt_med_ms = rtt_ms;
++      qi.up_bps = 10000000u;
++      qi.down_bps = 10000000u;
++      if (!payload.empty()) {
++        const uint32_t data_guest =
++            mem->SystemHeapAlloc(static_cast<uint32_t>(payload.size()));
++        if (data_guest) {
++          std::memcpy(mem->TranslateVirtual(data_guest), payload.data(),
++                      payload.size());
++          qi.data_ptr = data_guest;
++          qi.data_len = static_cast<uint16_t>(payload.size());
++          qi.flags |= kXNetQosInfoDataReceived;
++        }
++      }
++    }
++  }
++
++  xe::store_and_swap<uint32_t>(mem->TranslateVirtual(pp_qos_ptr), qos_guest);
++  if (event_handle) {
++    if (auto ev = ks->object_table()->LookupObject<XEvent>(event_handle)) {
++      ev->Set(0, false);
++    }
++  }
++  XELOGI("[UCH-XNet] XNetQosLookup completed ({} target(s))", total);
++  return 0u;
++}
++
++uint32_t HleXNetQosRelease(uint32_t qos_ptr, xe::kernel::KernelState* ks) {
++  if (!qos_ptr || !ks || !ks->memory()) return 0u;
++  auto* mem = ks->memory();
++  const uint32_t count =
++      xe::load_and_swap<uint32_t>(mem->TranslateVirtual(qos_ptr));
++  if (count <= 32u) {
++    auto* infos = reinterpret_cast<GuestXnqosInfo*>(
++        mem->TranslateVirtual<uint8_t*>(qos_ptr + 8));
++    for (uint32_t i = 0; i < count; ++i) {
++      const uint32_t dp = static_cast<uint32_t>(infos[i].data_ptr);
++      if (dp) mem->SystemHeapFree(dp);
++    }
++  }
++  mem->SystemHeapFree(qos_ptr);
++  return 0u;
++}
++
++// ============================================================================
++// LLE xam.xex Game Export Hook Classification & Dispatch
++// ============================================================================
++
++bool IsGameNetDllExportHookable(const std::string& name) {
++  static const char* const kHookable[] = {
++      "NetDll_WSAStartup",
++      "NetDll_WSAStartupEx",
++      "NetDll_WSACleanup",
++      "NetDll_socket",
++      "NetDll_closesocket",
++      "NetDll_shutdown",
++      "NetDll_ioctlsocket",
++      "NetDll_setsockopt",
++      "NetDll_getsockopt",
++      "NetDll_getsockname",
++      "NetDll_getpeername",
++      "NetDll_bind",
++      "NetDll_connect",
++      "NetDll_listen",
++      "NetDll_accept",
++      "NetDll_select",
++      "NetDll_recv",
++      "NetDll_recvfrom",
++      "NetDll_WSARecvFrom",
++      "NetDll_send",
++      "NetDll_sendto",
++      "NetDll_WSASendTo",
++      "NetDll_inet_addr",
++      "NetDll_WSAGetLastError",
++      "NetDll_WSASetLastError",
++      "NetDll_WSACreateEvent",
++      "NetDll_WSACloseEvent",
++      "NetDll_WSASetEvent",
++      "NetDll_WSAResetEvent",
++      "NetDll_WSAWaitForMultipleEvents",
++      "NetDll___WSAFDIsSet",
++      "NetDll_WSAEventSelect",
++      "NetDll_XNetStartup",
++      "NetDll_XNetStartupEx",
++      "NetDll_XNetCleanup",
++      "NetDll_XNetRandom",
++      "NetDll_XNetCreateKey",
++      "NetDll_XNetRegisterKey",
++      "NetDll_XNetUnregisterKey",
++      "NetDll_XNetReplaceKey",
++      "NetDll_XNetXnAddrToInAddr",
++      "NetDll_XNetServerToInAddr",
++      "NetDll_XNetInAddrToXnAddr",
++      "NetDll_XNetInAddrToString",
++      "NetDll_XNetUnregisterInAddr",
++      "NetDll_XNetXnAddrToMachineId",
++      "NetDll_XNetConnect",
++      "NetDll_XNetGetConnectStatus",
++      "NetDll_XNetQosListen",
++      "NetDll_XNetQosLookup",
++      "NetDll_XNetQosServiceLookup",
++      "NetDll_XNetQosRelease",
++      "NetDll_XNetGetTitleXnAddr",
++      "NetDll_XNetGetDebugXnAddr",
++      "NetDll_XNetGetEthernetLinkStatus",
++      "NetDll_XNetGetBroadcastVersionStatus",
++      "NetDll_XNetGetSystemLinkPort",
++      "NetDll_XNetSetSystemLinkPort",
++  };
++  for (const char* k : kHookable) {
++    if (name == k) return true;
++  }
++  return false;
++}
++
++bool DispatchLleNetDllHook(xe::cpu::ppc::PPCContext* ctx,
++                           xe::kernel::KernelState* ks, uint32_t /*ordinal*/,
++                           const std::string& name, uint32_t /*real_addr*/) {
++  if (!ctx || !ks || !ks->memory()) return false;
++  auto* mem = ks->memory();
++
++  // --- XNet APIs ---
++  if (name == "NetDll_XNetStartup" || name == "NetDll_XNetStartupEx") {
++    ctx->r[3] = HleXNetStartup(static_cast<uint32_t>(ctx->r[4]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetCleanup") {
++    ctx->r[3] = HleXNetCleanup();
++    return true;
++  }
++  if (name == "NetDll_XNetGetEthernetLinkStatus") {
++    ctx->r[3] = HleXNetGetEthernetLinkStatus();
++    return true;
++  }
++  if (name == "NetDll_XNetGetBroadcastVersionStatus") {
++    ctx->r[3] = 0u;  // XNET_BROADCAST_VERSION_OK
++    return true;
++  }
++  if (name == "NetDll_XNetGetTitleXnAddr") {
++    ctx->r[3] = HleXNetGetTitleXnAddr(static_cast<uint32_t>(ctx->r[4]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetGetDebugXnAddr") {
++    const uint32_t ptr = static_cast<uint32_t>(ctx->r[4]);
++    if (ptr) std::memset(mem->TranslateVirtual(ptr), 0, sizeof(GuestXnAddr));
++    ctx->r[3] = 1u;  // XNET_GET_XNADDR_NONE
++    return true;
++  }
++  if (name == "NetDll_XNetRandom") {
++    const uint32_t buf = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t len = static_cast<uint32_t>(ctx->r[5]);
++    if (buf && len > 0) {
++      FillRandomBytes(mem->TranslateVirtual<uint8_t*>(buf), len);
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++  if (name == "NetDll_XNetCreateKey") {
++    ctx->r[3] = HleXNetCreateKey(static_cast<uint32_t>(ctx->r[4]),
++                                 static_cast<uint32_t>(ctx->r[5]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetRegisterKey" || name == "NetDll_XNetReplaceKey") {
++    ctx->r[3] = HleXNetRegisterKey(static_cast<uint32_t>(ctx->r[4]),
++                                   static_cast<uint32_t>(ctx->r[5]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetUnregisterKey") {
++    ctx->r[3] = HleXNetUnregisterKey(static_cast<uint32_t>(ctx->r[4]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetXnAddrToInAddr") {
++    ctx->r[3] = HleXNetXnAddrToInAddr(static_cast<uint32_t>(ctx->r[4]),
++                                      static_cast<uint32_t>(ctx->r[5]),
++                                      static_cast<uint32_t>(ctx->r[6]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetServerToInAddr") {
++    ctx->r[3] = HleXNetServerToInAddr(static_cast<uint32_t>(ctx->r[4]),
++                                      static_cast<uint32_t>(ctx->r[5]),
++                                      static_cast<uint32_t>(ctx->r[6]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetInAddrToXnAddr") {
++    ctx->r[3] = HleXNetInAddrToXnAddr(static_cast<uint32_t>(ctx->r[4]),
++                                      static_cast<uint32_t>(ctx->r[5]),
++                                      static_cast<uint32_t>(ctx->r[6]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetInAddrToString") {
++    HleXNetInAddrToString(static_cast<uint32_t>(ctx->r[4]),
++                          static_cast<uint32_t>(ctx->r[5]),
++                          static_cast<uint32_t>(ctx->r[6]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetUnregisterInAddr") {
++    ctx->r[3] = HleXNetUnregisterInAddr(static_cast<uint32_t>(ctx->r[4]));
++    return true;
++  }
++  if (name == "NetDll_XNetXnAddrToMachineId") {
++    ctx->r[3] = HleXNetXnAddrToMachineId(static_cast<uint32_t>(ctx->r[4]),
++                                         static_cast<uint32_t>(ctx->r[5]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetConnect") {
++    ctx->r[3] = HleXNetConnect(static_cast<uint32_t>(ctx->r[4]));
++    return true;
++  }
++  if (name == "NetDll_XNetGetConnectStatus") {
++    ctx->r[3] = HleXNetGetConnectStatus(static_cast<uint32_t>(ctx->r[4]));
++    return true;
++  }
++  if (name == "NetDll_XNetSetSystemLinkPort") {
++    ctx->r[3] = HleXNetSetSystemLinkPort(static_cast<uint16_t>(ctx->r[4]));
++    return true;
++  }
++  if (name == "NetDll_XNetGetSystemLinkPort") {
++    ctx->r[3] = HleXNetGetSystemLinkPort(static_cast<uint32_t>(ctx->r[4]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetQosListen") {
++    ctx->r[3] = HleXNetQosListen(static_cast<uint32_t>(ctx->r[4]),
++                                 static_cast<uint32_t>(ctx->r[5]),
++                                 static_cast<uint32_t>(ctx->r[6]),
++                                 static_cast<uint32_t>(ctx->r[7]),
++                                 static_cast<uint32_t>(ctx->r[8]), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetQosLookup") {
++    ctx->r[3] = HleXNetQosLookup(
++        ReadPpcArg32(ctx, mem, 1), ReadPpcArg32(ctx, mem, 2),
++        ReadPpcArg32(ctx, mem, 3), ReadPpcArg32(ctx, mem, 4),
++        ReadPpcArg32(ctx, mem, 5), ReadPpcArg32(ctx, mem, 6),
++        ReadPpcArg32(ctx, mem, 7), ReadPpcArg32(ctx, mem, 8),
++        ReadPpcArg32(ctx, mem, 9), ReadPpcArg32(ctx, mem, 10),
++        ReadPpcArg32(ctx, mem, 11), ks);
++    return true;
++  }
++  if (name == "NetDll_XNetQosServiceLookup") {
++    const uint32_t ev_handle = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t pp_qos = static_cast<uint32_t>(ctx->r[6]);
++    ctx->r[3] =
++        HleXNetQosLookup(0, 0, 0, 0, 0, 0, 0, 0, 0, ev_handle, pp_qos, ks);
++    return true;
++  }
++  if (name == "NetDll_XNetQosRelease") {
++    ctx->r[3] = HleXNetQosRelease(static_cast<uint32_t>(ctx->r[4]), ks);
++    return true;
++  }
++
++  // --- Winsock2 / Socket APIs ---
++  if (name == "NetDll_WSAStartup" || name == "NetDll_WSAStartupEx") {
++    const uint16_t ver = static_cast<uint16_t>(ctx->r[4]);
++    const uint32_t data_ptr = static_cast<uint32_t>(ctx->r[5]);
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      EnsureWsaStartedLocked();
++    }
++    if (data_ptr) {
++      std::memset(mem->TranslateVirtual(data_ptr), 0, 0x190u);
++      xe::store_and_swap<uint16_t>(mem->TranslateVirtual(data_ptr + 0),
++                                   ver ? ver : 0x0202u);
++      xe::store_and_swap<uint16_t>(mem->TranslateVirtual(data_ptr + 2), 0x0202u);
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++  if (name == "NetDll_WSACleanup") {
++    ctx->r[3] = 0u;
++    return true;
++  }
++  if (name == "NetDll_WSAGetLastError") {
++    ctx->r[3] = t_last_wsa_error;
++    return true;
++  }
++  if (name == "NetDll_WSASetLastError") {
++    t_last_wsa_error = static_cast<uint32_t>(ctx->r[3]);
++    return true;
++  }
++  if (name == "NetDll_inet_addr") {
++    const uint32_t str_ptr = static_cast<uint32_t>(ctx->r[3]);
++    if (!str_ptr) {
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    const char* s = mem->TranslateVirtual<const char*>(str_ptr);
++    if (!s || s[0] == '\0') {
++      ctx->r[3] = 0u;
++      return true;
++    }
++    uint32_t ip = ParseIpv4ToHostOrder(s);
++    ctx->r[3] = ip ? ip : 0xFFFFFFFFu;
++    return true;
++  }
++  if (name == "NetDll_WSACreateEvent") {
++    auto* ev = new XEvent(ks);
++    ev->Initialize(true, false);
++    ctx->r[3] = ev->handle();
++    return true;
++  }
++  if (name == "NetDll_WSACloseEvent") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[3]);
++    ctx->r[3] = XSUCCEEDED(ks->object_table()->ReleaseHandle(h)) ? 1u : 0u;
++    return true;
++  }
++  if (name == "NetDll_WSASetEvent") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[3]);
++    if (auto ev = ks->object_table()->LookupObject<XEvent>(h)) {
++      ev->Set(0, false);
++      ctx->r[3] = 1u;
++    } else {
++      ctx->r[3] = 0u;
++    }
++    return true;
++  }
++  if (name == "NetDll_WSAResetEvent") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[3]);
++    if (auto ev = ks->object_table()->LookupObject<XEvent>(h)) {
++      ev->Reset();
++      ctx->r[3] = 1u;
++    } else {
++      ctx->r[3] = 0u;
++    }
++    return true;
++  }
++  if (name == "NetDll_WSAWaitForMultipleEvents") {
++    const uint32_t count = static_cast<uint32_t>(ctx->r[3]);
++    const uint32_t ev_ptr = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t wait_all = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t timeout = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t alertable = static_cast<uint32_t>(ctx->r[7]);
++    if (count == 0 || count > 64 || !ev_ptr) {
++      t_last_wsa_error = 87u;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    uint64_t tw = static_cast<uint64_t>(timeout);
++    X_STATUS st = xboxkrnl::xeNtWaitForMultipleObjectsEx(
++        count, mem->TranslateVirtual<xe::be<uint32_t>*>(ev_ptr), wait_all, 1,
++        alertable, timeout != 0xFFFFFFFFu ? &tw : nullptr);
++    if (st == X_STATUS_TIMEOUT) {
++      ctx->r[3] = 0x00000102u;  // WSA_WAIT_TIMEOUT
++    } else if (XFAILED(st)) {
++      t_last_wsa_error = xboxkrnl::xeRtlNtStatusToDosError(st);
++      ctx->r[3] = 0xFFFFFFFFu;
++    } else {
++      ctx->r[3] = static_cast<uint32_t>(st);
++    }
++    return true;
++  }
++  if (name == "NetDll___WSAFDIsSet") {
++    const uint32_t sh = static_cast<uint32_t>(ctx->r[3]);
++    const uint32_t set_ptr = static_cast<uint32_t>(ctx->r[4]);
++    if (!set_ptr) {
++      ctx->r[3] = 0u;
++      return true;
++    }
++    auto* fds = mem->TranslateVirtual<const GuestFdSet*>(set_ptr);
++    const uint32_t cnt = std::min<uint32_t>(fds->fd_count, 64u);
++    for (uint32_t i = 0; i < cnt; ++i) {
++      if (fds->fd_array[i] == sh) {
++        ctx->r[3] = 1u;
++        return true;
++      }
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++#if XE_PLATFORM_WIN32
++  if (name == "NetDll_socket") {
++    const uint32_t af = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t type = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t proto = static_cast<uint32_t>(ctx->r[6]);
++    const bool is_vdp = (proto == kProtoVdp);
++    const int os_proto = is_vdp ? IPPROTO_UDP : static_cast<int>(proto);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    EnsureWsaStartedLocked();
++    SOCKET s = ::socket(static_cast<int>(af), static_cast<int>(type), os_proto);
++    if (s == INVALID_SOCKET) {
++      t_last_wsa_error = ::WSAGetLastError();
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    BOOL reuse = TRUE;
++    ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
++                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
++    const uint32_t h = g_xnet.next_socket_handle++;
++    ManagedSocket ms;
++    ms.native = s;
++    ms.af = af;
++    ms.type = type;
++    ms.protocol = proto;
++    ms.is_vdp = is_vdp;
++    g_xnet.sockets[h] = ms;
++    XELOGI("[UCH-XNet] socket(af={}, type={}, proto={}{}) -> handle={:#X}", af,
++           type, proto, is_vdp ? " [VDP->UDP]" : "", h);
++    ctx->r[3] = h;
++    return true;
++  }
++
++  if (name == "NetDll_closesocket") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end()) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    ::closesocket(it->second.native);
++    g_xnet.sockets.erase(it);
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_shutdown") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const int how = static_cast<int>(ctx->r[5]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end()) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    int r = ::shutdown(it->second.native, how);
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = static_cast<uint32_t>(r);
++    return true;
++  }
++
++  if (name == "NetDll_setsockopt") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t level = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t opt = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t val_len = static_cast<uint32_t>(ctx->r[8]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end()) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    // Xbox-specific SO_INSECURE / SO_MARKINSECURE (0x5801 / 0x5802)
++    if (level == 0xFFFFu && (opt == 0x5801u || opt == 0x5802u)) {
++      ctx->r[3] = 0u;
++      return true;
++    }
++    uint32_t os_level = TranslateWsaOptionLevel(level);
++    uint32_t os_opt = TranslateWsaSocketOpt(level, opt);
++    int32_t swapped_val = 0;
++    const char* opt_bytes = nullptr;
++    int opt_bytes_len = static_cast<int>(val_len);
++    if (val_ptr && val_len == 4) {
++      swapped_val =
++          static_cast<int32_t>(xe::load_and_swap<uint32_t>(mem->TranslateVirtual(val_ptr)));
++      opt_bytes = reinterpret_cast<const char*>(&swapped_val);
++    } else if (val_ptr) {
++      opt_bytes = mem->TranslateVirtual<const char*>(val_ptr);
++    }
++    if (level == 0xFFFFu && opt == 0x0020u && swapped_val != 0) {
++      it->second.is_broadcast = true;
++    }
++    int r = ::setsockopt(it->second.native, static_cast<int>(os_level),
++                         static_cast<int>(os_opt), opt_bytes, opt_bytes_len);
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = (r == 0) ? 0u : 0xFFFFFFFFu;
++    return true;
++  }
++
++  if (name == "NetDll_getsockopt") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t level = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t opt = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[8]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end() || !val_ptr || !len_ptr) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    int len = static_cast<int>(
++        xe::load_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr)));
++    uint32_t os_level = TranslateWsaOptionLevel(level);
++    uint32_t os_opt = TranslateWsaSocketOpt(level, opt);
++    int32_t val32 = 0;
++    int r = 0;
++    if (len == 4) {
++      r = ::getsockopt(it->second.native, static_cast<int>(os_level),
++                       static_cast<int>(os_opt),
++                       reinterpret_cast<char*>(&val32), &len);
++      if (r == 0) {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(val_ptr),
++                                     static_cast<uint32_t>(val32));
++      }
++    } else {
++      r = ::getsockopt(it->second.native, static_cast<int>(os_level),
++                       static_cast<int>(os_opt),
++                       mem->TranslateVirtual<char*>(val_ptr), &len);
++    }
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr),
++                                 static_cast<uint32_t>(len));
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = (r == 0) ? 0u : 0xFFFFFFFFu;
++    return true;
++  }
++
++  if (name == "NetDll_ioctlsocket") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t cmd = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t arg_ptr = static_cast<uint32_t>(ctx->r[6]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end() || !arg_ptr) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    u_long val = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(arg_ptr));
++    if (cmd == FIONBIO) {
++      it->second.non_blocking = (val != 0);
++    }
++    int r = ::ioctlsocket(it->second.native, static_cast<long>(cmd), &val);
++    if (r == 0) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(arg_ptr),
++                                   static_cast<uint32_t>(val));
++    } else {
++      t_last_wsa_error = ::WSAGetLastError();
++    }
++    ctx->r[3] = (r == 0) ? 0u : 0xFFFFFFFFu;
++    return true;
++  }
++
++  if (name == "NetDll_WSAEventSelect") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t ev = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t mask = static_cast<uint32_t>(ctx->r[6]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end()) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    it->second.event_handle = ev;
++    it->second.event_mask = mask;
++    u_long nb = 1;
++    ::ioctlsocket(it->second.native, FIONBIO, &nb);
++    it->second.non_blocking = true;
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_bind") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t name_ptr = static_cast<uint32_t>(ctx->r[5]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end() || !name_ptr) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    GuestSockAddrIn gaddr = {};
++    std::memcpy(&gaddr, mem->TranslateVirtual(name_ptr), sizeof(gaddr));
++    const uint16_t logical_port = static_cast<uint16_t>(gaddr.sin_port);
++    const uint16_t os_port = MapLogicalPortToOsPortLocked(logical_port);
++
++    sockaddr_in naddr = {};
++    naddr.sin_family = AF_INET;
++    naddr.sin_addr.s_addr = INADDR_ANY;  // Always bind INADDR_ANY for LAN reach
++    naddr.sin_port = htons(os_port);
++    int r = ::bind(it->second.native,
++                   reinterpret_cast<const sockaddr*>(&naddr), sizeof(naddr));
++    if (r == SOCKET_ERROR) {
++      t_last_wsa_error = ::WSAGetLastError();
++      XELOGW("[UCH-XNet] bind(handle={:#X}, logical={}, os={}) failed wsa={}",
++             h, logical_port, os_port, t_last_wsa_error);
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    sockaddr_in actual = {};
++    int alen = sizeof(actual);
++    if (::getsockname(it->second.native, reinterpret_cast<sockaddr*>(&actual),
++                      &alen) == 0) {
++      it->second.os_bound_port = ntohs(actual.sin_port);
++    } else {
++      it->second.os_bound_port = os_port;
++    }
++    it->second.logical_bound_port =
++        logical_port ? logical_port : it->second.os_bound_port;
++    XELOGI("[UCH-XNet] bind(handle={:#X}) -> logical={} os={}", h,
++           it->second.logical_bound_port, it->second.os_bound_port);
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_getsockname") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t addr_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[6]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end() || !addr_ptr || !len_ptr) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    GuestSockAddrIn g = {};
++    g.sin_family = AF_INET;
++    g.sin_port = it->second.logical_bound_port;
++    const uint32_t ip = g_xnet.local_lan_ip_host;
++    g.sin_addr[0] = static_cast<uint8_t>((ip >> 24) & 0xFF);
++    g.sin_addr[1] = static_cast<uint8_t>((ip >> 16) & 0xFF);
++    g.sin_addr[2] = static_cast<uint8_t>((ip >> 8) & 0xFF);
++    g.sin_addr[3] = static_cast<uint8_t>(ip & 0xFF);
++    std::memcpy(mem->TranslateVirtual(addr_ptr), &g, sizeof(g));
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr),
++                                 static_cast<uint32_t>(sizeof(g)));
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_getpeername") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t addr_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[6]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end() || !addr_ptr || !len_ptr) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    sockaddr_in npeer = {};
++    int plen = sizeof(npeer);
++    if (::getpeername(it->second.native, reinterpret_cast<sockaddr*>(&npeer),
++                      &plen) != 0) {
++      t_last_wsa_error = ::WSAGetLastError();
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    GuestSockAddrIn gpeer = {};
++    FillGuestFromAddr(npeer, &gpeer);
++    std::memcpy(mem->TranslateVirtual(addr_ptr), &gpeer, sizeof(gpeer));
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr),
++                                 static_cast<uint32_t>(sizeof(gpeer)));
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_accept") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t addr_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[6]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end()) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    sockaddr_in npeer = {};
++    int plen = sizeof(npeer);
++    SOCKET acc = ::accept(ms.native, reinterpret_cast<sockaddr*>(&npeer), &plen);
++    if (acc == INVALID_SOCKET) {
++      t_last_wsa_error = ::WSAGetLastError();
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    if (addr_ptr) {
++      GuestSockAddrIn gpeer = {};
++      FillGuestFromAddr(npeer, &gpeer);
++      std::memcpy(mem->TranslateVirtual(addr_ptr), &gpeer, sizeof(gpeer));
++    }
++    if (len_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr),
++                                   static_cast<uint32_t>(sizeof(GuestSockAddrIn)));
++    }
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    const uint32_t nh = g_xnet.next_socket_handle++;
++    ManagedSocket nms = ms;
++    nms.native = acc;
++    g_xnet.sockets[nh] = nms;
++    ctx->r[3] = nh;
++    return true;
++  }
++
++  if (name == "NetDll_connect") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t name_ptr = static_cast<uint32_t>(ctx->r[5]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !name_ptr) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    GuestSockAddrIn g = {};
++    std::memcpy(&g, mem->TranslateVirtual(name_ptr), sizeof(g));
++    uint32_t ip = (static_cast<uint32_t>(g.sin_addr[0]) << 24) |
++                  (static_cast<uint32_t>(g.sin_addr[1]) << 16) |
++                  (static_cast<uint32_t>(g.sin_addr[2]) << 8) | g.sin_addr[3];
++    uint16_t port = static_cast<uint16_t>(g.sin_port);
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto nit = g_xnet.virt_to_nat.find(ip);
++      if (nit != g_xnet.virt_to_nat.end()) {
++        ip = nit->second.real_ip_host;
++        port = MapOsPortToPeerPortLocked(port, nit->second.real_port);
++      }
++    }
++    sockaddr_in naddr = {};
++    naddr.sin_family = AF_INET;
++    naddr.sin_addr.s_addr = htonl(ip);
++    naddr.sin_port = htons(port);
++    int r = ::connect(ms.native, reinterpret_cast<const sockaddr*>(&naddr),
++                      sizeof(naddr));
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = static_cast<uint32_t>(r);
++    return true;
++  }
++
++  if (name == "NetDll_listen") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const int backlog = static_cast<int>(ctx->r[5]);
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    auto it = g_xnet.sockets.find(h);
++    if (it == g_xnet.sockets.end()) {
++      t_last_wsa_error = WSAENOTSOCK;
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    int r = ::listen(it->second.native, backlog);
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = static_cast<uint32_t>(r);
++    return true;
++  }
++
++  if (name == "NetDll_sendto") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const int buf_len = static_cast<int>(ctx->r[6]);
++    const int flags = static_cast<int>(ctx->r[7]);
++    const uint32_t to_ptr = static_cast<uint32_t>(ctx->r[8]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !buf_ptr) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    GuestSockAddrIn gto = {};
++    const GuestSockAddrIn* gto_ptr = nullptr;
++    if (to_ptr) {
++      std::memcpy(&gto, mem->TranslateVirtual(to_ptr), sizeof(gto));
++      gto_ptr = &gto;
++    }
++    int sent = SendDatagramWithSystemLink(
++        ms, mem->TranslateVirtual<const uint8_t*>(buf_ptr), buf_len, flags,
++        gto_ptr);
++    ctx->r[3] = static_cast<uint32_t>(sent);
++    return true;
++  }
++
++  if (name == "NetDll_WSASendTo") {
++    const uint32_t h = ReadPpcArg32(ctx, mem, 1);
++    const uint32_t bufs_ptr = ReadPpcArg32(ctx, mem, 2);
++    const uint32_t buf_cnt = ReadPpcArg32(ctx, mem, 3);
++    const uint32_t bytes_sent_ptr = ReadPpcArg32(ctx, mem, 4);
++    const int flags = static_cast<int>(ReadPpcArg32(ctx, mem, 5));
++    const uint32_t to_ptr = ReadPpcArg32(ctx, mem, 6);
++    const uint32_t ovl_ptr = ReadPpcArg32(ctx, mem, 8);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !bufs_ptr || buf_cnt > 16) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    std::vector<uint8_t> combined;
++    auto* bufs = mem->TranslateVirtual<const GuestWsaBuf*>(bufs_ptr);
++    for (uint32_t i = 0; i < buf_cnt; ++i) {
++      const uint32_t l = static_cast<uint32_t>(bufs[i].len);
++      const uint32_t p = static_cast<uint32_t>(bufs[i].buf_ptr);
++      if (p && l > 0 && combined.size() + l <= 65536) {
++        const size_t off = combined.size();
++        combined.resize(off + l);
++        std::memcpy(combined.data() + off, mem->TranslateVirtual(p), l);
++      }
++    }
++    GuestSockAddrIn gto = {};
++    const GuestSockAddrIn* gto_ptr = nullptr;
++    if (to_ptr) {
++      std::memcpy(&gto, mem->TranslateVirtual(to_ptr), sizeof(gto));
++      gto_ptr = &gto;
++    }
++    int sent = SendDatagramWithSystemLink(
++        ms, combined.data(), static_cast<int>(combined.size()), flags, gto_ptr);
++    if (sent >= 0) {
++      if (bytes_sent_ptr) {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(bytes_sent_ptr),
++                                     static_cast<uint32_t>(sent));
++      }
++      if (ovl_ptr) {
++        auto* ov = mem->TranslateVirtual<GuestWsaOverlapped*>(ovl_ptr);
++        ov->internal = 0u;
++        ov->internal_high = static_cast<uint32_t>(sent);
++        if (ov->event_handle) {
++          if (auto ev = ks->object_table()->LookupObject<XEvent>(
++                  static_cast<uint32_t>(ov->event_handle))) {
++            ev->Set(0, false);
++          }
++        }
++      }
++      ctx->r[3] = 0u;
++    } else {
++      ctx->r[3] = 0xFFFFFFFFu;
++    }
++    return true;
++  }
++
++  if (name == "NetDll_recvfrom") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const int buf_len = static_cast<int>(ctx->r[6]);
++    const int flags = static_cast<int>(ctx->r[7]);
++    const uint32_t from_ptr = static_cast<uint32_t>(ctx->r[8]);
++    const uint32_t fromlen_ptr = static_cast<uint32_t>(ctx->r[9]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !buf_ptr) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    sockaddr_in nfrom = {};
++    int nfrom_len = sizeof(nfrom);
++    int recvd = ::recvfrom(ms.native, mem->TranslateVirtual<char*>(buf_ptr),
++                           buf_len, flags,
++                           reinterpret_cast<sockaddr*>(&nfrom), &nfrom_len);
++    if (recvd == SOCKET_ERROR) {
++      t_last_wsa_error = ::WSAGetLastError();
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    if (from_ptr) {
++      GuestSockAddrIn gfrom = {};
++      FillGuestFromAddr(nfrom, &gfrom);
++      std::memcpy(mem->TranslateVirtual(from_ptr), &gfrom, sizeof(gfrom));
++    }
++    if (fromlen_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(fromlen_ptr),
++                                   static_cast<uint32_t>(sizeof(GuestSockAddrIn)));
++    }
++    ctx->r[3] = static_cast<uint32_t>(recvd);
++    return true;
++  }
++
++  if (name == "NetDll_WSARecvFrom") {
++    const uint32_t h = ReadPpcArg32(ctx, mem, 1);
++    const uint32_t bufs_ptr = ReadPpcArg32(ctx, mem, 2);
++    const uint32_t buf_cnt = ReadPpcArg32(ctx, mem, 3);
++    const uint32_t num_recv_ptr = ReadPpcArg32(ctx, mem, 4);
++    const uint32_t flags_ptr = ReadPpcArg32(ctx, mem, 5);
++    const uint32_t from_ptr = ReadPpcArg32(ctx, mem, 6);
++    const uint32_t fromlen_ptr = ReadPpcArg32(ctx, mem, 7);
++    const uint32_t ovl_ptr = ReadPpcArg32(ctx, mem, 8);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !bufs_ptr || buf_cnt == 0 ||
++          buf_cnt > 16) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    auto* bufs = mem->TranslateVirtual<const GuestWsaBuf*>(bufs_ptr);
++    uint32_t total_cap = 0;
++    for (uint32_t i = 0; i < buf_cnt; ++i) {
++      total_cap += static_cast<uint32_t>(bufs[i].len);
++    }
++    total_cap = std::min<uint32_t>(total_cap, 65536u);
++    std::vector<uint8_t> staging(total_cap);
++    int flags = flags_ptr ? static_cast<int>(xe::load_and_swap<uint32_t>(
++                                mem->TranslateVirtual(flags_ptr)))
++                          : 0;
++    sockaddr_in nfrom = {};
++    int nfrom_len = sizeof(nfrom);
++    int recvd = ::recvfrom(ms.native, reinterpret_cast<char*>(staging.data()),
++                           static_cast<int>(staging.size()), flags,
++                           reinterpret_cast<sockaddr*>(&nfrom), &nfrom_len);
++    if (recvd == SOCKET_ERROR) {
++      t_last_wsa_error = ::WSAGetLastError();
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    uint32_t offset = 0;
++    for (uint32_t i = 0; i < buf_cnt && offset < static_cast<uint32_t>(recvd);
++         ++i) {
++      const uint32_t blen = static_cast<uint32_t>(bufs[i].len);
++      const uint32_t bptr = static_cast<uint32_t>(bufs[i].buf_ptr);
++      const uint32_t take =
++          std::min<uint32_t>(blen, static_cast<uint32_t>(recvd) - offset);
++      if (bptr && take > 0) {
++        std::memcpy(mem->TranslateVirtual(bptr), staging.data() + offset, take);
++      }
++      offset += take;
++    }
++    if (num_recv_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(num_recv_ptr),
++                                   static_cast<uint32_t>(recvd));
++    }
++    if (from_ptr) {
++      GuestSockAddrIn gfrom = {};
++      FillGuestFromAddr(nfrom, &gfrom);
++      std::memcpy(mem->TranslateVirtual(from_ptr), &gfrom, sizeof(gfrom));
++    }
++    if (fromlen_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(fromlen_ptr),
++                                   static_cast<uint32_t>(sizeof(GuestSockAddrIn)));
++    }
++    if (ovl_ptr) {
++      auto* ov = mem->TranslateVirtual<GuestWsaOverlapped*>(ovl_ptr);
++      ov->internal = 0u;
++      ov->internal_high = static_cast<uint32_t>(recvd);
++      if (ov->event_handle) {
++        if (auto ev = ks->object_table()->LookupObject<XEvent>(
++                static_cast<uint32_t>(ov->event_handle))) {
++          ev->Set(0, false);
++        }
++      }
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_send") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const int buf_len = static_cast<int>(ctx->r[6]);
++    const int flags = static_cast<int>(ctx->r[7]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !buf_ptr) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    int r = ::send(ms.native, mem->TranslateVirtual<const char*>(buf_ptr),
++                   buf_len, flags);
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = static_cast<uint32_t>(r);
++    return true;
++  }
++
++  if (name == "NetDll_recv") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const int buf_len = static_cast<int>(ctx->r[6]);
++    const int flags = static_cast<int>(ctx->r[7]);
++    ManagedSocket ms;
++    {
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      auto it = g_xnet.sockets.find(h);
++      if (it == g_xnet.sockets.end() || !buf_ptr) {
++        t_last_wsa_error = WSAENOTSOCK;
++        ctx->r[3] = 0xFFFFFFFFu;
++        return true;
++      }
++      ms = it->second;
++    }
++    int r = ::recv(ms.native, mem->TranslateVirtual<char*>(buf_ptr), buf_len,
++                   flags);
++    if (r == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    ctx->r[3] = static_cast<uint32_t>(r);
++    return true;
++  }
++
++  if (name == "NetDll_select") {
++    const uint32_t read_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t write_ptr = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t exc_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t tv_ptr = static_cast<uint32_t>(ctx->r[8]);
++
++    auto load_set = [&](uint32_t ptr, fd_set* native_set,
++                        std::vector<std::pair<uint32_t, SOCKET>>* pairs) {
++      FD_ZERO(native_set);
++      if (!ptr) return;
++      auto* gset = mem->TranslateVirtual<const GuestFdSet*>(ptr);
++      const uint32_t cnt = std::min<uint32_t>(gset->fd_count, 64u);
++      std::lock_guard<std::mutex> lock(g_xnet.mu);
++      for (uint32_t i = 0; i < cnt; ++i) {
++        uint32_t sh = static_cast<uint32_t>(gset->fd_array[i]);
++        auto it = g_xnet.sockets.find(sh);
++        if (it != g_xnet.sockets.end()) {
++          FD_SET(it->second.native, native_set);
++          pairs->emplace_back(sh, it->second.native);
++        }
++      }
++    };
++    auto store_set = [&](uint32_t ptr, const fd_set* native_set,
++                         const std::vector<std::pair<uint32_t, SOCKET>>& pairs) {
++      if (!ptr) return;
++      auto* gset = mem->TranslateVirtual<GuestFdSet*>(ptr);
++      uint32_t out_cnt = 0;
++      for (const auto& [sh, ns] : pairs) {
++        if (FD_ISSET(ns, native_set)) {
++          gset->fd_array[out_cnt++] = sh;
++        }
++      }
++      gset->fd_count = out_cnt;
++    };
++
++    fd_set rset, wset, eset;
++    std::vector<std::pair<uint32_t, SOCKET>> rpairs, wpairs, epairs;
++    load_set(read_ptr, &rset, &rpairs);
++    load_set(write_ptr, &wset, &wpairs);
++    load_set(exc_ptr, &eset, &epairs);
++
++    timeval tv = {};
++    timeval* tv_arg = nullptr;
++    if (tv_ptr) {
++      tv.tv_sec = static_cast<long>(
++          xe::load_and_swap<int32_t>(mem->TranslateVirtual(tv_ptr + 0)));
++      tv.tv_usec = static_cast<long>(
++          xe::load_and_swap<int32_t>(mem->TranslateVirtual(tv_ptr + 4)));
++      tv_arg = &tv;
++    }
++
++    int ret = 0;
++    if (!rpairs.empty() || !wpairs.empty() || !epairs.empty()) {
++      ret = ::select(0, read_ptr ? &rset : nullptr,
++                     write_ptr ? &wset : nullptr, exc_ptr ? &eset : nullptr,
++                     tv_arg);
++      if (ret == SOCKET_ERROR) t_last_wsa_error = ::WSAGetLastError();
++    }
++    store_set(read_ptr, &rset, rpairs);
++    store_set(write_ptr, &wset, wpairs);
++    store_set(exc_ptr, &eset, epairs);
++    ctx->r[3] = static_cast<uint32_t>(ret);
++    return true;
++  }
++#endif
++
++  return false;
++}
++
++void Shutdown() {
++  g_xnet.qos_stop.store(true);
++#if XE_PLATFORM_WIN32
++  SOCKET qs = INVALID_SOCKET;
++  std::thread qt;
++  {
++    std::lock_guard<std::mutex> lock(g_xnet.mu);
++    qs = g_xnet.qos_socket;
++    g_xnet.qos_socket = INVALID_SOCKET;
++    if (g_xnet.qos_thread.joinable()) {
++      qt = std::move(g_xnet.qos_thread);
++    }
++    g_xnet.qos_thread_running = false;
++    for (auto& kv : g_xnet.sockets) {
++      if (kv.second.native != INVALID_SOCKET) {
++        ::closesocket(kv.second.native);
++      }
++    }
++    g_xnet.sockets.clear();
++    g_xnet.virt_to_nat.clear();
++    g_xnet.registered_keys.clear();
++    g_xnet.qos_listeners.clear();
++  }
++  if (qs != INVALID_SOCKET) {
++    ::closesocket(qs);
++  }
++  if (qt.joinable()) {
++    qt.join();
++  }
++#endif
++}
++
++}  // namespace uch_xnet
++}  // namespace kernel
++}  // namespace xe
+diff --git a/src/xenia/kernel/uch_xnet_lan.h b/src/xenia/kernel/uch_xnet_lan.h
+new file mode 100644
+index 0000000..bf9abb3
+--- /dev/null
++++ b/src/xenia/kernel/uch_xnet_lan.h
+@@ -0,0 +1,100 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — Real XNet + System Link UDP/VDP LAN Engine for Xenia
++ ******************************************************************************
++ * Implements real Xbox 360 XNet addressing, cryptographic session keys,
++ * UDP QoS discovery/probing, System Link port management, and Winsock2
++ * UDP/VDP/TCP socket transport coordinated with Universal Console Hub's
++ * authenticated Hub-to-Hub LAN layer.
++ *
++ * Works identically for BOTH:
++ *   1. Games running under LLE xam.xex (via uch_live_bridge import thunks)
++ *   2. Games running under HLE xam_net.cc / xsocket.cc
++ *
++ * NEVER connects to official Microsoft Xbox Live servers.
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_UCH_XNET_LAN_H_
++#define XENIA_KERNEL_UCH_XNET_LAN_H_
++
++#include <cstdint>
++#include <string>
++
++#include "xenia/cpu/ppc/ppc_context.h"
++
++namespace xe {
++namespace kernel {
++class KernelState;
++}  // namespace kernel
++}  // namespace xe
++
++namespace xe {
++namespace kernel {
++namespace uch_xnet {
++
++// Returns true if the given xam.xex export name should be intercepted by
++// uch_xnet for game modules when cvars::uch_xnet_lan_enabled is true.
++bool IsGameNetDllExportHookable(const std::string& export_name);
++
++// Dispatches an intercepted LLE xam.xex NetDll_* call from a game module.
++// Returns true if handled natively by uch_xnet, false to fall through to
++// real_addr.
++bool DispatchLleNetDllHook(xe::cpu::ppc::PPCContext* ctx,
++                           xe::kernel::KernelState* ks, uint32_t ordinal,
++                           const std::string& export_name, uint32_t real_addr);
++
++// Direct HLE helpers callable from xam_net.cc / xsocket.cc so HLE mode shares
++// the exact same XNet / System Link engine.
++uint32_t HleXNetStartup(uint32_t params_ptr, xe::kernel::KernelState* ks);
++uint32_t HleXNetCleanup();
++uint32_t HleXNetGetEthernetLinkStatus();
++uint32_t HleXNetGetTitleXnAddr(uint32_t xnaddr_ptr,
++                               xe::kernel::KernelState* ks);
++uint32_t HleXNetCreateKey(uint32_t xnkid_ptr, uint32_t xnkey_ptr,
++                          xe::kernel::KernelState* ks);
++uint32_t HleXNetRegisterKey(uint32_t xnkid_ptr, uint32_t xnkey_ptr,
++                            xe::kernel::KernelState* ks);
++uint32_t HleXNetUnregisterKey(uint32_t xnkid_ptr, xe::kernel::KernelState* ks);
++uint32_t HleXNetXnAddrToInAddr(uint32_t xnaddr_ptr, uint32_t xnkid_ptr,
++                               uint32_t in_addr_ptr,
++                               xe::kernel::KernelState* ks);
++uint32_t HleXNetInAddrToXnAddr(uint32_t in_addr_net, uint32_t xnaddr_ptr,
++                               uint32_t xnkid_ptr, xe::kernel::KernelState* ks);
++uint32_t HleXNetServerToInAddr(uint32_t in_addr_net, uint32_t service_id,
++                               uint32_t out_in_addr_ptr,
++                               xe::kernel::KernelState* ks);
++void HleXNetInAddrToString(uint32_t in_addr_net, uint32_t str_ptr,
++                           uint32_t str_size, xe::kernel::KernelState* ks);
++uint32_t HleXNetUnregisterInAddr(uint32_t in_addr_net);
++uint32_t HleXNetXnAddrToMachineId(uint32_t xnaddr_ptr, uint32_t machine_id_ptr,
++                                  xe::kernel::KernelState* ks);
++uint32_t HleXNetConnect(uint32_t in_addr_net);
++uint32_t HleXNetGetConnectStatus(uint32_t in_addr_net);
++uint32_t HleXNetSetSystemLinkPort(uint16_t port);
++uint32_t HleXNetGetSystemLinkPort(uint32_t port_ptr,
++                                  xe::kernel::KernelState* ks);
++uint32_t HleXNetQosListen(uint32_t xnkid_ptr, uint32_t data_ptr,
++                          uint32_t data_len, uint32_t bits_per_sec,
++                          uint32_t flags, xe::kernel::KernelState* ks);
++uint32_t HleXNetQosLookup(uint32_t cxna, uint32_t apxna_ptr,
++                          uint32_t apxnkid_ptr, uint32_t apxnkey_ptr,
++                          uint32_t cina, uint32_t aina_ptr,
++                          uint32_t adw_service_id_ptr, uint32_t bits_per_sec,
++                          uint32_t flags, uint32_t event_handle,
++                          uint32_t pp_qos_ptr, xe::kernel::KernelState* ks);
++uint32_t HleXNetQosRelease(uint32_t qos_ptr, xe::kernel::KernelState* ks);
++
++// Notifies XNet when a new title loads (updates active Title ID & name for
++// Hub System Link session announcements).
++void SetActiveTitle(uint32_t title_id, const std::string& title_name);
++
++// Cleanly closes all sockets, QoS listener thread, and address tables on
++// PowerOff / emulator shutdown.
++void Shutdown();
++
++}  // namespace uch_xnet
++}  // namespace kernel
++}  // namespace xe
++
++#endif  // XENIA_KERNEL_UCH_XNET_LAN_H_
 diff --git a/src/xenia/kernel/xam/achievement_manager.cc b/src/xenia/kernel/xam/achievement_manager.cc
 index c489a6f..31e4c24 100644
 --- a/src/xenia/kernel/xam/achievement_manager.cc
@@ -2959,6 +5973,397 @@ index c489a6f..31e4c24 100644
    if (!achievement) {
      // Something went really wrong!
      return;
+diff --git a/src/xenia/kernel/xam/xam_net.cc b/src/xenia/kernel/xam/xam_net.cc
+index 8174383..1ca7504 100644
+--- a/src/xenia/kernel/xam/xam_net.cc
++++ b/src/xenia/kernel/xam/xam_net.cc
+@@ -8,7 +8,9 @@
+  */
+ 
+ #include "xenia/base/logging.h"
++#include "xenia/kernel/kernel_flags.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/uch_xnet_lan.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xam/xam_module.h"
+ #include "xenia/kernel/xam/xam_private.h"
+@@ -185,18 +187,9 @@ dword_result_t NetDll_XNetStartup_entry(dword_t caller,
+     assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
+     std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
+   }
+-
+-  auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
+-
+-  /*
+-  if (!xam->xnet()) {
+-    auto xnet = new XNet(kernel_state());
+-    xnet->Initialize();
+-
+-    xam->set_xnet(xnet);
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetStartup(params.guest_address(), kernel_state());
+   }
+-  */
+-
+   return 0;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_XNetStartup, kNetworking, kImplemented);
+@@ -213,13 +206,9 @@ dword_result_t NetDll_XNetStartupEx_entry(dword_t caller,
+ DECLARE_XAM_EXPORT1(NetDll_XNetStartupEx, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetCleanup_entry(dword_t caller, lpvoid_t params) {
+-  auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
+-  // auto xnet = xam->xnet();
+-  // xam->set_xnet(nullptr);
+-
+-  // TODO: Shut down and delete.
+-  // delete xnet;
+-
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetCleanup();
++  }
+   return 0;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_XNetCleanup, kNetworking, kImplemented);
+@@ -333,24 +322,64 @@ dword_result_t NetDll_WSAGetLastError_entry() {
+ DECLARE_XAM_EXPORT1(NetDll_WSAGetLastError, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_WSARecvFrom_entry(
+-    dword_t caller, dword_t socket, pointer_t<XWSABUF> buffers_ptr,
++    dword_t caller, dword_t socket_handle, pointer_t<XWSABUF> buffers_ptr,
+     dword_t buffer_count, lpdword_t num_bytes_recv, lpdword_t flags_ptr,
+-    pointer_t<XSOCKADDR_IN> from_addr, pointer_t<XWSAOVERLAPPED> overlapped_ptr,
+-    lpvoid_t completion_routine_ptr) {
++    pointer_t<XSOCKADDR_IN> from_addr, lpdword_t from_len_ptr,
++    pointer_t<XWSAOVERLAPPED> overlapped_ptr, lpvoid_t completion_routine_ptr) {
++  auto socket =
++      kernel_state()->object_table()->LookupObject<XSocket>(socket_handle);
++  if (!socket || !buffers_ptr || buffer_count == 0 || buffer_count > 16) {
++    XThread::SetLastError(uint32_t(X_WSAError::X_WSAENOTSOCK));
++    return -1;
++  }
++  uint32_t total_cap = 0;
++  for (uint32_t i = 0; i < buffer_count; ++i) {
++    total_cap += buffers_ptr[i].len;
++  }
++  total_cap = std::min<uint32_t>(total_cap, 65536u);
++  std::vector<uint8_t> staging(total_cap);
++  N_XSOCKADDR_IN native_from = {};
++  uint32_t native_fromlen = sizeof(XSOCKADDR_IN);
++  uint32_t flags = flags_ptr ? uint32_t(*flags_ptr) : 0u;
++  int recvd = socket->RecvFrom(staging.data(), total_cap, flags, &native_from,
++                               &native_fromlen);
++  if (recvd < 0) {
++    XThread::SetLastError(socket->GetLastWSAError());
++    return -1;
++  }
++  uint32_t off = 0;
++  for (uint32_t i = 0; i < buffer_count && off < static_cast<uint32_t>(recvd);
++       ++i) {
++    const uint32_t take = std::min<uint32_t>(
++        buffers_ptr[i].len, static_cast<uint32_t>(recvd) - off);
++    if (buffers_ptr[i].buf_ptr && take > 0) {
++      std::memcpy(kernel_memory()->TranslateVirtual(buffers_ptr[i].buf_ptr),
++                  staging.data() + off, take);
++    }
++    off += take;
++  }
++  if (num_bytes_recv) *num_bytes_recv = static_cast<uint32_t>(recvd);
++  if (from_addr) {
++    from_addr->sin_family = native_from.sin_family;
++    from_addr->sin_port = native_from.sin_port;
++    from_addr->sin_addr = native_from.sin_addr;
++    std::memset(from_addr->x_sin_zero, 0, sizeof(from_addr->x_sin_zero));
++  }
++  if (from_len_ptr) *from_len_ptr = native_fromlen;
+   if (overlapped_ptr) {
+-    // auto evt = kernel_state()->object_table()->LookupObject<XEvent>(
+-    //    overlapped_ptr->event_handle);
+-
+-    // if (evt) {
+-    //  //evt->Set(0, false);
+-    //}
++    overlapped_ptr->internal = 0;
++    overlapped_ptr->internal_high = static_cast<uint32_t>(recvd);
++    if (overlapped_ptr->event_handle) {
++      if (auto evt = kernel_state()->object_table()->LookupObject<XEvent>(
++              overlapped_ptr->event_handle)) {
++        evt->Set(0, false);
++      }
++    }
+   }
+-
+-  // we're not going to be receiving packets any time soon
+-  // return error so we don't wait on that - Cancerous
+-  return -1;
++  return 0;
+ }
+-DECLARE_XAM_EXPORT2(NetDll_WSARecvFrom, kNetworking, kStub, kHighFrequency);
++DECLARE_XAM_EXPORT2(NetDll_WSARecvFrom, kNetworking, kImplemented,
++                    kHighFrequency);
+ 
+ // If the socket is a VDP socket, buffer 0 is the game data length, and buffer 1
+ // is the unencrypted game data.
+@@ -489,35 +518,22 @@ struct XnAddrStatus {
+ 
+ dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
+                                                pointer_t<XNADDR> addr_ptr) {
+-  // Just return a loopback address atm.
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetGetTitleXnAddr(addr_ptr.guest_address(),
++                                           kernel_state());
++  }
+   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
+   addr_ptr->inaOnline.s_addr = 0;
+   addr_ptr->wPortOnline = 0;
+-
+-  // TODO(gibbed): A proper mac address.
+-  // RakNet's 360 version appears to depend on abEnet to create "random" 64-bit
+-  // numbers. A zero value will cause RakPeer::Startup to fail. This causes
+-  // 58411436 to crash on startup.
+-  // The 360-specific code is scrubbed from the RakNet repo, but there's still
+-  // traces of what it's doing which match the game code.
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L382
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L4527
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L4467
+-  // "Mac address is a poor solution because you can't have multiple connections
+-  // from the same system"
+   std::memset(addr_ptr->abEnet, 0xCC, 6);
+-
+   std::memset(addr_ptr->abOnline, 0, 20);
+-
+   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetGetTitleXnAddr, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetGetTitleXnAddr, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetGetDebugXnAddr_entry(dword_t caller,
+                                                pointer_t<XNADDR> addr_ptr) {
+   addr_ptr.Zero();
+-
+-  // XNET_GET_XNADDR_NONE causes caller to gracefully return.
+   return XnAddrStatus::XNET_GET_XNADDR_NONE;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
+@@ -525,43 +541,105 @@ DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
+ dword_result_t NetDll_XNetXnAddrToMachineId_entry(dword_t caller,
+                                                   pointer_t<XNADDR> addr_ptr,
+                                                   lpdword_t id_ptr) {
+-  // Tell the caller we're not signed in to live (non-zero ret)
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetXnAddrToMachineId(
++        addr_ptr.guest_address(), id_ptr.guest_address(), kernel_state());
++  }
+   return 1;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToMachineId, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToMachineId, kNetworking, kImplemented);
+ 
+ void NetDll_XNetInAddrToString_entry(dword_t caller, dword_t in_addr,
+                                      lpstring_t string_out,
+                                      dword_t string_size) {
+-  strncpy(string_out, "666.666.666.666", string_size);
++  if (cvars::uch_xnet_lan_enabled) {
++    uch_xnet::HleXNetInAddrToString(in_addr, string_out.guest_address(),
++                                    string_size, kernel_state());
++    return;
++  }
++  strncpy(string_out, "127.0.0.1", string_size);
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToString, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToString, kNetworking, kImplemented);
+ 
+-// This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
+-// subsequent socket calls (like a handle to a XNet address)
+ dword_result_t NetDll_XNetXnAddrToInAddr_entry(dword_t caller,
+                                                pointer_t<XNADDR> xn_addr,
+                                                lpvoid_t xid, lpvoid_t in_addr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetXnAddrToInAddr(xn_addr.guest_address(),
++                                           xid.guest_address(),
++                                           in_addr.guest_address(),
++                                           kernel_state());
++  }
+   return 1;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kImplemented);
+ 
+-// Does the reverse of the above.
+-// FIXME: Arguments may not be correct.
+-dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, lpvoid_t in_addr,
++dword_result_t NetDll_XNetServerToInAddr_entry(dword_t caller, dword_t in_addr,
++                                               dword_t service_id,
++                                               lpvoid_t out_in_addr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetServerToInAddr(
++        in_addr, service_id, out_in_addr.guest_address(), kernel_state());
++  }
++  return 1;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetServerToInAddr, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+                                                pointer_t<XNADDR> xn_addr,
+                                                lpvoid_t xid) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetInAddrToXnAddr(
++        in_addr, xn_addr.guest_address(), xid.guest_address(), kernel_state());
++  }
+   return 1;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToXnAddr, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToXnAddr, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetUnregisterInAddr_entry(dword_t caller,
++                                                 dword_t in_addr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetUnregisterInAddr(in_addr);
++  }
++  return 0;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterInAddr, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetConnect_entry(dword_t caller, dword_t in_addr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetConnect(in_addr);
++  }
++  return 1;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetConnect, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetGetConnectStatus_entry(dword_t caller,
++                                                 dword_t in_addr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetGetConnectStatus(in_addr);
++  }
++  return 0;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetGetConnectStatus, kNetworking, kImplemented);
+ 
+-// https://www.google.com/patents/WO2008112448A1?cl=en
+-// Reserves a port for use by system link
+ dword_result_t NetDll_XNetSetSystemLinkPort_entry(dword_t caller,
+                                                   dword_t port) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetSetSystemLinkPort(static_cast<uint16_t>(port));
++  }
+   return 1;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetSetSystemLinkPort, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetSetSystemLinkPort, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetGetSystemLinkPort_entry(dword_t caller,
++                                                  lpvoid_t port_ptr) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetGetSystemLinkPort(port_ptr.guest_address(),
++                                              kernel_state());
++  }
++  return 1;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetGetSystemLinkPort, kNetworking, kImplemented);
+ 
+ // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
+ struct XEthernetStatus {
+@@ -573,9 +651,13 @@ struct XEthernetStatus {
+ };
+ 
+ dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetGetEthernetLinkStatus();
++  }
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking,
++                    kImplemented);
+ 
+ dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
+                                           dword_t event_handle,
+@@ -632,17 +714,40 @@ dword_result_t NetDll_XNetQosRelease_entry(dword_t caller,
+   if (!qos) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetQosRelease(qos.guest_address(), kernel_state());
++  }
+   kernel_memory()->SystemHeapFree(qos.guest_address());
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetQosRelease, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetQosRelease, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetQosListen_entry(dword_t caller, lpvoid_t id,
+                                           lpvoid_t data, dword_t data_size,
+                                           dword_t r7, dword_t flags) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetQosListen(id.guest_address(), data.guest_address(),
++                                      data_size, r7, flags, kernel_state());
++  }
++  return X_ERROR_FUNCTION_FAILED;
++}
++DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kImplemented);
++
++dword_result_t NetDll_XNetQosLookup_entry(
++    dword_t caller, dword_t cxna, lpvoid_t apxna, lpvoid_t apxnkid,
++    lpvoid_t apxnkey, dword_t cina, lpvoid_t aina, lpvoid_t adw_service_id,
++    dword_t bits_per_sec, dword_t flags, dword_t event_handle,
++    lpdword_t pp_qos) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetQosLookup(
++        cxna, apxna.guest_address(), apxnkid.guest_address(),
++        apxnkey.guest_address(), cina, aina.guest_address(),
++        adw_service_id.guest_address(), bits_per_sec, flags, event_handle,
++        pp_qos.guest_address(), kernel_state());
++  }
+   return X_ERROR_FUNCTION_FAILED;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetQosLookup, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_inet_addr_entry(lpstring_t addr_ptr) {
+   if (!addr_ptr) {
+@@ -1123,23 +1228,37 @@ DECLARE_XAM_EXPORT1(NetDll_getsockname, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetCreateKey_entry(dword_t caller, lpdword_t key_id,
+                                           lpdword_t exchange_key) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetCreateKey(key_id.guest_address(),
++                                      exchange_key.guest_address(),
++                                      kernel_state());
++  }
+   kernel_memory()->Fill(key_id.guest_address(), 8, 0xBE);
+   kernel_memory()->Fill(exchange_key.guest_address(), 16, 0xBE);
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetCreateKey, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetCreateKey, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetRegisterKey_entry(dword_t caller, lpdword_t key_id,
+                                             lpdword_t exchange_key) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetRegisterKey(key_id.guest_address(),
++                                        exchange_key.guest_address(),
++                                        kernel_state());
++  }
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetRegisterKey, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetRegisterKey, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetUnregisterKey_entry(dword_t caller,
+                                               lpdword_t key_id) {
++  if (cvars::uch_xnet_lan_enabled) {
++    return uch_xnet::HleXNetUnregisterKey(key_id.guest_address(),
++                                          kernel_state());
++  }
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterKey, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterKey, kNetworking, kImplemented);
+ 
+ }  // namespace xam
+ }  // namespace kernel
 diff --git a/src/xenia/kernel/xam/xam_user.cc b/src/xenia/kernel/xam/xam_user.cc
 index 94ca0c2..185752b 100644
 --- a/src/xenia/kernel/xam/xam_user.cc
@@ -3007,3 +6412,22 @@ index 94ca0c2..185752b 100644
          result = X_ERROR_NOT_LOGGED_ON;
        } else {
          // No friends!
+diff --git a/src/xenia/kernel/xsocket.cc b/src/xenia/kernel/xsocket.cc
+index 8dbb6ce..e94305a 100644
+--- a/src/xenia/kernel/xsocket.cc
++++ b/src/xenia/kernel/xsocket.cc
+@@ -318,11 +318,11 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+   }
+   */
+ 
+-  sockaddr_in nto;
++  sockaddr_in nto = {};
+   if (to) {
+-    nto.sin_addr.s_addr = to->sin_addr;
++    nto.sin_addr.s_addr = htonl(static_cast<uint32_t>(to->sin_addr));
+     nto.sin_family = to->sin_family;
+-    nto.sin_port = to->sin_port;
++    nto.sin_port = htons(static_cast<uint16_t>(to->sin_port));
+   }
+ 
+   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,

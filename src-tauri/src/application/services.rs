@@ -37,6 +37,7 @@ use super::statistics_service::StatisticsService;
 use super::theme_service::ThemePackageService;
 use super::trophy_sync_service::TrophySyncService;
 use super::xbox_connected_service::XboxConnectedService;
+use super::xbox_lan_service::XboxLanService;
 use super::xbox_live_service::XboxLiveService;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,7 @@ pub struct AppServices {
     themes: ThemePackageService,
     xbox_live: XboxLiveService,
     xbox_connected: XboxConnectedService,
+    xbox_lan: XboxLanService,
     gamepad_monitor: Arc<WindowsGamepadMonitor>,
 }
 
@@ -189,9 +191,15 @@ impl AppServices {
             .join("xbox360");
         let xbox_live =
             XboxLiveService::new(db.clone(), cover_cache_dir.clone(), backup_dir.clone());
-        let xbox_connected =
-            XboxConnectedService::new(db.clone(), downloads_dir, themes.clone());
+        let xbox_lan = XboxLanService::new(db.clone());
+        let xbox_connected = XboxConnectedService::new_with_lan(
+            db.clone(),
+            downloads_dir,
+            themes.clone(),
+            Some(Arc::new(xbox_lan.clone())),
+        );
         live_sessions.set_xbox_live_api_base_url(xbox_connected.local_api_base_url());
+        live_sessions.set_xbox_lan_system_link_port(Some(xbox_lan.system_link_port()));
         Self {
             repos: SqliteRepositories::new(db),
             adapters,
@@ -209,6 +217,7 @@ impl AppServices {
             themes,
             xbox_live,
             xbox_connected,
+            xbox_lan,
             gamepad_monitor,
         }
     }
@@ -219,6 +228,10 @@ impl AppServices {
 
     pub fn xbox_connected_service(&self) -> &XboxConnectedService {
         &self.xbox_connected
+    }
+
+    pub fn xbox_lan_service(&self) -> &XboxLanService {
+        &self.xbox_lan
     }
 
     pub fn theme_service(&self) -> &ThemePackageService {

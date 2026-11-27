@@ -235,6 +235,7 @@ struct RuntimeHooks {
     event_sink: Arc<dyn SessionEventSink>,
     gamepad_monitor: Option<Arc<WindowsGamepadMonitor>>,
     xbox_live_api_base_url: Option<String>,
+    xbox_lan_system_link_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -303,6 +304,7 @@ impl LiveSessionOrchestrator {
                 event_sink,
                 gamepad_monitor: None,
                 xbox_live_api_base_url: None,
+                xbox_lan_system_link_port: None,
             })),
             idle_notify: Arc::new(Notify::new()),
         }
@@ -332,6 +334,12 @@ impl LiveSessionOrchestrator {
         }
     }
 
+    pub fn set_xbox_lan_system_link_port(&self, port: Option<u16>) {
+        if let Ok(mut guard) = self.hooks.lock() {
+            guard.xbox_lan_system_link_port = port;
+        }
+    }
+
     fn append_uch_live_bridge_args(
         &self,
         cmd: &mut crate::domain::emulator::LaunchCommand,
@@ -341,17 +349,21 @@ impl LiveSessionOrchestrator {
         if !XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(exe_path)) {
             return;
         }
-        let api_url = self
-            .current_hooks()
+        let hooks = self.current_hooks();
+        let api_url = hooks
             .xbox_live_api_base_url
             .filter(|s| !s.trim().is_empty());
         let Some(url) = api_url else {
             return;
         };
-        let extra_args = vec![
+        let mut extra_args = vec![
             "--uch_live_enabled=true".to_string(),
             format!("--uch_live_api_url={url}"),
         ];
+        if let Some(sl_port) = hooks.xbox_lan_system_link_port {
+            extra_args.push("--uch_xnet_lan_enabled=true".to_string());
+            extra_args.push(format!("--uch_xnet_system_link_port={sl_port}"));
+        }
         for arg in extra_args {
             if !cmd.args.contains(&arg) {
                 cmd.args.push(arg);
@@ -394,6 +406,7 @@ impl LiveSessionOrchestrator {
                 event_sink: Arc::new(NoopSessionEventSink),
                 gamepad_monitor: None,
                 xbox_live_api_base_url: None,
+                xbox_lan_system_link_port: None,
             }
         }
     }

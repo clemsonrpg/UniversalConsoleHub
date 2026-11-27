@@ -11,6 +11,11 @@ use crate::domain::error::DomainError;
 use crate::domain::xbox_connected::{
     DownloadStatus, MarketplaceContentType, NetworkLayerKind, XboxAvatarProfileRecord,
 };
+use crate::domain::xbox_lan::{
+    derive_system_link_identity, LanInstallationIdentity, LanPeerRecord,
+    LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord, LanSessionRecord,
+    LanTrustStatus, XboxLanNetworkOverviewDto,
+};
 use crate::domain::xbox_live::{
     validate_xbox_title_id, XboxAchievementOrigin, XboxLiveProfile, XboxMessageType,
     XboxPresenceState, XboxSessionMode,
@@ -19,6 +24,7 @@ use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::xbox_connected_repo::{
     build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
 };
+use crate::infrastructure::db::xbox_lan_repo::XboxLanRepository;
 use crate::infrastructure::db::xbox_live_repo::{
     CreateXboxSessionInput, SendXboxMessageInput, UpsertXboxAchievementInput, XboxLiveRepository,
 };
@@ -32,6 +38,103 @@ const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// directly via `POST /api/v1/console/marketplace/download`.
 pub type ConsoleMarketplaceDownloadFn =
     Arc<dyn Fn(&str, &str) -> Result<serde_json::Value, DomainError> + Send + Sync>;
+
+/// Port trait allowing the local loopback console HTTP server to delegate cross-installation
+/// LAN operations to `XboxLanService` without creating an infrastructure -> application cycle.
+pub trait XboxLanBridge: Send + Sync {
+    fn get_overview(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<XboxLanNetworkOverviewDto, DomainError>;
+    fn rotate_pairing_code(&self) -> Result<LanInstallationIdentity, DomainError>;
+    fn pair_with_peer(
+        &self,
+        peer_installation_id: Option<&str>,
+        peer_ip: Option<&str>,
+        peer_port: Option<u16>,
+        pairing_code: &str,
+    ) -> Result<LanPeerRecord, DomainError>;
+    fn revoke_peer(&self, peer_installation_id: &str) -> Result<LanPeerRecord, DomainError>;
+    fn send_friend_request_to_peer(
+        &self,
+        local_profile_id: Option<&str>,
+        peer_installation_id: &str,
+        message: &str,
+    ) -> Result<LanRemoteFriendRequestRecord, DomainError>;
+    fn respond_remote_friend_request(
+        &self,
+        request_id: &str,
+        action: &str,
+    ) -> Result<LanRemoteFriendRequestRecord, DomainError>;
+    fn remove_remote_friend(
+        &self,
+        local_profile_id: &str,
+        remote_xuid: &str,
+        peer_installation_id: Option<&str>,
+    ) -> Result<(), DomainError>;
+    fn send_message_to_peer(
+        &self,
+        local_profile_id: Option<&str>,
+        peer_installation_id: &str,
+        subject: &str,
+        body: &str,
+        message_type: &str,
+    ) -> Result<LanRemoteMessageRecord, DomainError>;
+    fn broadcast_presence_to_paired_peers(
+        &self,
+        xuid: &str,
+        gamertag: &str,
+        gamerscore: i64,
+        presence_state: &str,
+        title_id_hex: Option<&str>,
+        game_title: &str,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn create_lan_session(
+        &self,
+        local_profile_id: Option<&str>,
+        title_id_hex: Option<&str>,
+        game_title: &str,
+        session_mode: &str,
+        max_players: i64,
+        xnkid_hex: &str,
+        xnkey_hex: &str,
+        qos_payload_hex: &str,
+    ) -> Result<LanSessionRecord, DomainError>;
+    fn join_lan_session(
+        &self,
+        local_profile_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<LanSessionRecord, DomainError>;
+    fn leave_lan_session(
+        &self,
+        local_profile_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<LanSessionRecord, DomainError>;
+    fn invite_peer_to_session(
+        &self,
+        local_profile_id: Option<&str>,
+        session_id: &str,
+        peer_installation_id: &str,
+    ) -> Result<LanSessionInviteRecord, DomainError>;
+    fn respond_session_invite(
+        &self,
+        invite_id: &str,
+        action: &str,
+    ) -> Result<LanSessionInviteRecord, DomainError>;
+    #[allow(clippy::too_many_arguments)]
+    fn announce_system_link_host(
+        &self,
+        local_profile_id: Option<&str>,
+        title_id_hex: Option<&str>,
+        game_title: &str,
+        xnkid_hex: &str,
+        xnkey_hex: &str,
+        qos_payload_hex: &str,
+        system_link_port: Option<u16>,
+    ) -> Result<LanSessionRecord, DomainError>;
+    fn reconcile_all_paired_peers(&self) -> Result<usize, DomainError>;
+}
 
 struct ServerInner {
     addr: SocketAddr,
@@ -58,6 +161,15 @@ impl XboxLiveHttpServer {
         db: DatabaseManager,
         preferred_port: u16,
         console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+    ) -> Result<Self, DomainError> {
+        Self::start_with_console_downloader_and_lan(db, preferred_port, console_downloader, None)
+    }
+
+    pub fn start_with_console_downloader_and_lan(
+        db: DatabaseManager,
+        preferred_port: u16,
+        console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+        lan_bridge: Option<Arc<dyn XboxLanBridge>>,
     ) -> Result<Self, DomainError> {
         let std_listener = std::net::TcpListener::bind(("127.0.0.1", preferred_port))
             .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
@@ -86,7 +198,15 @@ impl XboxLiveHttpServer {
                 DomainError::Io(format!("falha TcpListener::from_std: {e}"))
             })?;
             handle.spawn(async move {
-                run_accept_loop(listener, db, inner_bg, console_downloader, shutdown_rx).await;
+                run_accept_loop(
+                    listener,
+                    db,
+                    inner_bg,
+                    console_downloader,
+                    lan_bridge,
+                    shutdown_rx,
+                )
+                .await;
             });
         } else {
             std::thread::Builder::new()
@@ -108,8 +228,15 @@ impl XboxLiveHttpServer {
                             inner_bg.running.store(false, Ordering::Release);
                             return;
                         };
-                        run_accept_loop(listener, db, inner_bg, console_downloader, shutdown_rx)
-                            .await;
+                        run_accept_loop(
+                            listener,
+                            db,
+                            inner_bg,
+                            console_downloader,
+                            lan_bridge,
+                            shutdown_rx,
+                        )
+                        .await;
                     });
                 })
                 .map_err(|e| {
@@ -147,6 +274,7 @@ async fn run_accept_loop(
     db: DatabaseManager,
     inner: Arc<ServerInner>,
     console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+    lan_bridge: Option<Arc<dyn XboxLanBridge>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     loop {
@@ -158,8 +286,9 @@ async fn run_accept_loop(
                         let db_conn = db.clone();
                         let port = inner.addr.port();
                         let dl_cb = console_downloader.clone();
+                        let lan_cb = lan_bridge.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, db_conn, port, dl_cb).await;
+                            let _ = handle_connection(stream, db_conn, port, dl_cb, lan_cb).await;
                         });
                     }
                     Err(_) => {
@@ -336,6 +465,7 @@ async fn handle_connection(
     db: DatabaseManager,
     port: u16,
     console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+    lan_bridge: Option<Arc<dyn XboxLanBridge>>,
 ) -> Result<(), std::io::Error> {
     let started = Instant::now();
     let Some(req) = read_http_request(&mut stream).await else {
@@ -352,7 +482,13 @@ async fn handle_connection(
         .to_string();
     let db_for_dispatch = db.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        dispatch_request(&req, &db_for_dispatch, port, console_downloader.as_ref())
+        dispatch_request(
+            &req,
+            &db_for_dispatch,
+            port,
+            console_downloader.as_ref(),
+            lan_bridge.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|_| HttpResponse::error(500, "Internal Server Error", "worker panic"));
@@ -460,9 +596,11 @@ fn dispatch_request(
     db: &DatabaseManager,
     port: u16,
     console_downloader: Option<&ConsoleMarketplaceDownloadFn>,
+    lan_bridge: Option<&dyn XboxLanBridge>,
 ) -> HttpResponse {
     let live_repo = XboxLiveRepository::new(db.clone());
     let connected_repo = XboxConnectedRepository::new(db.clone());
+    let lan_repo = XboxLanRepository::new(db.clone());
 
     let console_auth_verified = if req.path.starts_with("/api/v1/console/") {
         match verify_console_auth(req, &connected_repo) {
@@ -495,21 +633,54 @@ fn dispatch_request(
             let friend_requests = connected_repo
                 .list_friend_requests(&profile.id)
                 .unwrap_or_default();
+            let remote_requests = lan_repo
+                .list_remote_friend_requests(&profile.id)
+                .unwrap_or_default();
             let pending_incoming_requests = friend_requests
                 .iter()
                 .filter(|r| r.status == "pending" && r.recipient_profile_id == profile.id)
-                .count();
+                .count()
+                + remote_requests
+                    .iter()
+                    .filter(|r| r.status == "pending" && r.direction == "incoming")
+                    .count();
             let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
+            let remote_messages = lan_repo
+                .list_remote_messages(&profile.id)
+                .unwrap_or_default();
             let unread_messages = messages
                 .iter()
                 .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
-                .count();
+                .count()
+                + remote_messages
+                    .iter()
+                    .filter(|m| !m.is_read && m.direction == "incoming")
+                    .count();
             let open_sessions = live_repo
                 .list_sessions()
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|s| s.status.as_str() != "closed")
+                .count()
+                + lan_repo
+                    .list_lan_sessions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.status != "closed")
+                    .count();
+            let lan_peers = lan_repo.list_peers().unwrap_or_default();
+            let lan_peers_online = lan_peers.iter().filter(|p| p.is_online).count();
+            let lan_peers_paired = lan_peers
+                .iter()
+                .filter(|p| p.trust_status == LanTrustStatus::Paired)
                 .count();
+            let pending_invites = lan_repo
+                .list_session_invites(&profile.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.direction == "incoming" && i.status == "pending")
+                .count();
+            let lan_identity = lan_repo.get_or_init_identity().ok();
             let catalog_count = connected_repo
                 .list_marketplace_items(Some(&profile.id), None, None)
                 .map(|v| v.len())
@@ -561,6 +732,12 @@ fn dispatch_request(
                 "pendingRequestsCount": pending_incoming_requests,
                 "unreadMessagesCount": unread_messages,
                 "openSessionsCount": open_sessions,
+                "pendingInvitesCount": pending_invites,
+                "lanPeersOnlineCount": lan_peers_online,
+                "lanPeersPairedCount": lan_peers_paired,
+                "lanPairingCode": lan_identity.as_ref().map(|i| i.pairing_code.clone()).unwrap_or_default(),
+                "lanInstallationId": lan_identity.as_ref().map(|i| i.installation_id.clone()).unwrap_or_default(),
+                "lanSystemLinkPort": lan_identity.as_ref().map(|i| i.system_link_port).unwrap_or(3074),
                 "marketplaceItemsCount": catalog_count,
                 "welcomeToast": welcome_toast,
             }))
@@ -668,16 +845,32 @@ fn dispatch_request(
             let requests = connected_repo
                 .list_friend_requests(&profile.id)
                 .unwrap_or_default();
+            let remote_requests = lan_repo
+                .list_remote_friend_requests(&profile.id)
+                .unwrap_or_default();
             let all_profiles = live_repo.list_profiles().unwrap_or_default();
+            let paired_peers: Vec<_> = lan_repo
+                .list_peers()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.trust_status == LanTrustStatus::Paired)
+                .collect();
             let friends_json: Vec<serde_json::Value> = friends
                 .iter()
                 .map(|f| {
+                    let peer_inst_id = f.notes.strip_prefix("lan_peer:").map(str::to_string);
                     let av_summary = f
                         .friend_profile_id
                         .as_deref()
                         .and_then(|pid| connected_repo.get_or_default_avatar(pid, false, None).ok())
                         .map(|av| format_avatar_summary(&av))
-                        .unwrap_or_else(|| "Avatar local".to_string());
+                        .unwrap_or_else(|| {
+                            if peer_inst_id.is_some() {
+                                "Jogador LAN".to_string()
+                            } else {
+                                "Avatar local".to_string()
+                            }
+                        });
                     serde_json::json!({
                         "id": f.id,
                         "friendProfileId": f.friend_profile_id,
@@ -689,24 +882,60 @@ fn dispatch_request(
                         "avatarSummary": av_summary,
                         "isFavorite": f.is_favorite,
                         "recentGames": f.recent_games,
+                        "isRemoteLan": peer_inst_id.is_some(),
+                        "peerInstallationId": peer_inst_id,
                     })
                 })
                 .collect();
-            let incoming_requests: Vec<serde_json::Value> = requests
+            let mut incoming_requests: Vec<serde_json::Value> = requests
                 .iter()
                 .filter(|r| r.status == "pending" && r.recipient_profile_id == profile.id)
                 .map(|r| serde_json::to_value(r).unwrap_or_default())
                 .collect();
-            let outgoing_requests: Vec<serde_json::Value> = requests
+            for rr in remote_requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.direction == "incoming")
+            {
+                incoming_requests.push(serde_json::json!({
+                    "id": rr.id,
+                    "senderGamertag": rr.remote_gamertag,
+                    "senderXuid": rr.remote_xuid,
+                    "recipientGamertag": profile.gamertag,
+                    "message": rr.message,
+                    "status": rr.status,
+                    "isRemoteLan": true,
+                    "peerInstallationId": rr.peer_installation_id,
+                    "peerDisplayName": rr.peer_display_name,
+                    "createdAt": rr.created_at,
+                }));
+            }
+            let mut outgoing_requests: Vec<serde_json::Value> = requests
                 .iter()
                 .filter(|r| r.status == "pending" && r.sender_profile_id == profile.id)
                 .map(|r| serde_json::to_value(r).unwrap_or_default())
                 .collect();
+            for rr in remote_requests
+                .iter()
+                .filter(|r| r.status == "pending" && r.direction == "outgoing")
+            {
+                outgoing_requests.push(serde_json::json!({
+                    "id": rr.id,
+                    "senderGamertag": profile.gamertag,
+                    "recipientGamertag": rr.remote_gamertag,
+                    "recipientXuid": rr.remote_xuid,
+                    "message": rr.message,
+                    "status": rr.status,
+                    "isRemoteLan": true,
+                    "peerInstallationId": rr.peer_installation_id,
+                    "peerDisplayName": rr.peer_display_name,
+                    "createdAt": rr.created_at,
+                }));
+            }
             let friend_xuids: std::collections::HashSet<String> = friends
                 .iter()
                 .map(|f| f.friend_xuid.to_ascii_uppercase())
                 .collect();
-            let discoverable_profiles: Vec<serde_json::Value> = all_profiles
+            let mut discoverable_profiles: Vec<serde_json::Value> = all_profiles
                 .iter()
                 .filter(|p| {
                     p.id != profile.id && !friend_xuids.contains(&p.xuid.to_ascii_uppercase())
@@ -718,9 +947,26 @@ fn dispatch_request(
                         "gamertag": p.gamertag,
                         "gamerscore": p.gamerscore,
                         "presenceState": p.presence_state,
+                        "isRemoteLan": false,
                     })
                 })
                 .collect();
+            for peer in &paired_peers {
+                if !peer.active_profile_xuid.is_empty()
+                    && !friend_xuids.contains(&peer.active_profile_xuid.to_ascii_uppercase())
+                {
+                    discoverable_profiles.push(serde_json::json!({
+                        "id": peer.installation_id,
+                        "peerInstallationId": peer.installation_id,
+                        "peerDisplayName": peer.display_name,
+                        "xuid": peer.active_profile_xuid,
+                        "gamertag": peer.active_gamertag,
+                        "gamerscore": peer.active_gamerscore,
+                        "presenceState": if peer.is_online { peer.presence_state.as_str() } else { "offline" },
+                        "isRemoteLan": true,
+                    }));
+                }
+            }
             let online_count = friends
                 .iter()
                 .filter(|f| f.presence_state.as_str() != "offline")
@@ -736,6 +982,7 @@ fn dispatch_request(
                 "incomingRequests": incoming_requests,
                 "outgoingRequests": outgoing_requests,
                 "requests": requests,
+                "remoteRequests": remote_requests,
                 "discoverableProfiles": discoverable_profiles,
             }))
         }
@@ -751,19 +998,17 @@ fn dispatch_request(
             let Some(sender) = resolve_console_profile(&live_repo, sender_xuid) else {
                 return HttpResponse::error(404, "Not Found", "perfil remetente não encontrado");
             };
+            let explicit_peer_id = payload
+                .get("peerInstallationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let target_raw = payload
                 .get("targetGamertag")
                 .or_else(|| payload.get("targetXuid"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let Some(target_key) = target_raw else {
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    "informe targetGamertag ou targetXuid",
-                );
-            };
             let message = payload
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -777,30 +1022,77 @@ fn dispatch_request(
                     "mensagem do pedido de amizade excede 280 caracteres",
                 );
             }
+            if let Some(peer_id) = explicit_peer_id {
+                let Some(lan) = lan_bridge else {
+                    return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+                };
+                return match lan.send_friend_request_to_peer(Some(&sender.id), peer_id, message) {
+                    Ok(req_rec) => HttpResponse::json(
+                        201,
+                        "Created",
+                        &serde_json::json!({
+                            "ok": true,
+                            "isRemoteLan": true,
+                            "request": req_rec,
+                            "toast": format!("Solicitacao LAN enviada para {}", req_rec.remote_gamertag),
+                        }),
+                    ),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+            let Some(target_key) = target_raw else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "informe targetGamertag, targetXuid ou peerInstallationId",
+                );
+            };
             let profiles = live_repo.list_profiles().unwrap_or_default();
-            let Some(target) = profiles.iter().find(|p| {
+            if let Some(target) = profiles.iter().find(|p| {
                 p.gamertag.eq_ignore_ascii_case(target_key)
                     || p.xuid.eq_ignore_ascii_case(target_key)
                     || p.id == target_key
-            }) else {
-                return HttpResponse::error(
-                    404,
-                    "Not Found",
-                    &format!("perfil '{target_key}' não encontrado no Universal Console Hub"),
-                );
-            };
-            match connected_repo.send_friend_request(&sender.id, &target.id, message) {
-                Ok(req_rec) => HttpResponse::json(
-                    201,
-                    "Created",
-                    &serde_json::json!({
-                        "ok": true,
-                        "request": req_rec,
-                        "toast": format!("Solicitacao enviada para {}", target.gamertag),
-                    }),
-                ),
-                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }) {
+                return match connected_repo.send_friend_request(&sender.id, &target.id, message) {
+                    Ok(req_rec) => HttpResponse::json(
+                        201,
+                        "Created",
+                        &serde_json::json!({
+                            "ok": true,
+                            "request": req_rec,
+                            "toast": format!("Solicitacao enviada para {}", target.gamertag),
+                        }),
+                    ),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
             }
+            if let (Some(lan), Ok(Some(remote_peer))) = (
+                lan_bridge,
+                lan_repo.find_paired_peer_by_gamertag_or_xuid(target_key),
+            ) {
+                return match lan.send_friend_request_to_peer(
+                    Some(&sender.id),
+                    &remote_peer.peer.installation_id,
+                    message,
+                ) {
+                    Ok(req_rec) => HttpResponse::json(
+                        201,
+                        "Created",
+                        &serde_json::json!({
+                            "ok": true,
+                            "isRemoteLan": true,
+                            "request": req_rec,
+                            "toast": format!("Solicitacao LAN enviada para {}", req_rec.remote_gamertag),
+                        }),
+                    ),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+            HttpResponse::error(
+                404,
+                "Not Found",
+                &format!("perfil '{target_key}' não encontrado no Universal Console Hub ou peers LAN pareados"),
+            )
         }
 
         ("POST", "/api/v1/console/friends/respond") => {
@@ -823,6 +1115,27 @@ fn dispatch_request(
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("accept");
+            if let (Some(lan), Ok(Some(_))) = (
+                lan_bridge,
+                lan_repo.get_remote_friend_request(request_id),
+            ) {
+                return match lan.respond_remote_friend_request(request_id, action) {
+                    Ok(updated) => {
+                        let toast = match updated.status.as_str() {
+                            "accepted" => format!("Amigo LAN adicionado: {}", updated.remote_gamertag),
+                            "declined" => format!("Solicitacao LAN recusada: {}", updated.remote_gamertag),
+                            _ => format!("Solicitacao LAN cancelada ({})", updated.remote_gamertag),
+                        };
+                        HttpResponse::ok_json(&serde_json::json!({
+                            "ok": true,
+                            "isRemoteLan": true,
+                            "request": updated,
+                            "toast": toast,
+                        }))
+                    }
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
             match connected_repo.respond_friend_request(request_id, &actor.id, action) {
                 Ok(updated) => {
                     let toast = match updated.status.as_str() {
@@ -865,6 +1178,24 @@ fn dispatch_request(
             }) else {
                 return HttpResponse::error(404, "Not Found", "amigo não encontrado na lista");
             };
+            if let Some(peer_id) = target_friend.notes.strip_prefix("lan_peer:") {
+                if let Some(lan) = lan_bridge {
+                    let _ = lan.remove_remote_friend(
+                        &owner.id,
+                        &target_friend.friend_xuid,
+                        Some(peer_id),
+                    );
+                } else {
+                    let _ = live_repo.remove_friend(&owner.id, &target_friend.id);
+                }
+                return HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "isRemoteLan": true,
+                    "removedFriendId": target_friend.id,
+                    "removedGamertag": target_friend.friend_gamertag,
+                    "toast": format!("Amigo LAN removido: {}", target_friend.friend_gamertag),
+                }));
+            }
             match live_repo.remove_friend(&owner.id, &target_friend.id) {
                 Ok(()) => {
                     // Keep mutual friendship symmetric if the friend is another local Hub profile.
@@ -913,7 +1244,10 @@ fn dispatch_request(
                 return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
             };
             let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
-            let unread = messages
+            let remote_messages = lan_repo
+                .list_remote_messages(&profile.id)
+                .unwrap_or_default();
+            let mut unread = messages
                 .iter()
                 .filter(|m| !m.is_read && m.recipient_profile_id == profile.id)
                 .count();
@@ -950,6 +1284,7 @@ fn dispatch_request(
                 let mut val = serde_json::to_value(m).unwrap_or_default();
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("direction".to_string(), serde_json::json!(direction));
+                    obj.insert("isRemoteLan".to_string(), serde_json::json!(false));
                 }
                 if is_received {
                     inbox.push(val.clone());
@@ -959,6 +1294,61 @@ fn dispatch_request(
                 }
                 enriched.push(val);
             }
+            for rm in &remote_messages {
+                let is_received = rm.direction == "incoming";
+                let is_sent = rm.direction == "outgoing";
+                let direction = if is_sent { "sent" } else { "received" };
+                if is_received && !rm.is_read {
+                    unread += 1;
+                }
+                let peer = if is_sent {
+                    rm.recipient_gamertag.clone()
+                } else {
+                    rm.sender_gamertag.clone()
+                };
+                let entry = conv_map
+                    .entry(peer)
+                    .or_insert_with(|| (0usize, 0usize, rm.sent_at.clone()));
+                entry.0 += 1;
+                if is_received && !rm.is_read {
+                    entry.1 += 1;
+                }
+                if rm.sent_at > entry.2 {
+                    entry.2 = rm.sent_at.clone();
+                }
+                let val = serde_json::json!({
+                    "id": rm.id,
+                    "senderGamertag": rm.sender_gamertag,
+                    "senderXuid": rm.sender_xuid,
+                    "recipientGamertag": rm.recipient_gamertag,
+                    "recipientXuid": rm.recipient_xuid,
+                    "subject": rm.subject,
+                    "body": rm.body,
+                    "messageType": rm.message_type,
+                    "isRead": rm.is_read,
+                    "sentAt": rm.sent_at,
+                    "direction": direction,
+                    "isRemoteLan": true,
+                    "peerInstallationId": rm.peer_installation_id,
+                });
+                if is_received {
+                    inbox.push(val.clone());
+                }
+                if is_sent {
+                    sent.push(val.clone());
+                }
+                enriched.push(val);
+            }
+            enriched.sort_by(|a, b| {
+                let ta = a.get("sentAt").and_then(|v| v.as_str()).unwrap_or("");
+                let tb = b.get("sentAt").and_then(|v| v.as_str()).unwrap_or("");
+                tb.cmp(ta)
+            });
+            inbox.sort_by(|a, b| {
+                let ta = a.get("sentAt").and_then(|v| v.as_str()).unwrap_or("");
+                let tb = b.get("sentAt").and_then(|v| v.as_str()).unwrap_or("");
+                tb.cmp(ta)
+            });
             let conversations: Vec<serde_json::Value> = conv_map
                 .into_iter()
                 .map(|(peer, (count, unread_c, last_at))| {
@@ -992,6 +1382,11 @@ fn dispatch_request(
             let Some(sender) = resolve_console_profile(&live_repo, sender_xuid) else {
                 return HttpResponse::error(404, "Not Found", "perfil remetente não encontrado");
             };
+            let explicit_peer_id = payload
+                .get("peerInstallationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let recipient_gt = payload
                 .get("recipientGamertag")
                 .and_then(|v| v.as_str())
@@ -1023,9 +1418,45 @@ fn dispatch_request(
                 .and_then(|raw| XboxMessageType::parse(raw).ok())
                 .unwrap_or(XboxMessageType::Text);
             let profiles = live_repo.list_profiles().unwrap_or_default();
-            let recipient_id = profiles
+            let local_recipient = profiles
                 .iter()
-                .find(|p| p.gamertag.eq_ignore_ascii_case(recipient_gt))
+                .find(|p| p.gamertag.eq_ignore_ascii_case(recipient_gt));
+
+            let remote_peer_id = if let Some(pid) = explicit_peer_id {
+                Some(pid.to_string())
+            } else if local_recipient.is_none() {
+                lan_repo
+                    .find_paired_peer_by_gamertag_or_xuid(recipient_gt)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.peer.installation_id)
+            } else {
+                None
+            };
+
+            if let (Some(lan), Some(peer_id)) = (lan_bridge, remote_peer_id) {
+                return match lan.send_message_to_peer(
+                    Some(&sender.id),
+                    &peer_id,
+                    subject,
+                    body,
+                    msg_type.as_str(),
+                ) {
+                    Ok(msg) => HttpResponse::json(
+                        201,
+                        "Created",
+                        &serde_json::json!({
+                            "ok": true,
+                            "isRemoteLan": true,
+                            "message": msg,
+                            "toast": format!("Mensagem LAN enviada para {}", msg.recipient_gamertag),
+                        }),
+                    ),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+
+            let recipient_id = local_recipient
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| sender.id.clone());
 
@@ -1067,6 +1498,13 @@ fn dispatch_request(
             else {
                 return HttpResponse::error(400, "Bad Request", "messageId obrigatório");
             };
+            if lan_repo.mark_remote_message_read(message_id).unwrap_or(false) {
+                return HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "isRemoteLan": true,
+                    "messageId": message_id,
+                }));
+            }
             match live_repo.mark_message_read(&profile.id, message_id) {
                 Ok(()) => HttpResponse::ok_json(&serde_json::json!({
                     "ok": true,
@@ -1095,6 +1533,15 @@ fn dispatch_request(
                 {
                     marked += 1;
                 }
+            }
+            let unread_remote = lan_repo
+                .list_remote_messages(&profile.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.is_read && m.direction == "incoming")
+                .count();
+            if unread_remote > 0 && lan_repo.mark_all_remote_messages_read(&profile.id).is_ok() {
+                marked += unread_remote;
             }
             HttpResponse::ok_json(&serde_json::json!({
                 "ok": true,
@@ -1165,15 +1612,61 @@ fn dispatch_request(
         }
 
         ("GET", "/api/v1/console/sessions") => {
-            let sessions = live_repo.list_sessions().unwrap_or_default();
-            let open_count = sessions
-                .iter()
-                .filter(|s| s.status.as_str() != "closed")
-                .count();
+            let xuid_q = req.query_param("xuid");
+            let active_prof = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            let local_sessions = live_repo.list_sessions().unwrap_or_default();
+            let lan_sessions = lan_repo.list_lan_sessions().unwrap_or_default();
+            let incoming_invites: Vec<_> = active_prof
+                .as_ref()
+                .and_then(|p| lan_repo.list_session_invites(&p.id).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.direction == "incoming" && i.status == "pending")
+                .collect();
+
+            let mut merged = Vec::<serde_json::Value>::new();
+            for s in &lan_sessions {
+                let names: Vec<String> = s
+                    .participants
+                    .iter()
+                    .map(|p| p.gamertag.clone())
+                    .collect();
+                merged.push(serde_json::json!({
+                    "id": s.id,
+                    "hostInstallationId": s.host_installation_id,
+                    "hostGamertag": s.host_gamertag,
+                    "titleIdHex": s.title_id_hex,
+                    "gameTitle": s.game_title,
+                    "sessionMode": s.session_mode,
+                    "status": s.status,
+                    "maxPlayers": s.max_players,
+                    "joinCode": s.join_code,
+                    "hostLanIp": s.host_lan_ip,
+                    "systemLinkPort": s.system_link_port,
+                    "xnkidHex": s.xnkid_hex,
+                    "participants": names,
+                    "participantDetails": s.participants,
+                    "isLan": true,
+                }));
+            }
+            for s in &local_sessions {
+                let mut val = serde_json::to_value(s).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("isLan".to_string(), serde_json::json!(false));
+                }
+                merged.push(val);
+            }
+            let open_count = lan_sessions.iter().filter(|s| s.status != "closed").count()
+                + local_sessions
+                    .iter()
+                    .filter(|s| s.status.as_str() != "closed")
+                    .count();
             HttpResponse::ok_json(&serde_json::json!({
                 "openCount": open_count,
-                "totalCount": sessions.len(),
-                "sessions": sessions,
+                "totalCount": merged.len(),
+                "sessions": merged,
+                "lanSessions": lan_sessions,
+                "incomingInvites": incoming_invites,
             }))
         }
 
@@ -1200,6 +1693,57 @@ fn dispatch_request(
                 .get("maxPlayers")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(8);
+            let session_mode_raw = payload
+                .get("sessionMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let wants_lan = payload
+                .get("isLan")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || matches!(session_mode_raw, "system_link_lan" | "lan_party");
+            if wants_lan {
+                if let Some(lan) = lan_bridge {
+                    let xnkid = payload
+                        .get("xnkidHex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let xnkey = payload
+                        .get("xnkeyHex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let qos = payload
+                        .get("qosPayloadHex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    return match lan.create_lan_session(
+                        Some(&host_profile.id),
+                        title_id_hex.as_deref(),
+                        &game_title,
+                        if session_mode_raw.is_empty() {
+                            "system_link_lan"
+                        } else {
+                            session_mode_raw
+                        },
+                        max_players,
+                        xnkid,
+                        xnkey,
+                        qos,
+                    ) {
+                        Ok(sess) => HttpResponse::json(
+                            201,
+                            "Created",
+                            &serde_json::json!({
+                                "ok": true,
+                                "isLan": true,
+                                "session": sess,
+                                "toast": format!("Sessao LAN criada ({}) - {}", sess.game_title, sess.join_code),
+                            }),
+                        ),
+                        Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                    };
+                }
+            }
             let join_code = format!(
                 "UCH-{}",
                 uuid::Uuid::new_v4().simple().to_string()[..5].to_uppercase()
@@ -1228,6 +1772,73 @@ fn dispatch_request(
             }
         }
 
+        ("POST", "/api/v1/console/sessions/join") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let Some(session_id) = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "sessionId obrigatório");
+            };
+            if let (Some(lan), Ok(Some(_))) = (lan_bridge, lan_repo.get_lan_session(session_id)) {
+                return match lan.join_lan_session(Some(&profile.id), session_id) {
+                    Ok(sess) => HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "isLan": true,
+                        "session": sess,
+                        "toast": format!("Entrou na sessao LAN: {}", sess.game_title),
+                    })),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+            match live_repo.join_session(session_id, &profile.id) {
+                Ok(sess) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "session": sess,
+                    "toast": format!("Entrou na sessao: {}", sess.game_title),
+                })),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/sessions/leave") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let Some(session_id) = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "sessionId obrigatório");
+            };
+            if let (Some(lan), Ok(Some(_))) = (lan_bridge, lan_repo.get_lan_session(session_id)) {
+                return match lan.leave_lan_session(Some(&profile.id), session_id) {
+                    Ok(sess) => HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "isLan": true,
+                        "session": sess,
+                        "toast": format!("Saiu da sessao LAN: {}", sess.game_title),
+                    })),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+            HttpResponse::error(404, "Not Found", "sessao LAN não encontrada")
+        }
+
         ("POST", "/api/v1/console/sessions/invite") => {
             let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
                 return HttpResponse::error(400, "Bad Request", "JSON inválido para convite");
@@ -1239,12 +1850,73 @@ fn dispatch_request(
             let Some(host) = resolve_console_profile(&live_repo, host_xuid) else {
                 return HttpResponse::error(404, "Not Found", "perfil host não encontrado");
             };
-            let Some(recipient_gt) = payload
+            let session_id_opt = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_peer_id = payload
+                .get("peerInstallationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let recipient_gt = payload
                 .get("recipientGamertag")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+                .filter(|s| !s.is_empty());
+
+            // Route to cross-Hub LAN session invite whenever targeting a paired LAN peer with a LAN session
+            let resolved_peer_id = if let Some(pid) = explicit_peer_id {
+                Some(pid.to_string())
+            } else if let Some(gt) = recipient_gt {
+                let local_exists = live_repo
+                    .list_profiles()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| p.gamertag.eq_ignore_ascii_case(gt));
+                if !local_exists {
+                    lan_repo
+                        .find_paired_peer_by_gamertag_or_xuid(gt)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.peer.installation_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let (Some(lan), Some(peer_id)) = (lan_bridge, resolved_peer_id) {
+                let target_sess_id = if let Some(sid) = session_id_opt {
+                    Some(sid.to_string())
+                } else {
+                    lan_repo
+                        .list_lan_sessions()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|s| s.status != "closed")
+                        .map(|s| s.id)
+                };
+                if let Some(sid) = target_sess_id {
+                    return match lan.invite_peer_to_session(Some(&host.id), &sid, &peer_id) {
+                        Ok(inv) => HttpResponse::json(
+                            201,
+                            "Created",
+                            &serde_json::json!({
+                                "ok": true,
+                                "isLan": true,
+                                "invite": inv,
+                                "toast": format!("Convite LAN enviado para {}", inv.recipient_gamertag),
+                            }),
+                        ),
+                        Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                    };
+                }
+            }
+
+            let Some(recipient_gt) = recipient_gt else {
                 return HttpResponse::error(400, "Bad Request", "recipientGamertag obrigatório");
             };
             let game_title = payload
@@ -1287,6 +1959,39 @@ fn dispatch_request(
                         "toast": format!("Convite enviado para {}", recipient_gt),
                     }),
                 ),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/sessions/invite/respond") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let Some(invite_id) = payload
+                .get("inviteId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "inviteId obrigatório");
+            };
+            let action = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("accept");
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            match lan.respond_session_invite(invite_id, action) {
+                Ok(inv) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "invite": inv,
+                    "toast": if inv.status == "accepted" {
+                        format!("Convite aceito: {}", inv.game_title)
+                    } else {
+                        format!("Convite recusado: {}", inv.game_title)
+                    },
+                })),
                 Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
             }
         }
@@ -1396,12 +2101,213 @@ fn dispatch_request(
                 (None, Some(title)) => format!("Jogando {title}"),
                 (None, None) => "Dashboard Xbox 360".to_string(),
             };
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .and_then(|t| validate_xbox_title_id(t).ok());
+            let title_name_for_lan = payload
+                .get("titleName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&activity_owned)
+                .to_string();
             match live_repo.set_presence_state(&profile.id, state, &activity_owned) {
-                Ok(updated) => HttpResponse::ok_json(&serde_json::json!({
+                Ok(updated) => {
+                    if let Some(lan) = lan_bridge {
+                        lan.broadcast_presence_to_paired_peers(
+                            &updated.xuid,
+                            &updated.gamertag,
+                            updated.gamerscore,
+                            updated.presence_state.as_str(),
+                            title_id_hex.as_deref(),
+                            &title_name_for_lan,
+                        );
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "xuid": updated.xuid,
+                        "presenceState": updated.presence_state,
+                        "activityText": updated.presence_activity_text,
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/lan/peers") => {
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            if let Some(lan) = lan_bridge {
+                match lan.get_overview(profile.as_ref().map(|p| p.id.as_str())) {
+                    Ok(ov) => HttpResponse::ok_json(&serde_json::to_value(ov).unwrap_or_default()),
+                    Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+                }
+            } else {
+                let identity = lan_repo.get_or_init_identity().ok();
+                let peers = lan_repo.list_peers().unwrap_or_default();
+                HttpResponse::ok_json(&serde_json::json!({
+                    "identity": identity,
+                    "lanServerRunning": false,
+                    "discoveryRunning": false,
+                    "peers": peers,
+                }))
+            }
+        }
+
+        ("POST", "/api/v1/console/lan/pair") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para pareamento LAN");
+            };
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            let peer_id = payload.get("peerInstallationId").and_then(|v| v.as_str());
+            let peer_ip = payload.get("peerIp").and_then(|v| v.as_str());
+            let peer_port = payload
+                .get("peerPort")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16);
+            let pairing_code = payload
+                .get("pairingCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match lan.pair_with_peer(peer_id, peer_ip, peer_port, pairing_code) {
+                Ok(peer) => HttpResponse::ok_json(&serde_json::json!({
                     "ok": true,
-                    "xuid": updated.xuid,
-                    "presenceState": updated.presence_state,
-                    "activityText": updated.presence_activity_text,
+                    "peer": peer,
+                    "toast": format!("LAN pareada com {}", peer.display_name),
+                })),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/lan/revoke") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            let Some(peer_id) = payload
+                .get("peerInstallationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "peerInstallationId obrigatório");
+            };
+            match lan.revoke_peer(peer_id) {
+                Ok(peer) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "peer": peer,
+                    "toast": format!("Peer LAN revogado: {}", peer.display_name),
+                })),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/lan/rotate-pin") => {
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            match lan.rotate_pairing_code() {
+                Ok(id) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "identity": id,
+                    "toast": format!("Novo PIN LAN: {}", id.pairing_code),
+                })),
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/lan/reconcile") => {
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            match lan.reconcile_all_paired_peers() {
+                Ok(synced) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "syncedPeers": synced,
+                })),
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/systemlink/peers") => {
+            let identity = match lan_repo.get_or_init_identity() {
+                Ok(id) => id,
+                Err(err) => {
+                    return HttpResponse::error(500, "Internal Server Error", &err.to_string())
+                }
+            };
+            let (local_vip, local_mac) = derive_system_link_identity(&identity.installation_id);
+            let peers = lan_repo.list_system_link_peers().unwrap_or_default();
+            let sessions: Vec<_> = lan_repo
+                .list_lan_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.status != "closed")
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "installationId": identity.installation_id,
+                "displayName": identity.display_name,
+                "localLanIp": identity.local_lan_ip,
+                "localSystemLinkPort": identity.system_link_port,
+                "localVirtualIpv4": local_vip,
+                "localMacHex": local_mac,
+                "peers": peers,
+                "sessions": sessions,
+            }))
+        }
+
+        ("POST", "/api/v1/console/systemlink/announce") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para anuncio System Link");
+            };
+            let xuid = payload.get("xuid").and_then(|v| v.as_str());
+            let profile = resolve_console_profile(&live_repo, xuid);
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .and_then(|t| validate_xbox_title_id(t).ok());
+            let game_title = payload
+                .get("gameTitle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("System Link Session");
+            let xnkid_hex = payload
+                .get("xnkidHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let xnkey_hex = payload
+                .get("xnkeyHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let qos_payload_hex = payload
+                .get("qosPayloadHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sl_port = payload
+                .get("systemLinkPort")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16);
+            let Some(lan) = lan_bridge else {
+                return HttpResponse::error(503, "Service Unavailable", "rede LAN indisponivel");
+            };
+            match lan.announce_system_link_host(
+                profile.as_ref().map(|p| p.id.as_str()),
+                title_id_hex.as_deref(),
+                game_title,
+                xnkid_hex,
+                xnkey_hex,
+                qos_payload_hex,
+                sl_port,
+            ) {
+                Ok(sess) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "session": sess,
                 })),
                 Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
             }
@@ -1414,7 +2320,7 @@ fn dispatch_request(
             };
             let mut notifications = Vec::<serde_json::Value>::new();
 
-            // 1. Incoming pending friend requests
+            // 1. Incoming pending friend requests (local + paired LAN peers)
             let requests = connected_repo
                 .list_friend_requests(&profile.id)
                 .unwrap_or_default();
@@ -1430,8 +2336,40 @@ fn dispatch_request(
                     "text": format!("Pedido de amizade: {}", req_rec.sender_gamertag),
                 }));
             }
+            let remote_reqs = lan_repo
+                .list_remote_friend_requests(&profile.id)
+                .unwrap_or_default();
+            for rreq in remote_reqs
+                .iter()
+                .filter(|r| r.status == "pending" && r.direction == "incoming")
+                .take(2)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("lan_freq:{}", rreq.id),
+                    "category": "friend_request",
+                    "notifyType": 0,
+                    "text": format!("Pedido de amizade LAN: {}", rreq.remote_gamertag),
+                }));
+            }
 
-            // 2. Unread messages and game/party invites
+            // 1b. Incoming pending LAN session invites
+            let lan_invites = lan_repo
+                .list_session_invites(&profile.id)
+                .unwrap_or_default();
+            for inv in lan_invites
+                .iter()
+                .filter(|i| i.direction == "incoming" && i.status == "pending")
+                .take(2)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("lan_inv:{}", inv.id),
+                    "category": "invite",
+                    "notifyType": 2,
+                    "text": format!("Convite LAN de {}: {}", inv.sender_gamertag, inv.game_title),
+                }));
+            }
+
+            // 2. Unread messages and game/party invites (local + paired LAN peers)
             let messages = live_repo.list_messages(&profile.id).unwrap_or_default();
             for m in messages
                 .iter()
@@ -1451,6 +2389,21 @@ fn dispatch_request(
                     } else {
                         format!("Mensagem de {}: {}", m.sender_gamertag, m.subject)
                     },
+                }));
+            }
+            let remote_msgs = lan_repo
+                .list_remote_messages(&profile.id)
+                .unwrap_or_default();
+            for rm in remote_msgs
+                .iter()
+                .filter(|m| !m.is_read && m.direction == "incoming")
+                .take(3)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("lan_msg:{}", rm.id),
+                    "category": "message",
+                    "notifyType": 3,
+                    "text": format!("Mensagem LAN de {}: {}", rm.sender_gamertag, rm.subject),
                 }));
             }
 
