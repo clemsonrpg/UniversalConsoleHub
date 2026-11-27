@@ -449,6 +449,166 @@ impl LiveSessionOrchestrator {
         self.launch_console_system(console_slug).await
     }
 
+    /// Launches the user's legally supplied native Xbox 360 `AvatarEditor.xex` directly in Xenia
+    /// Canary with the active Xbox Live profile bound to slot 0.
+    pub async fn launch_xbox360_avatar_editor(&self) -> Result<ActiveSessionSnapshot, DomainError> {
+        let target = LaunchTarget::SystemBoot {
+            console_slug: "xbox360".to_string(),
+        };
+        self.acquire_launching_slot(target.clone())?;
+        match self.prepare_and_spawn_xbox_avatar_editor(target) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(err) => {
+                self.reset_to_idle();
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_and_spawn_xbox_avatar_editor(
+        &self,
+        target: LaunchTarget,
+    ) -> Result<ActiveSessionSnapshot, DomainError> {
+        let emu = self
+            .repos
+            .list_emulators()?
+            .into_iter()
+            .find(|e| e.slug == "xenia-canary")
+            .ok_or_else(|| {
+                DomainError::NotFound("emulador 'xenia-canary' não encontrado".to_string())
+            })?;
+        let adapter = self.adapters.get("xenia-canary").ok_or_else(|| {
+            DomainError::Validation("adaptador Xenia Canary indisponível".to_string())
+        })?;
+        let exe_path = emu.executable_path.as_deref().ok_or_else(|| {
+            DomainError::Validation(
+                "configure o executável xenia_canary.exe antes de abrir o Editor de Avatar nativo"
+                    .to_string(),
+            )
+        })?;
+        let install = adapter.detect_installation(Some(Path::new(exe_path)))?;
+        let avatar_editor_xex = XeniaCanaryAdapter::find_native_avatar_editor(&install.root_dir)
+            .ok_or_else(|| {
+                DomainError::NotFound(
+                    "AvatarEditor.xex legal não encontrado na pasta systems/<build>/ do Xenia Canary. Use o Editor de Avatar do Hub ou forneça seu dump legal do sistema Xbox 360."
+                        .to_string(),
+                )
+            })?;
+        let emu_version = install
+            .detected_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let wants_fs = self.wants_fullscreen_promotion("xbox360");
+        let mut cmd =
+            adapter.build_game_boot_command_with_options(&install, &avatar_editor_xex, wants_fs)?;
+        if let Ok(Some(binding)) = self
+            .xbox_live
+            .prepare_xenia_launch_profile(&install.root_dir)
+        {
+            for arg in binding.cli_args {
+                if !cmd.args.contains(&arg) {
+                    cmd.args.push(arg);
+                }
+            }
+        }
+
+        let xenia_watched_logs = WatchedXeniaLog::snapshot_pre_launch(
+            XeniaCanaryAdapter::resolve_candidate_log_paths(
+                &install.executable_path,
+                &install.root_dir,
+            ),
+        );
+        let console_shutdown_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let intercept_guide = self.should_intercept_guide_button("xbox360");
+        let RuntimeHooks {
+            window_hook,
+            event_sink,
+            gamepad_monitor,
+        } = self.current_hooks();
+        if let Some(gp) = gamepad_monitor.as_ref() {
+            gp.set_intercept_guide_button(intercept_guide);
+            gp.pause();
+        }
+        let _ = window_hook.on_emulator_launched();
+
+        let handle = match LiveEmulatorRunner::spawn(&cmd) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = window_hook.on_emulator_exited();
+                if let Some(gp) = gamepad_monitor.as_ref() {
+                    gp.resume_with_drain(Duration::from_millis(350));
+                }
+                return Err(err);
+            }
+        };
+
+        let pid = handle.pid();
+        let stop_handle = handle.stop_handle();
+        let started_at = now_utc_rfc3339();
+        let boot_title = "Xbox 360 — Editor de Avatar Nativo (AvatarEditor.xex)".to_string();
+
+        let snapshot = ActiveSessionSnapshot {
+            phase: ActiveSessionPhase::Running,
+            session_id: None,
+            target: Some(target),
+            console_slug: Some("xbox360".to_string()),
+            game_id: None,
+            game_title: Some(boot_title.clone()),
+            emulator_slug: Some(emu.slug.clone()),
+            pid,
+            started_at: Some(started_at.clone()),
+            last_heartbeat_at: Some(started_at.clone()),
+            elapsed_seconds: 0,
+        };
+
+        {
+            let mut guard = self
+                .runtime
+                .lock()
+                .map_err(|_| DomainError::Process("session runtime mutex poisoned".to_string()))?;
+            guard.snapshot = snapshot.clone();
+            guard.stop_handle = Some(stop_handle);
+        }
+
+        self.xbox_live.on_xbox360_session_started(
+            &LaunchTarget::SystemBoot {
+                console_slug: "xbox360".to_string(),
+            },
+            Some("Editor de Avatar Nativo"),
+        );
+        event_sink.on_xbox_live_updated();
+        event_sink.on_session_started(&snapshot);
+        if !xenia_watched_logs.is_empty() {
+            self.spawn_xenia_live_log_watcher(
+                pid,
+                xenia_watched_logs,
+                None,
+                console_shutdown_reason.clone(),
+            );
+        }
+        self.spawn_window_handoff_watcher(pid, wants_fs, None);
+
+        let orchestrator = self.clone();
+        tokio::spawn(async move {
+            orchestrator
+                .monitor_live_process(
+                    handle,
+                    None,
+                    "xbox360".to_string(),
+                    None,
+                    Some(boot_title),
+                    emu.slug,
+                    emu_version,
+                    started_at,
+                    false,
+                    console_shutdown_reason,
+                )
+                .await;
+        });
+
+        Ok(snapshot)
+    }
+
     fn wants_fullscreen_promotion(&self, console_slug: &str) -> bool {
         let settings = self
             .env_repo
@@ -1317,6 +1477,25 @@ impl LiveSessionOrchestrator {
         // Consume immediate first tick
         heartbeat_tick.tick().await;
 
+        // Live read-only in-session Xenia `.gpd` watcher (polls every 5s during active Xbox 360
+        // gameplay/dashboard runs so newly unlocked native achievements sync immediately).
+        let xenia_root_for_gpd = if console_slug == "xbox360" && emulator_slug == "xenia-canary" {
+            self.repos
+                .list_emulators()
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.slug == "xenia-canary"))
+                .and_then(|e| e.executable_path)
+                .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+        } else {
+            None
+        };
+        let mut last_gpd_fingerprint = xenia_root_for_gpd
+            .as_deref()
+            .map(XeniaCanaryAdapter::discover_gpd_fingerprint)
+            .unwrap_or_default();
+        let mut gpd_poll_tick = tokio::time::interval(Duration::from_secs(5));
+        gpd_poll_tick.tick().await;
+
         let exit_result = loop {
             tokio::select! {
                 res = &mut wait_fut => break res,
@@ -1337,6 +1516,23 @@ impl LiveSessionOrchestrator {
                     if let Some(snap) = updated_snap {
                         let hooks = self.current_hooks();
                         hooks.event_sink.on_session_heartbeat(&snap);
+                    }
+                }
+                _ = gpd_poll_tick.tick(), if xenia_root_for_gpd.is_some() => {
+                    if let Some(root) = xenia_root_for_gpd.as_deref() {
+                        let current_fp = XeniaCanaryAdapter::discover_gpd_fingerprint(root);
+                        if current_fp != last_gpd_fingerprint {
+                            last_gpd_fingerprint = current_fp;
+                            let _ = self.xbox_live.sync_from_xenia();
+                            let hooks = self.current_hooks();
+                            hooks.event_sink.on_xbox_live_updated();
+                            if let Ok(trophy_report) = self.trophy_sync.sync_console_trophies("xbox360") {
+                                hooks.event_sink.on_trophies_synced(&trophy_report);
+                                if !trophy_report.newly_unlocked.is_empty() {
+                                    hooks.event_sink.on_trophies_unlocked(&trophy_report.newly_unlocked);
+                                }
+                            }
+                        }
                     }
                 }
             }

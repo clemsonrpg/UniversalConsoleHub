@@ -36,6 +36,7 @@ use super::session_service::SessionService;
 use super::statistics_service::StatisticsService;
 use super::theme_service::ThemePackageService;
 use super::trophy_sync_service::TrophySyncService;
+use super::xbox_connected_service::XboxConnectedService;
 use super::xbox_live_service::XboxLiveService;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +137,7 @@ pub struct AppServices {
     backups: BackupService,
     themes: ThemePackageService,
     xbox_live: XboxLiveService,
+    xbox_connected: XboxConnectedService,
     gamepad_monitor: Arc<WindowsGamepadMonitor>,
 }
 
@@ -180,8 +182,15 @@ impl AppServices {
         let statistics = StatisticsService::new(db.clone());
         let backups = BackupService::new(db.clone(), backup_dir.clone());
         let themes = ThemePackageService::new(themes_dir);
+        let downloads_dir = backup_dir
+            .parent()
+            .unwrap_or(&backup_dir)
+            .join("downloads")
+            .join("xbox360");
         let xbox_live =
             XboxLiveService::new(db.clone(), cover_cache_dir.clone(), backup_dir.clone());
+        let xbox_connected =
+            XboxConnectedService::new(db.clone(), downloads_dir, themes.clone());
         Self {
             repos: SqliteRepositories::new(db),
             adapters,
@@ -198,12 +207,17 @@ impl AppServices {
             backups,
             themes,
             xbox_live,
+            xbox_connected,
             gamepad_monitor,
         }
     }
 
     pub fn xbox_live_service(&self) -> &XboxLiveService {
         &self.xbox_live
+    }
+
+    pub fn xbox_connected_service(&self) -> &XboxConnectedService {
+        &self.xbox_connected
     }
 
     pub fn theme_service(&self) -> &ThemePackageService {

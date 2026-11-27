@@ -177,6 +177,25 @@ pub fn run() {
             ipc::commands::backup_xbox_live_profile,
             ipc::commands::export_xbox_live_profile_json,
             ipc::commands::import_xbox_live_profile_json,
+            // Universal Xbox 360 Connected Ecosystem commands
+            ipc::commands::get_xbox_connected_ecosystem,
+            ipc::commands::probe_xbox_network_status,
+            ipc::commands::issue_xbox_auth_token,
+            ipc::commands::revoke_xbox_auth_token,
+            ipc::commands::save_xbox_avatar_profile,
+            ipc::commands::launch_xbox360_avatar_editor,
+            ipc::commands::update_xbox_profile_privacy,
+            ipc::commands::toggle_xbox_favorite_title,
+            ipc::commands::send_xbox_friend_request,
+            ipc::commands::respond_xbox_friend_request,
+            ipc::commands::compare_xbox_achievements,
+            ipc::commands::register_marketplace_item,
+            ipc::commands::acquire_marketplace_item,
+            ipc::commands::start_marketplace_download,
+            ipc::commands::pause_marketplace_download,
+            ipc::commands::resume_marketplace_download,
+            ipc::commands::cancel_marketplace_download,
+            ipc::commands::install_marketplace_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

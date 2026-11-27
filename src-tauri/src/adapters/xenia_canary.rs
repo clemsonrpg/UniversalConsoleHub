@@ -229,6 +229,93 @@ impl XeniaCanaryAdapter {
         candidates.pop().map(|(_, dir)| dir)
     }
 
+    /// Locates the user's legally supplied Xbox 360 native `AvatarEditor.xex` (validating XEX2 magic).
+    pub fn find_native_avatar_editor(root_dir: &Path) -> Option<PathBuf> {
+        let layout = Self::resolve_storage_layout(root_dir);
+        let raw_toml = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
+        let preferred_build = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_u32_key(r, "guide_system_build"));
+
+        let mut dirs = Vec::new();
+        if let Some(sys_dir) =
+            Self::find_imported_system_dir(&layout.storage_root, root_dir, preferred_build)
+        {
+            dirs.push(sys_dir);
+        }
+        dirs.push(layout.storage_root.join("systems").join("17559"));
+        dirs.push(root_dir.join("systems").join("17559"));
+
+        for dir in dirs {
+            for candidate in ["AvatarEditor.xex", "avatareditor.xex"] {
+                let path = dir.join(candidate);
+                if path.is_file() && Self::is_valid_xex2_file(&path) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// Read-only snapshot of all `*.gpd` files under Xenia's profile content trees
+    /// (`(path_string, len_bytes, modified_millis)`) used for live in-session achievement watching.
+    pub fn discover_gpd_fingerprint(root_dir: &Path) -> Vec<(String, u64, u128)> {
+        let layout = Self::resolve_storage_layout(root_dir);
+        let mut roots = vec![layout.content_dir];
+        if let Some(hdd) = layout.virtual_hdd_content_dir {
+            if !roots.contains(&hdd) {
+                roots.push(hdd);
+            }
+        }
+        let mut results = Vec::new();
+        for base in roots {
+            if !base.is_dir() {
+                continue;
+            }
+            let mut stack = vec![(base, 0usize)];
+            while let Some((dir, depth)) = stack.pop() {
+                if depth > 5 {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push((path, depth + 1));
+                    } else if ft.is_file()
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gpd"))
+                    {
+                        if let Ok(meta) = fs::metadata(&path) {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            results.push((path.to_string_lossy().to_string(), meta.len(), mtime));
+                        }
+                    }
+                }
+            }
+        }
+        results.sort();
+        results
+    }
+
     pub(crate) fn read_bounded_utf8(path: &Path, limit: usize) -> Option<String> {
         let file = File::open(path).ok()?;
         let mut buf = Vec::with_capacity(limit.min(4096));

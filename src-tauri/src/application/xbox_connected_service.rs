@@ -1,0 +1,1529 @@
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpStream as StdTcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::adapters::xenia_canary::XeniaCanaryAdapter;
+use crate::domain::error::DomainError;
+use crate::domain::player::now_utc_rfc3339;
+use crate::domain::session::{ActiveSessionPhase, ActiveSessionSnapshot};
+use crate::domain::xbox_connected::{
+    ConnectedFeatureMatrixItem, ConnectedFeatureStatus, DownloadStatus, IssuedXboxAuthTokenDto,
+    MarketplaceContentType, MarketplaceItemRecord, NetworkLayerKind, NetworkLayerProbe,
+    XboxAchievementComparisonDto, XboxAuthSessionRecord, XboxAvatarProfileRecord,
+    XboxConnectedEcosystemDto, XboxDownloadRecord, XboxFriendRequestRecord, XboxNetworkStatusDto,
+    XboxProfileFavoriteTitle, XboxProfilePrivacyRecord,
+};
+use crate::infrastructure::db::manager::DatabaseManager;
+use crate::infrastructure::db::repositories::SqliteRepositories;
+use crate::infrastructure::db::xbox_connected_repo::{
+    CreateXboxDownloadInput, RegisterMarketplaceItemInput, SaveXboxAvatarInput,
+    SaveXboxPrivacyInput, XboxConnectedRepository,
+};
+use crate::infrastructure::db::xbox_live_repo::XboxLiveRepository;
+use crate::infrastructure::system::security::SecurityManager;
+use crate::infrastructure::system::xbox_live_http_server::{
+    XboxLiveHttpServer, DEFAULT_XBOX_LIVE_HTTP_PORT,
+};
+
+use super::theme_service::ThemePackageService;
+
+const CTRL_RUNNING: u8 = 0;
+const CTRL_PAUSE: u8 = 1;
+const CTRL_CANCEL: u8 = 2;
+const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveXboxAvatarRequest {
+    pub profile_id: String,
+    pub body_type: String,
+    pub skin_tone: String,
+    pub hair_style: String,
+    pub hair_color: String,
+    pub eye_style: String,
+    pub eye_color: String,
+    pub facial_hair: String,
+    pub outfit_style: String,
+    pub outfit_color: String,
+    pub bottom_style: String,
+    pub bottom_color: String,
+    pub accessory: String,
+    pub accessory_color: String,
+    pub expression: String,
+    pub backdrop_theme: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveXboxPrivacyRequest {
+    pub profile_id: String,
+    pub online_status_visibility: String,
+    pub friends_list_visibility: String,
+    pub achievements_visibility: String,
+    pub allow_messages_from: String,
+    pub allow_session_invites: bool,
+    pub network_mode: String,
+    pub preferred_endpoint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterMarketplaceItemRequest {
+    pub slug: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub description: Option<String>,
+    pub publisher: Option<String>,
+    pub content_type: MarketplaceContentType,
+    pub category: Option<String>,
+    pub title_id_hex: Option<String>,
+    pub version: Option<String>,
+    pub sha256_expected: Option<String>,
+    pub download_url: String,
+    pub xenia_compatibility_note: Option<String>,
+    pub install_target_kind: String,
+}
+
+#[derive(Clone)]
+pub struct XboxConnectedService {
+    connected_repo: XboxConnectedRepository,
+    live_repo: XboxLiveRepository,
+    repos: SqliteRepositories,
+    theme_service: ThemePackageService,
+    downloads_dir: PathBuf,
+    http_server: Arc<Mutex<Option<XboxLiveHttpServer>>>,
+    download_controls: Arc<Mutex<HashMap<String, Arc<AtomicU8>>>>,
+}
+
+impl XboxConnectedService {
+    pub fn new(
+        db: DatabaseManager,
+        downloads_dir: PathBuf,
+        theme_service: ThemePackageService,
+    ) -> Self {
+        let connected_repo = XboxConnectedRepository::new(db.clone());
+        let _ = connected_repo.seed_default_hub_catalog();
+        let server = XboxLiveHttpServer::start(db.clone(), DEFAULT_XBOX_LIVE_HTTP_PORT).ok();
+        Self {
+            connected_repo,
+            live_repo: XboxLiveRepository::new(db.clone()),
+            repos: SqliteRepositories::new(db),
+            theme_service,
+            downloads_dir,
+            http_server: Arc::new(Mutex::new(server)),
+            download_controls: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn local_api_base_url(&self) -> Option<String> {
+        self.http_server
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| s.is_running()).map(|s| s.base_url()))
+    }
+
+    pub fn local_api_port(&self) -> Option<u16> {
+        self.http_server
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| s.is_running()).map(|s| s.port()))
+    }
+
+    pub fn shutdown_local_api(&self) {
+        if let Ok(mut guard) = self.http_server.lock() {
+            if let Some(srv) = guard.take() {
+                srv.shutdown();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Complete Connected Ecosystem Snapshot
+    // -------------------------------------------------------------------------
+
+    pub fn get_ecosystem_snapshot(
+        &self,
+        selected_profile_id: Option<&str>,
+        live_session: Option<&ActiveSessionSnapshot>,
+        run_live_network_probe: bool,
+    ) -> Result<XboxConnectedEcosystemDto, DomainError> {
+        let profiles = self.live_repo.list_profiles()?;
+        let active = selected_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id))
+            .or_else(|| profiles.iter().find(|p| p.is_active))
+            .or_else(|| profiles.iter().find(|p| p.is_primary))
+            .or_else(|| profiles.first())
+            .cloned();
+
+        let (xenia_root, xenia_exe) = self.resolve_configured_xenia();
+        let netplay = XeniaCanaryAdapter::detect_netplay_and_avatar_capabilities(
+            xenia_root.as_deref(),
+            xenia_exe.as_deref(),
+        );
+        let native_avatar_editor_path = xenia_root
+            .as_deref()
+            .and_then(XeniaCanaryAdapter::find_native_avatar_editor)
+            .map(|p| p.to_string_lossy().to_string());
+
+        let network = if run_live_network_probe {
+            self.probe_network_status(live_session)?
+        } else {
+            self.build_fast_network_status(live_session, &netplay)?
+        };
+
+        let (auth_sessions, avatar, privacy, favorite_titles, friend_requests, downloads) =
+            if let Some(prof) = active.as_ref() {
+                let auth = self.connected_repo.list_auth_sessions(&prof.id)?;
+                let av = self.connected_repo.get_or_default_avatar(
+                    &prof.id,
+                    netplay.avatar_asset_pack_detected,
+                    native_avatar_editor_path.clone(),
+                )?;
+                let priv_cfg = self.connected_repo.get_or_default_privacy(&prof.id)?;
+                let favs = self.connected_repo.list_favorite_titles(&prof.id)?;
+                let reqs = self.connected_repo.list_friend_requests(&prof.id)?;
+                let dls = self.connected_repo.list_downloads(Some(&prof.id))?;
+                (auth, Some(av), Some(priv_cfg), favs, reqs, dls)
+            } else {
+                (
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    self.connected_repo.list_downloads(None)?,
+                )
+            };
+
+        let marketplace_items = self.connected_repo.list_marketplace_items(
+            active.as_ref().map(|p| p.id.as_str()),
+            None,
+            None,
+        )?;
+
+        let feature_matrix = Self::build_connected_feature_matrix(
+            &netplay,
+            native_avatar_editor_path.is_some(),
+            network.local_api_running,
+            network.local_api_base_url.as_deref(),
+        );
+
+        Ok(XboxConnectedEcosystemDto {
+            profile_id: active.map(|p| p.id),
+            network,
+            auth_sessions,
+            avatar,
+            privacy,
+            favorite_titles,
+            friend_requests,
+            marketplace_items,
+            downloads,
+            feature_matrix,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Real 4-Layer Network Diagnostics (Strictly Differentiated!)
+    // -------------------------------------------------------------------------
+
+    pub fn probe_network_status(
+        &self,
+        live_session: Option<&ActiveSessionSnapshot>,
+    ) -> Result<XboxNetworkStatusDto, DomainError> {
+        let checked_at = now_utc_rfc3339();
+        let (xenia_root, xenia_exe) = self.resolve_configured_xenia();
+        let netplay = XeniaCanaryAdapter::detect_netplay_and_avatar_capabilities(
+            xenia_root.as_deref(),
+            xenia_exe.as_deref(),
+        );
+
+        // Layer 1: Real Host Internet TCP Probe (neutral public DNS TCP — zero Microsoft endpoints!)
+        let host_internet = self.probe_host_internet_tcp();
+
+        // Layer 3: Real Loopback HTTP GET /health against Hub's own local API
+        let hub_local_api = self.probe_hub_local_api_http();
+
+        // Layer 2: Real Xenia Process & Network ABI inspection
+        let xenia_process = Self::evaluate_xenia_process_layer(&netplay, live_session);
+
+        // Layer 4: Peer / LAN Console Connectivity (honest differentiation)
+        let peer_lan = self.evaluate_peer_lan_layer(&netplay);
+
+        let recent_logs = self.connected_repo.list_network_logs(40)?;
+        let local_api_base_url = self.local_api_base_url();
+        let local_api_running = hub_local_api.connected;
+
+        Ok(XboxNetworkStatusDto {
+            checked_at,
+            local_api_base_url,
+            local_api_running,
+            host_internet,
+            xenia_process,
+            hub_local_api,
+            peer_lan,
+            recent_logs,
+        })
+    }
+
+    fn build_fast_network_status(
+        &self,
+        live_session: Option<&ActiveSessionSnapshot>,
+        netplay: &crate::domain::xbox_live::XeniaNetplayCapabilityReport,
+    ) -> Result<XboxNetworkStatusDto, DomainError> {
+        let checked_at = now_utc_rfc3339();
+        let hub_local_api = self.probe_hub_local_api_http();
+        let recent_logs = self.connected_repo.list_network_logs(40)?;
+        let last_internet_log = recent_logs
+            .iter()
+            .find(|l| l.layer == NetworkLayerKind::HostInternet);
+        let host_internet = if let Some(log) = last_internet_log {
+            let ok = log.outcome == "ok";
+            NetworkLayerProbe {
+                layer: NetworkLayerKind::HostInternet,
+                title: "1. Internet no Computador".to_string(),
+                connected: ok,
+                status_label: if ok {
+                    "Internet acessível (última sonda)".to_string()
+                } else {
+                    "Sem acesso externo (última sonda)".to_string()
+                },
+                endpoint: Some(log.endpoint.clone()),
+                latency_ms: log.latency_ms,
+                detail: log.detail.clone(),
+            }
+        } else {
+            NetworkLayerProbe {
+                layer: NetworkLayerKind::HostInternet,
+                title: "1. Internet no Computador".to_string(),
+                connected: false,
+                status_label: "Aguardando verificação".to_string(),
+                endpoint: Some("TCP 1.1.1.1:53 / 8.8.8.8:53".to_string()),
+                latency_ms: None,
+                detail: "Clique em 'Testar Conectividade Real' para testar o acesso externo do PC (sem jamais contatar servidores da Microsoft).".to_string(),
+            }
+        };
+
+        let xenia_process = Self::evaluate_xenia_process_layer(netplay, live_session);
+        let peer_lan = self.evaluate_peer_lan_layer(netplay);
+        let local_api_base_url = self.local_api_base_url();
+
+        Ok(XboxNetworkStatusDto {
+            checked_at,
+            local_api_base_url,
+            local_api_running: hub_local_api.connected,
+            host_internet,
+            xenia_process,
+            hub_local_api,
+            peer_lan,
+            recent_logs,
+        })
+    }
+
+    fn probe_host_internet_tcp(&self) -> NetworkLayerProbe {
+        let targets: &[(&str, SocketAddr)] = &[
+            ("1.1.1.1:53", SocketAddr::from(([1, 1, 1, 1], 53))),
+            ("8.8.8.8:53", SocketAddr::from(([8, 8, 8, 8], 53))),
+        ];
+        let timeout = Duration::from_millis(1200);
+        for (label, addr) in targets {
+            let started = Instant::now();
+            if StdTcpStream::connect_timeout(addr, timeout).is_ok() {
+                let ms = started.elapsed().as_millis() as i64;
+                let detail = format!(
+                    "Conexão TCP real estabelecida com {label} em {ms}ms (verificação neutra; nenhum servidor Microsoft contatado)."
+                );
+                let _ = self.connected_repo.record_network_log(
+                    NetworkLayerKind::HostInternet,
+                    "TCP",
+                    label,
+                    Some(200),
+                    Some(ms),
+                    "ok",
+                    &detail,
+                );
+                return NetworkLayerProbe {
+                    layer: NetworkLayerKind::HostInternet,
+                    title: "1. Internet no Computador".to_string(),
+                    connected: true,
+                    status_label: "Conectado".to_string(),
+                    endpoint: Some((*label).to_string()),
+                    latency_ms: Some(ms),
+                    detail,
+                };
+            }
+        }
+        let detail = "Não foi possível abrir conexão TCP externa (computador offline, firewall ou sandbox de rede). Todos os serviços locais do Hub continuam operando normalmente.".to_string();
+        let _ = self.connected_repo.record_network_log(
+            NetworkLayerKind::HostInternet,
+            "TCP",
+            "1.1.1.1:53",
+            None,
+            None,
+            "offline",
+            &detail,
+        );
+        NetworkLayerProbe {
+            layer: NetworkLayerKind::HostInternet,
+            title: "1. Internet no Computador".to_string(),
+            connected: false,
+            status_label: "Offline / Bloqueado".to_string(),
+            endpoint: Some("1.1.1.1:53".to_string()),
+            latency_ms: None,
+            detail,
+        }
+    }
+
+    fn probe_hub_local_api_http(&self) -> NetworkLayerProbe {
+        let Some(port) = self.local_api_port() else {
+            return NetworkLayerProbe {
+                layer: NetworkLayerKind::HubLocalApi,
+                title: "3. Serviços Próprios do Hub (API Local)".to_string(),
+                connected: false,
+                status_label: "Parado".to_string(),
+                endpoint: None,
+                latency_ms: None,
+                detail: "Servidor HTTP loopback do Universal Console Hub não está ativo.".to_string(),
+            };
+        };
+        let endpoint = format!("http://127.0.0.1:{port}/health");
+        let started = Instant::now();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let ok = match StdTcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+                let req = format!(
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let mut resp = [0u8; 256];
+                    stream
+                        .read(&mut resp)
+                        .ok()
+                        .is_some_and(|n| String::from_utf8_lossy(&resp[..n]).contains("200 OK"))
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let latency_ms = started.elapsed().as_millis() as i64;
+        NetworkLayerProbe {
+            layer: NetworkLayerKind::HubLocalApi,
+            title: "3. Serviços Próprios do Hub (API Local)".to_string(),
+            connected: ok,
+            status_label: if ok {
+                "Online (127.0.0.1)".to_string()
+            } else {
+                "Indisponível".to_string()
+            },
+            endpoint: Some(endpoint),
+            latency_ms: Some(latency_ms),
+            detail: if ok {
+                format!(
+                    "API HTTP/1.1 independente do Universal Console Hub respondendo em 127.0.0.1:{port} ({latency_ms}ms): /health, /api/v1/*, /players e /sessions (ponte Netplay)."
+                )
+            } else {
+                "A sonda local em /health falhou.".to_string()
+            },
+        }
+    }
+
+    fn evaluate_xenia_process_layer(
+        netplay: &crate::domain::xbox_live::XeniaNetplayCapabilityReport,
+        live_session: Option<&ActiveSessionSnapshot>,
+    ) -> NetworkLayerProbe {
+        let xenia_running = live_session.is_some_and(|s| {
+            s.phase == ActiveSessionPhase::Running && s.console_slug.as_deref() == Some("xbox360")
+        });
+        if !netplay.xenia_configured {
+            return NetworkLayerProbe {
+                layer: NetworkLayerKind::XeniaProcess,
+                title: "2. Conectividade do Processo Xenia".to_string(),
+                connected: false,
+                status_label: "Xenia não configurado".to_string(),
+                endpoint: None,
+                latency_ms: None,
+                detail: "Configure xenia_canary.exe na página do Xbox 360 para auditar o suporte de rede do emulador.".to_string(),
+            };
+        }
+        if netplay.supports_netplay_api {
+            let api = netplay.api_address.clone();
+            return NetworkLayerProbe {
+                layer: NetworkLayerKind::XeniaProcess,
+                title: "2. Conectividade do Processo Xenia".to_string(),
+                connected: xenia_running || api.is_some(),
+                status_label: if xenia_running {
+                    "Em execução (Fork Netplay)".to_string()
+                } else {
+                    "Pronto (Fork Netplay)".to_string()
+                },
+                endpoint: api,
+                latency_ms: None,
+                detail: format!(
+                    "Build '{}' suporta `api_address` / Xenia-WebServices e pode apontar para a API local do Hub.",
+                    netplay.build_variant
+                ),
+            };
+        }
+        NetworkLayerProbe {
+            layer: NetworkLayerKind::XeniaProcess,
+            title: "2. Conectividade do Processo Xenia".to_string(),
+            connected: false,
+            status_label: if xenia_running {
+                "Em execução (Sem XOnline / Netplay)".to_string()
+            } else {
+                "Limitado ao build Guide LLE".to_string()
+            },
+            endpoint: None,
+            latency_ms: None,
+            detail: format!(
+                "Build '{}' mantém Dashboard Metro e Guide LLE nativos, porém stubs XLiveBaseLogonGetHR/XSessionCreate retornam 'implemented in netplay' e não há `api_address`. A comunicação Hub ↔ Xenia ocorre via arquivos nativos (slot 0, .toml e watcher .gpd ao vivo).",
+                netplay.build_variant
+            ),
+        }
+    }
+
+    fn evaluate_peer_lan_layer(
+        &self,
+        netplay: &crate::domain::xbox_live::XeniaNetplayCapabilityReport,
+    ) -> NetworkLayerProbe {
+        let open_sessions = self
+            .live_repo
+            .list_sessions()
+            .map(|list| {
+                list.into_iter()
+                    .filter(|s| s.status.as_str() != "closed")
+                    .count()
+            })
+            .unwrap_or(0);
+        if netplay.supports_system_link_lan || netplay.supports_netplay_api {
+            NetworkLayerProbe {
+                layer: NetworkLayerKind::PeerLan,
+                title: "4. Conectividade Entre Consoles / Usuários".to_string(),
+                connected: true,
+                status_label: format!("LAN / Netplay pronto ({open_sessions} salas ativas)"),
+                endpoint: netplay.api_address.clone(),
+                latency_ms: None,
+                detail: "Suporte a System Link LAN / Netplay detectado no .toml do Xenia junto às salas do Hub.".to_string(),
+            }
+        } else {
+            NetworkLayerProbe {
+                layer: NetworkLayerKind::PeerLan,
+                title: "4. Conectividade Entre Consoles / Usuários".to_string(),
+                connected: false,
+                status_label: format!("Apenas Grupo Local no Hub ({open_sessions} salas)"),
+                endpoint: self.local_api_base_url().map(|u| format!("{u}/sessions")),
+                latency_ms: None,
+                detail: "Multiplayer remoto console-a-console não está disponível no build Xenia Guide LLE atual. Salas de Grupo Local (Party Hub) funcionam localmente no aplicativo e ficam expostas em /sessions para futuros forks Netplay.".to_string(),
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Auth, Avatar, Privacy, Favorites, Friend Requests & Comparison
+    // -------------------------------------------------------------------------
+
+    pub fn issue_auth_token(
+        &self,
+        profile_id: &str,
+        device_label: &str,
+        ttl_days: Option<i64>,
+    ) -> Result<IssuedXboxAuthTokenDto, DomainError> {
+        let raw_token = format!(
+            "uch_xl_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let session = self.connected_repo.create_auth_session(
+            profile_id,
+            &raw_token,
+            device_label,
+            ttl_days.unwrap_or(30),
+        )?;
+        Ok(IssuedXboxAuthTokenDto {
+            session,
+            bearer_token: raw_token,
+        })
+    }
+
+    pub fn revoke_auth_session(&self, session_id: &str) -> Result<bool, DomainError> {
+        self.connected_repo.revoke_auth_session(session_id)
+    }
+
+    pub fn list_auth_sessions(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<XboxAuthSessionRecord>, DomainError> {
+        self.connected_repo.list_auth_sessions(profile_id)
+    }
+
+    pub fn save_avatar(
+        &self,
+        req: SaveXboxAvatarRequest,
+    ) -> Result<XboxAvatarProfileRecord, DomainError> {
+        let (xenia_root, xenia_exe) = self.resolve_configured_xenia();
+        let netplay = XeniaCanaryAdapter::detect_netplay_and_avatar_capabilities(
+            xenia_root.as_deref(),
+            xenia_exe.as_deref(),
+        );
+        let native_editor = xenia_root
+            .as_deref()
+            .and_then(XeniaCanaryAdapter::find_native_avatar_editor)
+            .map(|p| p.to_string_lossy().to_string());
+        self.connected_repo.upsert_avatar(
+            &SaveXboxAvatarInput {
+                profile_id: req.profile_id,
+                body_type: req.body_type,
+                skin_tone: req.skin_tone,
+                hair_style: req.hair_style,
+                hair_color: req.hair_color,
+                eye_style: req.eye_style,
+                eye_color: req.eye_color,
+                facial_hair: req.facial_hair,
+                outfit_style: req.outfit_style,
+                outfit_color: req.outfit_color,
+                bottom_style: req.bottom_style,
+                bottom_color: req.bottom_color,
+                accessory: req.accessory,
+                accessory_color: req.accessory_color,
+                expression: req.expression,
+                backdrop_theme: req.backdrop_theme,
+            },
+            netplay.avatar_asset_pack_detected,
+            native_editor,
+        )
+    }
+
+    pub fn save_privacy(
+        &self,
+        req: SaveXboxPrivacyRequest,
+    ) -> Result<XboxProfilePrivacyRecord, DomainError> {
+        self.connected_repo.upsert_privacy(&SaveXboxPrivacyInput {
+            profile_id: req.profile_id,
+            online_status_visibility: req.online_status_visibility,
+            friends_list_visibility: req.friends_list_visibility,
+            achievements_visibility: req.achievements_visibility,
+            allow_messages_from: req.allow_messages_from,
+            allow_session_invites: req.allow_session_invites,
+            network_mode: req.network_mode,
+            preferred_endpoint: req.preferred_endpoint,
+        })
+    }
+
+    pub fn toggle_favorite_title(
+        &self,
+        profile_id: &str,
+        title_id_hex: &str,
+        game_id: Option<&str>,
+        title_name: &str,
+    ) -> Result<bool, DomainError> {
+        self.connected_repo
+            .toggle_favorite_title(profile_id, title_id_hex, game_id, title_name)
+    }
+
+    pub fn list_favorite_titles(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<XboxProfileFavoriteTitle>, DomainError> {
+        self.connected_repo.list_favorite_titles(profile_id)
+    }
+
+    pub fn send_friend_request(
+        &self,
+        sender_profile_id: &str,
+        recipient_profile_id: &str,
+        message: &str,
+    ) -> Result<XboxFriendRequestRecord, DomainError> {
+        self.connected_repo
+            .send_friend_request(sender_profile_id, recipient_profile_id, message)
+    }
+
+    pub fn respond_friend_request(
+        &self,
+        request_id: &str,
+        actor_profile_id: &str,
+        action: &str,
+    ) -> Result<XboxFriendRequestRecord, DomainError> {
+        self.connected_repo
+            .respond_friend_request(request_id, actor_profile_id, action)
+    }
+
+    pub fn compare_achievements(
+        &self,
+        profile_a_id: &str,
+        profile_b_id: &str,
+    ) -> Result<XboxAchievementComparisonDto, DomainError> {
+        self.connected_repo
+            .compare_profile_achievements(profile_a_id, profile_b_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Universal Marketplace & Real Resumable Download / Verify / Install Engine
+    // -------------------------------------------------------------------------
+
+    pub fn register_marketplace_item(
+        &self,
+        req: RegisterMarketplaceItemRequest,
+    ) -> Result<MarketplaceItemRecord, DomainError> {
+        let raw_url = req.download_url.trim();
+        if raw_url.is_empty() {
+            return Err(DomainError::Validation(
+                "informe um caminho de arquivo local autorizado ou URL http:// válida".to_string(),
+            ));
+        }
+
+        let (source_origin, normalized_url, size_bytes, computed_sha) =
+            if raw_url.starts_with("http://") {
+                (
+                    "authorized_http_source".to_string(),
+                    raw_url.to_string(),
+                    0i64,
+                    req.sha256_expected.clone().unwrap_or_default(),
+                )
+            } else if raw_url.starts_with("hub://") {
+                (
+                    "hub_catalog".to_string(),
+                    raw_url.to_string(),
+                    0i64,
+                    req.sha256_expected.clone().unwrap_or_default(),
+                )
+            } else {
+                let candidate = raw_url.strip_prefix("file://").unwrap_or(raw_url);
+                let valid = SecurityManager::validate_existing_file(Path::new(candidate))?;
+                let (sha, len) = SecurityManager::compute_sha256_streaming(&valid)?;
+                let expected = req
+                    .sha256_expected
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(sha);
+                (
+                    "user_local_source".to_string(),
+                    valid.to_string_lossy().to_string(),
+                    i64::try_from(len).unwrap_or(i64::MAX),
+                    expected,
+                )
+            };
+
+        self.connected_repo
+            .register_marketplace_item(&RegisterMarketplaceItemInput {
+                slug: req.slug,
+                title: req.title,
+                subtitle: req.subtitle.unwrap_or_default(),
+                description: req.description.unwrap_or_default(),
+                publisher: req
+                    .publisher
+                    .unwrap_or_else(|| "Fonte Autorizada do Usuário".to_string()),
+                content_type: req.content_type,
+                category: req.category.unwrap_or_else(|| "Autorizado".to_string()),
+                title_id_hex: req.title_id_hex,
+                version: req.version.unwrap_or_else(|| "1.0.0".to_string()),
+                price_label: "Autorizado pelo Usuário".to_string(),
+                is_free: true,
+                file_size_bytes: size_bytes,
+                sha256_expected: computed_sha,
+                download_url: normalized_url,
+                cover_path: None,
+                screenshots: Vec::new(),
+                xenia_compatibility_note: req.xenia_compatibility_note.unwrap_or_else(|| {
+                    "Conteúdo autorizado fornecido pelo usuário, verificado via SHA-256.".to_string()
+                }),
+                install_target_kind: req.install_target_kind,
+                source_origin,
+                payload_metadata_json: "{}".to_string(),
+            })
+    }
+
+    pub fn acquire_marketplace_item(
+        &self,
+        profile_id: &str,
+        marketplace_item_id: &str,
+    ) -> Result<MarketplaceItemRecord, DomainError> {
+        let _ = self
+            .connected_repo
+            .get_marketplace_item(marketplace_item_id, Some(profile_id))?;
+        self.connected_repo
+            .acquire_entitlement(profile_id, marketplace_item_id)?;
+        self.connected_repo
+            .get_marketplace_item(marketplace_item_id, Some(profile_id))
+    }
+
+    pub fn start_download(
+        &self,
+        profile_id: &str,
+        marketplace_item_id: &str,
+    ) -> Result<XboxDownloadRecord, DomainError> {
+        self.start_download_with_limit(profile_id, marketplace_item_id, None)
+    }
+
+    /// Starts a real resumable download. `max_bytes_this_pass` is used by deterministic tests to
+    /// pause cleanly mid-stream and verify HTTP `Range: bytes=<offset>-` resumption.
+    pub fn start_download_with_limit(
+        &self,
+        profile_id: &str,
+        marketplace_item_id: &str,
+        max_bytes_this_pass: Option<usize>,
+    ) -> Result<XboxDownloadRecord, DomainError> {
+        let item = self
+            .connected_repo
+            .get_marketplace_item(marketplace_item_id, Some(profile_id))?;
+        self.connected_repo
+            .acquire_entitlement(profile_id, marketplace_item_id)?;
+
+        fs::create_dir_all(&self.downloads_dir).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao criar diretório de downloads '{}': {e}",
+                self.downloads_dir.display()
+            ))
+        })?;
+
+        let resolved_url = self.resolve_download_url(&item.download_url)?;
+        let temp_file_name = format!("{}_{}.part", item.slug, Uuid::new_v4().simple());
+        let temp_path = SecurityManager::ensure_within_base(
+            &self.downloads_dir,
+            Path::new(&temp_file_name),
+        )?;
+
+        let rec = self
+            .connected_repo
+            .create_download(&CreateXboxDownloadInput {
+                profile_id: profile_id.to_string(),
+                marketplace_item_id: item.id.clone(),
+                title: item.title.clone(),
+                content_type: item.content_type,
+                source_url: resolved_url,
+                local_temp_path: temp_path.to_string_lossy().to_string(),
+                total_bytes: item.file_size_bytes,
+                expected_sha256: item.sha256_expected.clone(),
+            })?;
+
+        self.execute_download_pass(&rec.id, max_bytes_this_pass)
+    }
+
+    pub fn pause_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        if let Ok(guard) = self.download_controls.lock() {
+            if let Some(flag) = guard.get(download_id) {
+                flag.store(CTRL_PAUSE, Ordering::Release);
+            }
+        }
+        let rec = self.connected_repo.get_download(download_id)?;
+        if matches!(
+            rec.status,
+            DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+        ) {
+            self.connected_repo
+                .mark_download_status(download_id, DownloadStatus::Paused, None)
+        } else {
+            Ok(rec)
+        }
+    }
+
+    pub fn resume_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        let rec = self.connected_repo.get_download(download_id)?;
+        if matches!(rec.status, DownloadStatus::Completed | DownloadStatus::Installed) {
+            return Ok(rec);
+        }
+        self.execute_download_pass(download_id, None)
+    }
+
+    pub fn cancel_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        if let Ok(guard) = self.download_controls.lock() {
+            if let Some(flag) = guard.get(download_id) {
+                flag.store(CTRL_CANCEL, Ordering::Release);
+            }
+        }
+        let rec = self.connected_repo.get_download(download_id)?;
+        if !rec.local_temp_path.is_empty() {
+            let p = PathBuf::from(&rec.local_temp_path);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        self.connected_repo
+            .mark_download_status(download_id, DownloadStatus::Cancelled, None)
+    }
+
+    pub fn install_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        let rec = self.connected_repo.get_download(download_id)?;
+        if !matches!(
+            rec.status,
+            DownloadStatus::Completed | DownloadStatus::Installed
+        ) || !rec.integrity_verified
+        {
+            return Err(DomainError::Validation(
+                "o download precisa ser concluído e validado por SHA-256 antes da instalação"
+                    .to_string(),
+            ));
+        }
+
+        let verified_path = SecurityManager::validate_existing_file(Path::new(&rec.local_temp_path))?;
+        let item = self
+            .connected_repo
+            .get_marketplace_item(&rec.marketplace_item_id, Some(&rec.profile_id))?;
+
+        let (installed_path, backup_path): (String, Option<String>) = match item
+            .install_target_kind
+            .as_str()
+        {
+            "hub_avatar_item" => {
+                let mut slots: Vec<String> = Vec::new();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&item.payload_metadata_json)
+                {
+                    if let Some(arr) = val.get("unlockItems").and_then(|v| v.as_array()) {
+                        for x in arr {
+                            if let Some(s) = x.as_str() {
+                                slots.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Ok(raw) = fs::read_to_string(&verified_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(arr) = val.get("unlockSlots").and_then(|v| v.as_array()) {
+                            for x in arr {
+                                if let Some(s) = x.as_str() {
+                                    slots.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if slots.is_empty() {
+                    slots.push(item.slug.clone());
+                }
+                self.connected_repo
+                    .unlock_avatar_items(&rec.profile_id, &slots)?;
+                (format!("hub://avatar-wardrobe/{}", item.slug), None)
+            }
+            "hub_theme_package" => {
+                let stage_dir = self
+                    .downloads_dir
+                    .join(format!("theme_stage_{}", Uuid::new_v4().simple()));
+                fs::create_dir_all(&stage_dir).map_err(|e| {
+                    DomainError::Io(format!("falha ao preparar pasta do tema: {e}"))
+                })?;
+                let stage_manifest = stage_dir.join("theme.json");
+                fs::copy(&verified_path, &stage_manifest).map_err(|e| {
+                    DomainError::Io(format!("falha ao copiar theme.json: {e}"))
+                })?;
+                let imported = self.theme_service.import_theme_package(&stage_dir);
+                let _ = fs::remove_dir_all(&stage_dir);
+                let pkg = imported?;
+                (pkg.installed_dir, None)
+            }
+            "xenia_title_update" | "xenia_content_package" | "xenia_game_folder" => {
+                let (xenia_root, _) = self.resolve_configured_xenia();
+                let root = xenia_root.ok_or_else(|| {
+                    DomainError::Validation(
+                        "configure o Xenia Canary antes de instalar conteúdo na pasta do emulador"
+                            .to_string(),
+                    )
+                })?;
+                let layout = XeniaCanaryAdapter::resolve_storage_layout(&root);
+                let tid = item.title_id_hex.as_deref().ok_or_else(|| {
+                    DomainError::Validation(
+                        "Title ID (8 hex) obrigatório para instalar conteúdo na pasta do Xenia"
+                            .to_string(),
+                    )
+                })?;
+                let subdir = match item.install_target_kind.as_str() {
+                    "xenia_title_update" => "000B0000",
+                    "xenia_content_package" => "00000002",
+                    _ => "00007000",
+                };
+                fs::create_dir_all(&layout.content_dir).map_err(|e| {
+                    DomainError::Io(format!(
+                        "falha ao garantir pasta content do Xenia '{}': {e}",
+                        layout.content_dir.display()
+                    ))
+                })?;
+                let safe_name = sanitize_download_filename(&item.slug, &item.version);
+                let rel_target = PathBuf::from("0000000000000000")
+                    .join(tid)
+                    .join(subdir)
+                    .join(&safe_name);
+                let final_target =
+                    SecurityManager::ensure_within_base(&layout.content_dir, &rel_target)?;
+                if let Some(parent) = final_target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        DomainError::Io(format!(
+                            "falha ao criar pasta de conteúdo Xenia '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let backup = if final_target.is_file() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let bak_name = format!("{safe_name}.bak.{ts}");
+                    let bak_path = final_target.with_file_name(bak_name);
+                    fs::copy(&final_target, &bak_path).map_err(|e| {
+                        DomainError::Io(format!(
+                            "falha ao criar backup obrigatório '{}': {e}",
+                            bak_path.display()
+                        ))
+                    })?;
+                    Some(bak_path.to_string_lossy().to_string())
+                } else {
+                    None
+                };
+                fs::copy(&verified_path, &final_target).map_err(|e| {
+                    DomainError::Io(format!(
+                        "falha ao instalar conteúdo verificado em '{}': {e}",
+                        final_target.display()
+                    ))
+                })?;
+                (final_target.to_string_lossy().to_string(), backup)
+            }
+            _ => (verified_path.to_string_lossy().to_string(), None),
+        };
+
+        self.connected_repo.mark_entitlement_installed(
+            &rec.profile_id,
+            &rec.marketplace_item_id,
+            &item.version,
+            &installed_path,
+        )?;
+        self.connected_repo
+            .mark_download_installed(download_id, &installed_path, backup_path.as_deref())
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Resumable Transfer & SHA-256 Verification
+    // -------------------------------------------------------------------------
+
+    fn execute_download_pass(
+        &self,
+        download_id: &str,
+        max_bytes_this_pass: Option<usize>,
+    ) -> Result<XboxDownloadRecord, DomainError> {
+        let rec = self.connected_repo.get_download(download_id)?;
+        let ctrl = Arc::new(AtomicU8::new(CTRL_RUNNING));
+        if let Ok(mut map) = self.download_controls.lock() {
+            map.insert(download_id.to_string(), Arc::clone(&ctrl));
+        }
+
+        let result = self.run_transfer_and_verify(&rec, &ctrl, max_bytes_this_pass);
+
+        if let Ok(mut map) = self.download_controls.lock() {
+            map.remove(download_id);
+        }
+        result
+    }
+
+    fn run_transfer_and_verify(
+        &self,
+        rec: &XboxDownloadRecord,
+        ctrl: &Arc<AtomicU8>,
+        max_bytes_this_pass: Option<usize>,
+    ) -> Result<XboxDownloadRecord, DomainError> {
+        let part_path = PathBuf::from(&rec.local_temp_path);
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+
+        self.connected_repo.update_download_progress(
+            &rec.id,
+            DownloadStatus::Downloading,
+            i64::try_from(existing_len).unwrap_or(0),
+            rec.total_bytes,
+            None,
+        )?;
+
+        let transfer = if rec.source_url.starts_with("http://") {
+            self.transfer_http_resumable(
+                &rec.id,
+                &rec.source_url,
+                &part_path,
+                existing_len,
+                ctrl,
+                max_bytes_this_pass,
+            )
+        } else {
+            self.transfer_local_file_resumable(
+                &rec.id,
+                Path::new(&rec.source_url),
+                &part_path,
+                existing_len,
+                ctrl,
+                max_bytes_this_pass,
+            )
+        };
+
+        match transfer {
+            Ok(TransferOutcome::Paused { downloaded, total }) => {
+                self.connected_repo.update_download_progress(
+                    &rec.id,
+                    DownloadStatus::Paused,
+                    downloaded,
+                    total,
+                    None,
+                )?;
+                self.connected_repo.get_download(&rec.id)
+            }
+            Ok(TransferOutcome::Cancelled) => {
+                let _ = fs::remove_file(&part_path);
+                self.connected_repo
+                    .mark_download_status(&rec.id, DownloadStatus::Cancelled, None)
+            }
+            Ok(TransferOutcome::Finished { downloaded, total }) => {
+                self.connected_repo.update_download_progress(
+                    &rec.id,
+                    DownloadStatus::Verifying,
+                    downloaded,
+                    total,
+                    None,
+                )?;
+                let (actual_sha, verified_bytes) =
+                    SecurityManager::compute_sha256_streaming(&part_path)?;
+                let expected = rec.expected_sha256.trim().to_ascii_lowercase();
+                if !expected.is_empty() && actual_sha != expected {
+                    let _ = fs::remove_file(&part_path);
+                    let msg = format!(
+                        "Falha de integridade SHA-256: esperado {expected}, obtido {actual_sha}. Arquivo removido por segurança."
+                    );
+                    let _ = self.connected_repo.mark_download_status(
+                        &rec.id,
+                        DownloadStatus::Failed,
+                        Some(&msg),
+                    );
+                    return Err(DomainError::Validation(msg));
+                }
+
+                let final_path = part_path.with_extension("verified");
+                let _ = fs::remove_file(&final_path);
+                fs::rename(&part_path, &final_path).map_err(|e| {
+                    DomainError::Io(format!("falha ao finalizar arquivo verificado: {e}"))
+                })?;
+                let final_str = final_path.to_string_lossy().to_string();
+                self.connected_repo.update_download_progress(
+                    &rec.id,
+                    DownloadStatus::Verifying,
+                    i64::try_from(verified_bytes).unwrap_or(downloaded),
+                    i64::try_from(verified_bytes).unwrap_or(total),
+                    Some(&final_str),
+                )?;
+                self.connected_repo.mark_download_completed(
+                    &rec.id,
+                    i64::try_from(verified_bytes).unwrap_or(downloaded),
+                    &actual_sha,
+                    true,
+                )
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.connected_repo.mark_download_status(
+                    &rec.id,
+                    DownloadStatus::Failed,
+                    Some(&msg),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn transfer_http_resumable(
+        &self,
+        download_id: &str,
+        url: &str,
+        part_path: &Path,
+        existing_len: u64,
+        ctrl: &Arc<AtomicU8>,
+        max_bytes_this_pass: Option<usize>,
+    ) -> Result<TransferOutcome, DomainError> {
+        let (host_port, req_path) = parse_http_url(url)?;
+        let mut stream = StdTcpStream::connect(&host_port).map_err(|e| {
+            DomainError::Io(format!("falha ao conectar em '{host_port}': {e}"))
+        })?;
+        let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+
+        let mut req = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: UniversalConsoleHub/1.0\r\nConnection: close\r\n"
+        );
+        if existing_len > 0 {
+            req.push_str(&format!("Range: bytes={existing_len}-\r\n"));
+        }
+        req.push_str("\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| DomainError::Io(format!("falha ao enviar requisição HTTP: {e}")))?;
+
+        let mut head_buf = Vec::with_capacity(2048);
+        let mut byte = [0u8; 1];
+        let mut header_end = None;
+        while head_buf.len() < 32 * 1024 {
+            let n = stream
+                .read(&mut byte)
+                .map_err(|e| DomainError::Io(format!("falha ao ler cabeçalho HTTP: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            head_buf.push(byte[0]);
+            if head_buf.ends_with(b"\r\n\r\n") {
+                header_end = Some(head_buf.len() - 4);
+                break;
+            }
+        }
+        let header_end = header_end.ok_or_else(|| {
+            DomainError::Io("resposta HTTP incompleta do servidor de download".to_string())
+        })?;
+        let head_str = String::from_utf8_lossy(&head_buf[..header_end]);
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if status_code != 200 && status_code != 206 {
+            return Err(DomainError::Io(format!(
+                "servidor de download retornou HTTP {status_code} ({status_line})"
+            )));
+        }
+
+        let mut content_length: Option<u64> = None;
+        let mut content_range_total: Option<u64> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().ok();
+                } else if k.trim().eq_ignore_ascii_case("content-range") {
+                    if let Some((_, tot)) = v.trim().rsplit_once('/') {
+                        content_range_total = tot.trim().parse().ok();
+                    }
+                }
+            }
+        }
+
+        let (mut file, mut downloaded) = if status_code == 206 && existing_len > 0 {
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part_path)
+                .map_err(|e| DomainError::Io(format!("falha ao abrir .part para append: {e}")))?;
+            (f, existing_len)
+        } else {
+            let f = File::create(part_path)
+                .map_err(|e| DomainError::Io(format!("falha ao criar .part: {e}")))?;
+            (f, 0u64)
+        };
+
+        let total_expected = content_range_total
+            .or_else(|| content_length.map(|cl| downloaded.saturating_add(cl)))
+            .unwrap_or(0);
+
+        let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+        let mut written_this_pass = 0usize;
+        loop {
+            match ctrl.load(Ordering::Acquire) {
+                CTRL_CANCEL => return Ok(TransferOutcome::Cancelled),
+                CTRL_PAUSE => {
+                    return Ok(TransferOutcome::Paused {
+                        downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+                        total: i64::try_from(total_expected).unwrap_or(i64::MAX),
+                    });
+                }
+                _ => {}
+            }
+
+            let read_cap = if let Some(limit) = max_bytes_this_pass {
+                let rem = limit.saturating_sub(written_this_pass);
+                if rem == 0 {
+                    return Ok(TransferOutcome::Paused {
+                        downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+                        total: i64::try_from(total_expected).unwrap_or(i64::MAX),
+                    });
+                }
+                rem.min(buf.len())
+            } else {
+                buf.len()
+            };
+
+            let n = stream
+                .read(&mut buf[..read_cap])
+                .map_err(|e| DomainError::Io(format!("erro durante download HTTP: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| DomainError::Io(format!("erro ao gravar .part: {e}")))?;
+            downloaded += n as u64;
+            written_this_pass += n;
+            let _ = self.connected_repo.update_download_progress(
+                download_id,
+                DownloadStatus::Downloading,
+                i64::try_from(downloaded).unwrap_or(i64::MAX),
+                i64::try_from(total_expected.max(downloaded)).unwrap_or(i64::MAX),
+                None,
+            );
+        }
+        file.flush()
+            .map_err(|e| DomainError::Io(format!("erro ao sincronizar .part: {e}")))?;
+
+        Ok(TransferOutcome::Finished {
+            downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+            total: i64::try_from(total_expected.max(downloaded)).unwrap_or(i64::MAX),
+        })
+    }
+
+    fn transfer_local_file_resumable(
+        &self,
+        download_id: &str,
+        source_path: &Path,
+        part_path: &Path,
+        existing_len: u64,
+        ctrl: &Arc<AtomicU8>,
+        max_bytes_this_pass: Option<usize>,
+    ) -> Result<TransferOutcome, DomainError> {
+        let valid_src = SecurityManager::validate_existing_file(source_path)?;
+        let total = fs::metadata(&valid_src)
+            .map_err(|e| DomainError::Io(format!("falha metadata origem: {e}")))?
+            .len();
+
+        let mut src = File::open(&valid_src)
+            .map_err(|e| DomainError::Io(format!("falha ao abrir origem local: {e}")))?;
+        let resume_at = existing_len.min(total);
+        src.seek(SeekFrom::Start(resume_at))
+            .map_err(|e| DomainError::Io(format!("falha seek origem local: {e}")))?;
+
+        let mut dst = if resume_at > 0 {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part_path)
+                .map_err(|e| DomainError::Io(format!("falha abrir .part: {e}")))?
+        } else {
+            File::create(part_path)
+                .map_err(|e| DomainError::Io(format!("falha criar .part: {e}")))?
+        };
+
+        let mut downloaded = resume_at;
+        let mut written_this_pass = 0usize;
+        let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+        loop {
+            match ctrl.load(Ordering::Acquire) {
+                CTRL_CANCEL => return Ok(TransferOutcome::Cancelled),
+                CTRL_PAUSE => {
+                    return Ok(TransferOutcome::Paused {
+                        downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+                        total: i64::try_from(total).unwrap_or(i64::MAX),
+                    });
+                }
+                _ => {}
+            }
+            let read_cap = if let Some(limit) = max_bytes_this_pass {
+                let rem = limit.saturating_sub(written_this_pass);
+                if rem == 0 {
+                    return Ok(TransferOutcome::Paused {
+                        downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+                        total: i64::try_from(total).unwrap_or(i64::MAX),
+                    });
+                }
+                rem.min(buf.len())
+            } else {
+                buf.len()
+            };
+            let n = src
+                .read(&mut buf[..read_cap])
+                .map_err(|e| DomainError::Io(format!("falha leitura origem local: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| DomainError::Io(format!("falha escrita .part: {e}")))?;
+            downloaded += n as u64;
+            written_this_pass += n;
+            let _ = self.connected_repo.update_download_progress(
+                download_id,
+                DownloadStatus::Downloading,
+                i64::try_from(downloaded).unwrap_or(i64::MAX),
+                i64::try_from(total).unwrap_or(i64::MAX),
+                None,
+            );
+        }
+        dst.flush()
+            .map_err(|e| DomainError::Io(format!("falha flush .part: {e}")))?;
+
+        Ok(TransferOutcome::Finished {
+            downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
+            total: i64::try_from(total).unwrap_or(i64::MAX),
+        })
+    }
+
+    fn resolve_download_url(&self, raw: &str) -> Result<String, DomainError> {
+        if let Some(slug) = raw.strip_prefix("hub://catalog/") {
+            let base = self.local_api_base_url().ok_or_else(|| {
+                DomainError::Io(
+                    "servidor HTTP local do Universal Console Hub não está ativo para servir o catálogo"
+                        .to_string(),
+                )
+            })?;
+            return Ok(format!("{base}/api/v1/marketplace/files/{slug}"));
+        }
+        Ok(raw.to_string())
+    }
+
+    fn resolve_configured_xenia(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let exe = self
+            .repos
+            .list_emulators()
+            .ok()
+            .and_then(|list| list.into_iter().find(|e| e.slug == "xenia-canary"))
+            .and_then(|e| e.executable_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let root = exe
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        (root, exe)
+    }
+
+    fn build_connected_feature_matrix(
+        netplay: &crate::domain::xbox_live::XeniaNetplayCapabilityReport,
+        has_native_avatar_editor: bool,
+        local_api_running: bool,
+        local_api_url: Option<&str>,
+    ) -> Vec<ConnectedFeatureMatrixItem> {
+        let item = |key: &str, title: &str, status: ConnectedFeatureStatus, detail: String| {
+            ConnectedFeatureMatrixItem {
+                key: key.to_string(),
+                title: title.to_string(),
+                status,
+                status_label: status.label_pt_br().to_string(),
+                detail,
+            }
+        };
+
+        vec![
+            item(
+                "native_dashboard_guide",
+                "Dashboard Xbox 360 Original (Metro 17559), Xbox Guide (hud.xex) e Perfis STFS/GPD",
+                if netplay.supports_native_guide_lle {
+                    ConnectedFeatureStatus::NativeXenia
+                } else {
+                    ConnectedFeatureStatus::BlockedByXenia
+                },
+                "Executa a dashboard autêntica e o Xbox Guide nativo no Xenia com o perfil ativo montado no slot 0 e arquivos .gpd preservados.".to_string(),
+            ),
+            item(
+                "native_avatar_editor",
+                "AvatarEditor.xex + AvatarAssetPack.toc (Editor Nativo do Console)",
+                if has_native_avatar_editor && netplay.avatar_asset_pack_detected {
+                    ConnectedFeatureStatus::NativeXenia
+                } else {
+                    ConnectedFeatureStatus::BlockedByXenia
+                },
+                if has_native_avatar_editor {
+                    "AvatarEditor.xex e AvatarAssetPack.toc legais detectados em systems/17559/ — iniciável diretamente pelo botão dedicado com o perfil ativo no slot 0.".to_string()
+                } else {
+                    "Requer AvatarEditor.xex e AvatarAssetPack.toc legais do usuário em systems/<build>/.".to_string()
+                },
+            ),
+            item(
+                "hub_local_api_and_auth",
+                "API HTTP/1.1 Local (127.0.0.1), Autenticação Bearer SHA-256 e Ponte Netplay",
+                if local_api_running {
+                    ConnectedFeatureStatus::HubIntegration
+                } else {
+                    ConnectedFeatureStatus::AppOnly
+                },
+                format!(
+                    "Serviços independentes em {} (/health, /api/v1/*, /players, /sessions) com tokens Bearer próprios (SHA-256 em SQLite) e zero dependência da Microsoft.",
+                    local_api_url.unwrap_or("127.0.0.1")
+                ),
+            ),
+            item(
+                "live_gpd_watcher",
+                "Sincronização ao Vivo de Conquistas (.gpd) Durante a Sessão",
+                ConnectedFeatureStatus::HubIntegration,
+                "Monitora somente-leitura alterações em arquivos .gpd a cada 5s enquanto o Xenia executa, recalculando Gamerscore e notificando novas conquistas em tempo real.".to_string(),
+            ),
+            item(
+                "marketplace_resumable_installer",
+                "Marketplace Universal, Downloads Resumíveis (HTTP Range) e Instalação Segura com Backup .bak",
+                ConnectedFeatureStatus::HubIntegration,
+                "Catálogo estritamente legal/autorizado com pausa/retomada via HTTP Range, validação SHA-256 e instalação segura no guarda-roupa de Avatar, ThemePackageService ou pastas content/ do Xenia com backup .bak.".to_string(),
+            ),
+            item(
+                "hub_avatar_social_suite",
+                "Editor Interativo de Avatar SVG, Pedidos de Amizade, Comparação de Conquistas, Privacidade e Favoritos",
+                ConnectedFeatureStatus::AppOnly,
+                "Persistidos em SQLite v6 (42 tabelas STRICT) e expostos pela API local do Hub; o visual SVG do Avatar do Hub não sobrescreve binários proprietários STFS do console.".to_string(),
+            ),
+            item(
+                "virtual_gold_party_messages",
+                "Gold Virtual, Mensagens Locais, Presença e Salas de Grupo Local (Party Hub)",
+                ConnectedFeatureStatus::SimulatedLocal,
+                "Ecossistema social local totalmente independente, transparente e sem qualquer vínculo com Xbox Live Gold oficial da Microsoft.".to_string(),
+            ),
+            item(
+                "xenia_xonline_marketplace",
+                "XOnline / XLiveBaseLogonGetHR / XSessionCreate e Loja Interna do Console no Build Guide LLE",
+                if netplay.supports_netplay_api {
+                    ConnectedFeatureStatus::HubIntegration
+                } else {
+                    ConnectedFeatureStatus::BlockedByXenia
+                },
+                "O binário Xenia Guide LLE atual declara 'implemented in netplay' para XOnline/XSession e bloqueia XamShowMarketplaceUI. Para matchmaking via API HTTP, é necessário um build Xenia Canary Netplay com `api_address`.".to_string(),
+            ),
+            item(
+                "remote_cloud_voip_sync",
+                "Sincronização em Nuvem Multi-Dispositivo, Chat de Voz (VoIP) e Matchmaking Remoto WAN",
+                ConnectedFeatureStatus::PlannedNotImplemented,
+                "Previsto para fase futura opcional com servidor próprio dedicado — honestamente não implementado nesta fase local-first.".to_string(),
+            ),
+        ]
+    }
+}
+
+enum TransferOutcome {
+    Finished { downloaded: i64, total: i64 },
+    Paused { downloaded: i64, total: i64 },
+    Cancelled,
+}
+
+fn parse_http_url(url: &str) -> Result<(String, String), DomainError> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        DomainError::Validation(format!(
+            "URL HTTP não suportada pelo motor local (esperado http://): '{url}'"
+        ))
+    })?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.trim().is_empty() {
+        return Err(DomainError::Validation("host HTTP vazio".to_string()));
+    }
+    let host_port = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    Ok((host_port, path.to_string()))
+}
+
+fn sanitize_download_filename(slug: &str, version: &str) -> String {
+    let clean_slug: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let clean_ver: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    format!("{}_{}.pkg", clean_slug, clean_ver)
+}

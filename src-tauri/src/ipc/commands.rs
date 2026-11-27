@@ -14,6 +14,9 @@ use crate::application::services::{
     RegisterGameRequest, Rpcs3InspectionDto, UpdateProfileRequest,
 };
 use crate::application::trophy_sync_service::TrophyCenterOverviewDto;
+use crate::application::xbox_connected_service::{
+    RegisterMarketplaceItemRequest, SaveXboxAvatarRequest, SaveXboxPrivacyRequest,
+};
 use crate::application::xbox_live_service::{
     AddXboxFriendRequest, CreateXboxProfileRequest, CreateXboxSessionRequest,
     RecordManualXboxAchievementRequest, SendXboxMessageRequest, UpdateXboxProfileRequest,
@@ -31,6 +34,11 @@ use crate::domain::scanner::{ScanProgressEvent, ScanSummaryDto};
 use crate::domain::session::{ActiveSessionSnapshot, StatisticsOverview};
 use crate::domain::theme::InstalledThemePackage;
 use crate::domain::trophy::{AchievementProviderRecord, TrophyRecord, TrophySyncReport};
+use crate::domain::xbox_connected::{
+    IssuedXboxAuthTokenDto, MarketplaceItemRecord, XboxAchievementComparisonDto,
+    XboxAvatarProfileRecord, XboxConnectedEcosystemDto, XboxDownloadRecord,
+    XboxFriendRequestRecord, XboxNetworkStatusDto, XboxProfilePrivacyRecord,
+};
 use crate::domain::xbox_live::{
     XboxLiveAchievementRecord, XboxLiveFriendRecord, XboxLiveGroupRecord, XboxLiveMessageRecord,
     XboxLiveOverviewDto, XboxLiveProfile, XboxLiveProfileBackupReport, XboxLiveSessionRecord,
@@ -888,4 +896,256 @@ pub fn import_xbox_live_profile_json(
         .import_profile_json(&raw_json)?;
     let _ = app_handle.emit("xbox-live:updated", true);
     Ok(profile)
+}
+
+// ===== Universal Xbox 360 Connected Ecosystem IPC Commands =====
+
+#[tauri::command]
+pub fn get_xbox_connected_ecosystem(
+    selected_profile_id: Option<String>,
+    run_live_probe: Option<bool>,
+    services: State<'_, AppServices>,
+) -> Result<XboxConnectedEcosystemDto, DomainError> {
+    let live = services.live_session_orchestrator().get_active_session();
+    services.xbox_connected_service().get_ecosystem_snapshot(
+        selected_profile_id.as_deref(),
+        Some(&live),
+        run_live_probe.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn probe_xbox_network_status(
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxNetworkStatusDto, DomainError> {
+    let live = services.live_session_orchestrator().get_active_session();
+    let status = services
+        .xbox_connected_service()
+        .probe_network_status(Some(&live))?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn issue_xbox_auth_token(
+    profile_id: String,
+    device_label: String,
+    ttl_days: Option<i64>,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<IssuedXboxAuthTokenDto, DomainError> {
+    let issued = services.xbox_connected_service().issue_auth_token(
+        &profile_id,
+        &device_label,
+        ttl_days,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(issued)
+}
+
+#[tauri::command]
+pub fn revoke_xbox_auth_token(
+    session_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<bool, DomainError> {
+    let revoked = services
+        .xbox_connected_service()
+        .revoke_auth_session(&session_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(revoked)
+}
+
+#[tauri::command]
+pub fn save_xbox_avatar_profile(
+    request: SaveXboxAvatarRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxAvatarProfileRecord, DomainError> {
+    let avatar = services.xbox_connected_service().save_avatar(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(avatar)
+}
+
+#[tauri::command]
+pub async fn launch_xbox360_avatar_editor(
+    services: State<'_, AppServices>,
+) -> Result<ActiveSessionSnapshot, DomainError> {
+    services
+        .live_session_orchestrator()
+        .launch_xbox360_avatar_editor()
+        .await
+}
+
+#[tauri::command]
+pub fn update_xbox_profile_privacy(
+    request: SaveXboxPrivacyRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxProfilePrivacyRecord, DomainError> {
+    let privacy = services.xbox_connected_service().save_privacy(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(privacy)
+}
+
+#[tauri::command]
+pub fn toggle_xbox_favorite_title(
+    profile_id: String,
+    title_id_hex: String,
+    game_id: Option<String>,
+    title_name: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<bool, DomainError> {
+    let is_fav = services.xbox_connected_service().toggle_favorite_title(
+        &profile_id,
+        &title_id_hex,
+        game_id.as_deref(),
+        &title_name,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(is_fav)
+}
+
+#[tauri::command]
+pub fn send_xbox_friend_request(
+    sender_profile_id: String,
+    recipient_profile_id: String,
+    message: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxFriendRequestRecord, DomainError> {
+    let req = services.xbox_connected_service().send_friend_request(
+        &sender_profile_id,
+        &recipient_profile_id,
+        &message,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(req)
+}
+
+#[tauri::command]
+pub fn respond_xbox_friend_request(
+    request_id: String,
+    actor_profile_id: String,
+    action: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxFriendRequestRecord, DomainError> {
+    let req = services.xbox_connected_service().respond_friend_request(
+        &request_id,
+        &actor_profile_id,
+        &action,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(req)
+}
+
+#[tauri::command]
+pub fn compare_xbox_achievements(
+    profile_a_id: String,
+    profile_b_id: String,
+    services: State<'_, AppServices>,
+) -> Result<XboxAchievementComparisonDto, DomainError> {
+    services
+        .xbox_connected_service()
+        .compare_achievements(&profile_a_id, &profile_b_id)
+}
+
+#[tauri::command]
+pub fn register_marketplace_item(
+    request: RegisterMarketplaceItemRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<MarketplaceItemRecord, DomainError> {
+    let item = services
+        .xbox_connected_service()
+        .register_marketplace_item(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn acquire_marketplace_item(
+    profile_id: String,
+    marketplace_item_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<MarketplaceItemRecord, DomainError> {
+    let item = services
+        .xbox_connected_service()
+        .acquire_marketplace_item(&profile_id, &marketplace_item_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(item)
+}
+
+#[tauri::command]
+pub async fn start_marketplace_download(
+    profile_id: String,
+    marketplace_item_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxDownloadRecord, DomainError> {
+    let svc = services.xbox_connected_service().clone();
+    let rec = tokio::task::spawn_blocking(move || {
+        svc.start_download(&profile_id, &marketplace_item_id)
+    })
+    .await
+    .map_err(|e| DomainError::Process(format!("falha na tarefa de download: {e}")))??;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(rec)
+}
+
+#[tauri::command]
+pub fn pause_marketplace_download(
+    download_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxDownloadRecord, DomainError> {
+    let rec = services
+        .xbox_connected_service()
+        .pause_download(&download_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(rec)
+}
+
+#[tauri::command]
+pub async fn resume_marketplace_download(
+    download_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxDownloadRecord, DomainError> {
+    let svc = services.xbox_connected_service().clone();
+    let rec = tokio::task::spawn_blocking(move || svc.resume_download(&download_id))
+        .await
+        .map_err(|e| DomainError::Process(format!("falha ao retomar download: {e}")))??;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(rec)
+}
+
+#[tauri::command]
+pub fn cancel_marketplace_download(
+    download_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxDownloadRecord, DomainError> {
+    let rec = services
+        .xbox_connected_service()
+        .cancel_download(&download_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(rec)
+}
+
+#[tauri::command]
+pub fn install_marketplace_download(
+    download_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxDownloadRecord, DomainError> {
+    let rec = services
+        .xbox_connected_service()
+        .install_download(&download_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(rec)
 }
