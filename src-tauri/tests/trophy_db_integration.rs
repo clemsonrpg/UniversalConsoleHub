@@ -36,7 +36,7 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
 
         let mut stmt = conn
             .prepare(
@@ -48,8 +48,9 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 25, "expected 25 STRICT tables at v4");
+        assert_eq!(tables.len(), 33, "expected 33 STRICT tables at v5");
         assert!(tables.contains("trophy_sets"));
+        assert!(tables.contains("xbox_live_profiles"));
         Ok(())
     })
     .unwrap();
@@ -96,6 +97,7 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
             description: "All Trophies Obtained".to_string(),
             icon_path: None,
             category: TrophyCategory::Platinum,
+            points: 0,
             rarity_percent: None,
             origin: TrophyOrigin::Emulator,
             is_hidden: false,
@@ -113,6 +115,7 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
             description: "Slayer of Demon Phalanx".to_string(),
             icon_path: None,
             category: TrophyCategory::Bronze,
+            points: 0,
             rarity_percent: None,
             origin: TrophyOrigin::Emulator,
             is_hidden: true,

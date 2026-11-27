@@ -430,9 +430,9 @@ fn upgrades_real_phase1_v1_database_to_v2_preserving_all_records_constraints_and
         let version: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "upgraded database must be at schema version 4");
+        assert_eq!(version, 5, "upgraded database must be at schema version 5");
 
-        // All 25 STRICT tables must exist (19 from v1 + 3 from v2 + 2 from v3 + 1 from v4)
+        // All 33 STRICT tables must exist (19 v1 + 3 v2 + 2 v3 + 1 v4 + 8 v5)
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -443,7 +443,7 @@ fn upgrades_real_phase1_v1_database_to_v2_preserving_all_records_constraints_and
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 25, "expected 25 total tables after v4 migration");
+        assert_eq!(tables.len(), 33, "expected 33 total tables after v5 migration");
         for new_table in [
             "console_scan_paths",
             "console_settings",
@@ -451,6 +451,14 @@ fn upgrades_real_phase1_v1_database_to_v2_preserving_all_records_constraints_and
             "console_profiles",
             "console_local_users",
             "trophy_sets",
+            "xbox_live_profiles",
+            "xbox_live_profile_titles",
+            "xbox_live_profile_achievements",
+            "xbox_live_friends",
+            "xbox_live_groups",
+            "xbox_live_group_members",
+            "xbox_live_messages",
+            "xbox_live_sessions",
         ] {
             assert!(tables.contains(new_table), "missing migrated table {new_table}");
         }
@@ -629,9 +637,9 @@ fn inspects_and_live_restores_backup_with_open_wal_connection_including_v1_backu
         .expect("create valid v2 backup while WAL open");
 
     // 1. Inspect backup before restoring
-    let inspection = DatabaseManager::inspect_backup(&backup_v2_path).expect("inspect v4 backup");
+    let inspection = DatabaseManager::inspect_backup(&backup_v2_path).expect("inspect v5 backup");
     assert!(inspection.integrity_ok);
-    assert_eq!(inspection.schema_version, 4);
+    assert_eq!(inspection.schema_version, 5);
     assert_eq!(inspection.profiles_count, 1);
     assert_eq!(inspection.games_count, 1);
     assert!(inspection.size_bytes > 0);
@@ -701,7 +709,7 @@ fn inspects_and_live_restores_backup_with_open_wal_connection_including_v1_backu
         .restore_from_backup_live(&backup_v2_path, &safety_dir)
         .expect("live restore over open WAL connection on Windows");
     assert!(live_report.integrity_ok);
-    assert_eq!(live_report.schema_version, 4);
+    assert_eq!(live_report.schema_version, 5);
     assert!(
         live_report.pre_restore_snapshot_path.is_file(),
         "pre-restore snapshot must exist"
@@ -747,9 +755,9 @@ fn inspects_and_live_restores_backup_with_open_wal_connection_including_v1_backu
 
     let v1_restore = db
         .restore_from_backup_live(&v1_backup_path, &safety_dir)
-        .expect("live restore of v1 backup must auto-migrate to v4");
+        .expect("live restore of v1 backup must auto-migrate to v5");
     assert!(v1_restore.integrity_ok);
-    assert_eq!(v1_restore.schema_version, 4);
+    assert_eq!(v1_restore.schema_version, 5);
     assert_eq!(
         repos.get_active_profile().unwrap().display_name,
         "V1 Veteran"
@@ -758,7 +766,7 @@ fn inspects_and_live_restores_backup_with_open_wal_connection_including_v1_backu
         let version: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let new_table_exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'console_profiles'",

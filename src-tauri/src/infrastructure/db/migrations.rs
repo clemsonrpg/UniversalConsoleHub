@@ -6,7 +6,8 @@ const MIGRATION_0001: &str = include_str!("sql/0001_initial_schema.sql");
 const MIGRATION_0002: &str = include_str!("sql/0002_console_environments.sql");
 const MIGRATION_0003: &str = include_str!("sql/0003_console_profiles_and_runtime.sql");
 const MIGRATION_0004: &str = include_str!("sql/0004_trophy_sets_and_hidden.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+const MIGRATION_0005: &str = include_str!("sql/0005_universal_xbox_live.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 fn run_transactional_migration(
     conn: &mut Connection,
@@ -86,6 +87,11 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, DomainError> {
 
     if current_version < 4 {
         run_transactional_migration(conn, 4, "migration 0004", MIGRATION_0004)?;
+        current_version = 4;
+    }
+
+    if current_version < 5 {
+        run_transactional_migration(conn, 5, "migration 0005", MIGRATION_0005)?;
     }
 
     conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
