@@ -155,8 +155,11 @@ pub struct ParsedTrophyDef {
     pub name: String,
     pub description: String,
     pub category: TrophyCategory,
+    pub points: i64,
     pub is_hidden: bool,
     pub icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub embedded_icon_png: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +179,8 @@ pub struct ParsedTrophySet {
     pub title: String,
     pub detail: String,
     pub icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub embedded_icon_png: Option<Vec<u8>>,
     pub trophies: Vec<ParsedTrophyDef>,
     pub unlocks: Vec<ParsedTrophyUnlock>,
 }

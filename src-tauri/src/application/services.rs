@@ -36,6 +36,7 @@ use super::session_service::SessionService;
 use super::statistics_service::StatisticsService;
 use super::theme_service::ThemePackageService;
 use super::trophy_sync_service::TrophySyncService;
+use super::xbox_live_service::XboxLiveService;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,6 +135,7 @@ pub struct AppServices {
     statistics: StatisticsService,
     backups: BackupService,
     themes: ThemePackageService,
+    xbox_live: XboxLiveService,
     gamepad_monitor: Arc<WindowsGamepadMonitor>,
 }
 
@@ -178,6 +180,8 @@ impl AppServices {
         let statistics = StatisticsService::new(db.clone());
         let backups = BackupService::new(db.clone(), backup_dir.clone());
         let themes = ThemePackageService::new(themes_dir);
+        let xbox_live =
+            XboxLiveService::new(db.clone(), cover_cache_dir.clone(), backup_dir.clone());
         Self {
             repos: SqliteRepositories::new(db),
             adapters,
@@ -193,8 +197,13 @@ impl AppServices {
             statistics,
             backups,
             themes,
+            xbox_live,
             gamepad_monitor,
         }
+    }
+
+    pub fn xbox_live_service(&self) -> &XboxLiveService {
+        &self.xbox_live
     }
 
     pub fn theme_service(&self) -> &ThemePackageService {

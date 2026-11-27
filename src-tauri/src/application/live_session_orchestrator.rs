@@ -33,6 +33,7 @@ use crate::infrastructure::system::windows_gamepad::WindowsGamepadMonitor;
 use super::console_profile_sync_service::ConsoleProfileSyncService;
 use super::session_service::SessionService;
 use super::trophy_sync_service::TrophySyncService;
+use super::xbox_live_service::XboxLiveService;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
@@ -61,6 +62,7 @@ pub trait SessionEventSink: Send + Sync {
     fn on_profile_synced(&self, report: &ConsoleSyncReport);
     fn on_trophies_synced(&self, _report: &TrophySyncReport) {}
     fn on_trophies_unlocked(&self, _unlocked: &[NewlyUnlockedTrophy]) {}
+    fn on_xbox_live_updated(&self) {}
 }
 
 #[derive(Debug, Default, Clone)]
@@ -121,6 +123,10 @@ impl SessionEventSink for TauriSessionEventSink {
         if !unlocked.is_empty() {
             let _ = self.app_handle.emit("trophies:unlocked", unlocked);
         }
+    }
+
+    fn on_xbox_live_updated(&self) {
+        let _ = self.app_handle.emit("xbox-live:updated", true);
     }
 }
 
@@ -237,6 +243,7 @@ pub struct LiveSessionOrchestrator {
     session_service: SessionService,
     profile_sync: ConsoleProfileSyncService,
     trophy_sync: TrophySyncService,
+    xbox_live: XboxLiveService,
     adapters: AdapterRegistry,
     heartbeat_interval: Duration,
     runtime: Arc<Mutex<LiveSessionRuntime>>,
@@ -264,6 +271,11 @@ impl LiveSessionOrchestrator {
         window_hook: Arc<dyn WindowLifecycleHook>,
         event_sink: Arc<dyn SessionEventSink>,
     ) -> Self {
+        let backup_dir = cover_cache_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&cover_cache_dir)
+            .join("backups");
         Self {
             repos: SqliteRepositories::new(db.clone()),
             env_repo: ConsoleEnvRepository::new(db.clone()),
@@ -271,7 +283,8 @@ impl LiveSessionOrchestrator {
             profile_repo: ConsoleProfileRepository::new(db.clone()),
             session_service: SessionService::new(db.clone()),
             profile_sync: ConsoleProfileSyncService::new(db.clone(), cover_cache_dir.clone()),
-            trophy_sync: TrophySyncService::new(db, cover_cache_dir),
+            trophy_sync: TrophySyncService::new(db.clone(), cover_cache_dir.clone()),
+            xbox_live: XboxLiveService::new(db, cover_cache_dir, backup_dir),
             adapters,
             heartbeat_interval,
             runtime: Arc::new(Mutex::new(LiveSessionRuntime {
@@ -850,11 +863,23 @@ impl LiveSessionOrchestrator {
             .map(|f| PathBuf::from(f.file_path))
             .filter(|p| p.is_file());
         let wants_fs = self.wants_fullscreen_promotion(console_slug);
-        let cmd = adapter.build_system_boot_command_with_options(
+        let mut cmd = adapter.build_system_boot_command_with_options(
             &install,
             registered_system_file.as_deref(),
             wants_fs,
         )?;
+        if emu.slug == "xenia-canary" {
+            if let Ok(Some(binding)) = self
+                .xbox_live
+                .prepare_xenia_launch_profile(&install.root_dir)
+            {
+                for arg in binding.cli_args {
+                    if !cmd.args.contains(&arg) {
+                        cmd.args.push(arg);
+                    }
+                }
+            }
+        }
         let boot_title = adapter.system_boot_display_title().to_string();
 
         // Snapshot Xenia log offsets BEFORE spawning so the live shutdown & first-frame watcher
@@ -954,6 +979,15 @@ impl LiveSessionOrchestrator {
             guard.stop_handle = Some(stop_handle);
         }
 
+        if console_slug == "xbox360" {
+            self.xbox_live.on_xbox360_session_started(
+                &LaunchTarget::SystemBoot {
+                    console_slug: console_slug.to_string(),
+                },
+                None,
+            );
+            event_sink.on_xbox_live_updated();
+        }
         event_sink.on_session_started(&snapshot);
         if !xenia_watched_logs.is_empty() {
             self.spawn_xenia_live_log_watcher(
@@ -1083,7 +1117,20 @@ impl LiveSessionOrchestrator {
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
         let wants_fs = self.wants_fullscreen_promotion(console_slug);
-        let cmd = adapter.build_game_boot_command_with_options(&install, target_file, wants_fs)?;
+        let mut cmd =
+            adapter.build_game_boot_command_with_options(&install, target_file, wants_fs)?;
+        if emu.slug == "xenia-canary" {
+            if let Ok(Some(binding)) = self
+                .xbox_live
+                .prepare_xenia_launch_profile(&install.root_dir)
+            {
+                for arg in binding.cli_args {
+                    if !cmd.args.contains(&arg) {
+                        cmd.args.push(arg);
+                    }
+                }
+            }
+        }
 
         let (xenia_watched_logs, wait_for_first_frame) = if emu.slug == "xenia-canary" {
             let layout = XeniaCanaryAdapter::resolve_storage_layout(&install.root_dir);
@@ -1204,6 +1251,17 @@ impl LiveSessionOrchestrator {
             guard.stop_handle = Some(stop_handle);
         }
 
+        if console_slug == "xbox360" {
+            self.xbox_live.on_xbox360_session_started(
+                &LaunchTarget::DirectGameBoot {
+                    console_slug: console_slug.to_string(),
+                    game_id: game_id.to_string(),
+                    game_version_id: Some(selected_version.id.clone()),
+                },
+                Some(game_title),
+            );
+            event_sink.on_xbox_live_updated();
+        }
         event_sink.on_session_started(&snapshot);
         if !xenia_watched_logs.is_empty() {
             self.spawn_xenia_live_log_watcher(
@@ -1414,15 +1472,18 @@ impl LiveSessionOrchestrator {
             );
         }
 
-        // Automatically re-synchronize console profile and (for PS3/RPCS3) local emulator trophies after session end
+        // Automatically re-synchronize console profile, Universal Xbox Live, and local emulator trophies after session end
         let post_sync = self
             .profile_sync
             .sync_console_profile(&console_slug, SyncTrigger::SessionEnded);
-        let post_trophies = if console_slug == "ps3" {
+        let post_trophies = if matches!(console_slug.as_str(), "ps3" | "xbox360") {
             self.trophy_sync.sync_console_trophies(&console_slug).ok()
         } else {
             None
         };
+        if console_slug == "xbox360" {
+            self.xbox_live.on_xbox360_session_exited();
+        }
 
         self.reset_to_idle();
         event_sink.on_session_guide_overlay(false);
@@ -1459,6 +1520,9 @@ impl LiveSessionOrchestrator {
 
         if let Ok(report) = post_sync {
             event_sink.on_profile_synced(&report);
+        }
+        if console_slug == "xbox360" {
+            event_sink.on_xbox_live_updated();
         }
         if let Some(trophy_report) = post_trophies {
             event_sink.on_trophies_synced(&trophy_report);

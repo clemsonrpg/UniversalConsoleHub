@@ -14,6 +14,10 @@ use crate::application::services::{
     RegisterGameRequest, Rpcs3InspectionDto, UpdateProfileRequest,
 };
 use crate::application::trophy_sync_service::TrophyCenterOverviewDto;
+use crate::application::xbox_live_service::{
+    AddXboxFriendRequest, CreateXboxProfileRequest, CreateXboxSessionRequest,
+    RecordManualXboxAchievementRequest, SendXboxMessageRequest, UpdateXboxProfileRequest,
+};
 use crate::domain::console::ConsoleRecord;
 use crate::domain::console_profile::{ConsoleSyncReport, SyncTrigger};
 use crate::domain::emulator::EmulatorRecord;
@@ -27,6 +31,11 @@ use crate::domain::scanner::{ScanProgressEvent, ScanSummaryDto};
 use crate::domain::session::{ActiveSessionSnapshot, StatisticsOverview};
 use crate::domain::theme::InstalledThemePackage;
 use crate::domain::trophy::{AchievementProviderRecord, TrophyRecord, TrophySyncReport};
+use crate::domain::xbox_live::{
+    XboxLiveAchievementRecord, XboxLiveFriendRecord, XboxLiveGroupRecord, XboxLiveMessageRecord,
+    XboxLiveOverviewDto, XboxLiveProfile, XboxLiveProfileBackupReport, XboxLiveSessionRecord,
+    XboxLiveSyncReport, XboxPresenceState, XboxSessionStatus, XboxSubscriptionState,
+};
 use crate::infrastructure::db::console_env_repo::{GameDetailsDto, UpdateGameMetadataInput};
 use crate::infrastructure::db::manager::{BackupInspectionReport, BackupReport, LiveRestoreReport};
 use crate::infrastructure::db::repositories::FirmwareRecordDto;
@@ -554,4 +563,329 @@ pub async fn switch_session_to_system(
         .live_session_orchestrator()
         .switch_session_to_system(&console_slug)
         .await
+}
+
+// ===== Universal Xbox Live Ecosystem Commands =====
+
+#[tauri::command]
+pub fn get_xbox_live_overview(
+    selected_profile_id: Option<String>,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveOverviewDto, DomainError> {
+    let active_session = services.live_session_orchestrator().get_active_session();
+    services
+        .xbox_live_service()
+        .get_overview(selected_profile_id.as_deref(), &active_session)
+}
+
+#[tauri::command]
+pub async fn sync_xbox_live_from_xenia(
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveSyncReport, DomainError> {
+    let svc = services.xbox_live_service().clone();
+    let report = tokio::task::spawn_blocking(move || svc.sync_from_xenia())
+        .await
+        .map_err(|e| DomainError::Process(format!("xbox live sync task failed: {e}")))??;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn create_xbox_live_profile(
+    request: CreateXboxProfileRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services.xbox_live_service().create_profile(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn update_xbox_live_profile(
+    request: UpdateXboxProfileRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services.xbox_live_service().update_profile(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn set_xbox_live_profile_gamerpic(
+    profile_id: String,
+    image_path: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services
+        .xbox_live_service()
+        .set_profile_gamerpic(&profile_id, &image_path)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn set_active_xbox_live_profile(
+    profile_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services
+        .xbox_live_service()
+        .set_active_profile(&profile_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn set_primary_xbox_live_profile(
+    profile_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services
+        .xbox_live_service()
+        .set_primary_profile(&profile_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn delete_xbox_live_profile(
+    profile_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services.xbox_live_service().delete_profile(&profile_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_xbox_live_subscription_state(
+    profile_id: String,
+    state: XboxSubscriptionState,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services
+        .xbox_live_service()
+        .set_subscription_state(&profile_id, state)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn set_xbox_live_presence_state(
+    profile_id: String,
+    state: XboxPresenceState,
+    activity_text: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile =
+        services
+            .xbox_live_service()
+            .set_presence_state(&profile_id, state, &activity_text)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn record_manual_xbox_achievement(
+    request: RecordManualXboxAchievementRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveAchievementRecord, DomainError> {
+    let ach = services
+        .xbox_live_service()
+        .record_manual_achievement(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(ach)
+}
+
+#[tauri::command]
+pub fn add_xbox_live_friend(
+    request: AddXboxFriendRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveFriendRecord, DomainError> {
+    let friend = services.xbox_live_service().add_friend(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(friend)
+}
+
+#[tauri::command]
+pub fn remove_xbox_live_friend(
+    owner_profile_id: String,
+    friend_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services
+        .xbox_live_service()
+        .remove_friend(&owner_profile_id, &friend_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn create_xbox_live_group(
+    owner_profile_id: String,
+    name: String,
+    description: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveGroupRecord, DomainError> {
+    let group =
+        services
+            .xbox_live_service()
+            .create_group(&owner_profile_id, &name, &description)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(group)
+}
+
+#[tauri::command]
+pub fn delete_xbox_live_group(
+    owner_profile_id: String,
+    group_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services
+        .xbox_live_service()
+        .delete_group(&owner_profile_id, &group_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_xbox_live_group_membership(
+    owner_profile_id: String,
+    group_id: String,
+    friend_id: String,
+    is_member: bool,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services.xbox_live_service().set_group_membership(
+        &owner_profile_id,
+        &group_id,
+        &friend_id,
+        is_member,
+    )?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn send_xbox_live_message(
+    request: SendXboxMessageRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveMessageRecord, DomainError> {
+    let msg = services.xbox_live_service().send_message(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(msg)
+}
+
+#[tauri::command]
+pub fn mark_xbox_live_message_read(
+    profile_id: String,
+    message_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services
+        .xbox_live_service()
+        .mark_message_read(&profile_id, &message_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_xbox_live_message(
+    profile_id: String,
+    message_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<(), DomainError> {
+    services
+        .xbox_live_service()
+        .delete_message(&profile_id, &message_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn create_xbox_live_session(
+    request: CreateXboxSessionRequest,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveSessionRecord, DomainError> {
+    let sess = services.xbox_live_service().create_session(request)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn join_xbox_live_session(
+    session_id: String,
+    profile_id: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveSessionRecord, DomainError> {
+    let sess = services
+        .xbox_live_service()
+        .join_session(&session_id, &profile_id)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn update_xbox_live_session_status(
+    session_id: String,
+    status: XboxSessionStatus,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveSessionRecord, DomainError> {
+    let sess = services
+        .xbox_live_service()
+        .update_session_status(&session_id, status)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn backup_xbox_live_profile(
+    profile_id: String,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfileBackupReport, DomainError> {
+    services.xbox_live_service().backup_profile(&profile_id)
+}
+
+#[tauri::command]
+pub fn export_xbox_live_profile_json(
+    profile_id: String,
+    services: State<'_, AppServices>,
+) -> Result<String, DomainError> {
+    services
+        .xbox_live_service()
+        .export_profile_json(&profile_id)
+}
+
+#[tauri::command]
+pub fn import_xbox_live_profile_json(
+    raw_json: String,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<XboxLiveProfile, DomainError> {
+    let profile = services
+        .xbox_live_service()
+        .import_profile_json(&raw_json)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(profile)
 }

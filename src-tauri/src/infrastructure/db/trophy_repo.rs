@@ -65,6 +65,7 @@ pub struct DetailedTrophyRow {
     pub description: String,
     pub icon_path: Option<String>,
     pub category: TrophyCategory,
+    pub points: i64,
     pub rarity_percent: Option<i64>,
     pub origin: TrophyOrigin,
     pub is_hidden: bool,
@@ -97,6 +98,7 @@ pub struct UpsertTrophyDefInput {
     pub description: String,
     pub icon_path: Option<String>,
     pub category: TrophyCategory,
+    pub points: i64,
     pub rarity_percent: Option<i64>,
     pub origin: TrophyOrigin,
     pub is_hidden: bool,
@@ -284,14 +286,15 @@ impl TrophyRepository {
             tx.execute(
                 "INSERT INTO trophies (
                     id, game_id, console_id, provider_id, trophy_set_id, external_trophy_id,
-                    name, description, icon_path, category, rarity_percent, origin, is_hidden, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    name, description, icon_path, category, points, rarity_percent, origin, is_hidden, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(game_id, provider_id, external_trophy_id) DO UPDATE SET
                     trophy_set_id = COALESCE(excluded.trophy_set_id, trophies.trophy_set_id),
                     name = excluded.name,
                     description = excluded.description,
                     icon_path = COALESCE(excluded.icon_path, trophies.icon_path),
                     category = excluded.category,
+                    points = excluded.points,
                     rarity_percent = COALESCE(excluded.rarity_percent, trophies.rarity_percent),
                     is_hidden = excluded.is_hidden",
                 params![
@@ -305,6 +308,7 @@ impl TrophyRepository {
                     input.description.trim(),
                     input.icon_path,
                     input.category.as_str(),
+                    input.points.max(0),
                     input.rarity_percent,
                     input.origin.as_str(),
                     hidden_int,
@@ -317,7 +321,7 @@ impl TrophyRepository {
                 .query_row(
                     "SELECT t.id, t.trophy_set_id, t.game_id, g.title, t.console_id, c.slug,
                             t.provider_id, p.slug, t.external_trophy_id, t.name, t.description,
-                            t.icon_path, t.category, t.rarity_percent, t.origin, t.is_hidden
+                            t.icon_path, t.category, t.points, t.rarity_percent, t.origin, t.is_hidden
                      FROM trophies t
                      JOIN games g ON g.id = t.game_id
                      JOIN consoles c ON c.id = t.console_id
@@ -339,9 +343,10 @@ impl TrophyRepository {
                             r.get::<_, String>(10)?,
                             r.get::<_, Option<String>>(11)?,
                             r.get::<_, String>(12)?,
-                            r.get::<_, Option<i64>>(13)?,
-                            r.get::<_, String>(14)?,
-                            r.get::<_, i64>(15)? != 0,
+                            r.get::<_, i64>(13)?,
+                            r.get::<_, Option<i64>>(14)?,
+                            r.get::<_, String>(15)?,
+                            r.get::<_, i64>(16)? != 0,
                         ))
                     },
                 )
@@ -364,9 +369,10 @@ impl TrophyRepository {
                 description: row.10,
                 icon_path: row.11,
                 category: TrophyCategory::parse(&row.12)?,
-                rarity_percent: row.13,
-                origin: TrophyOrigin::parse(&row.14)?,
-                is_hidden: row.15,
+                points: row.13,
+                rarity_percent: row.14,
+                origin: TrophyOrigin::parse(&row.15)?,
+                is_hidden: row.16,
                 is_unlocked: false,
                 unlocked_at: None,
                 console_local_user_name: None,
@@ -538,7 +544,7 @@ impl TrophyRepository {
                 .prepare(
                     "SELECT t.id, t.trophy_set_id, t.game_id, g.title, t.console_id, c.slug,
                             t.provider_id, p.slug, t.external_trophy_id, t.name, t.description,
-                            t.icon_path, t.category, t.rarity_percent, t.origin, t.is_hidden,
+                            t.icon_path, t.category, t.points, t.rarity_percent, t.origin, t.is_hidden,
                             u.unlocked_at, clu.display_name
                      FROM trophies t
                      JOIN games g ON g.id = t.game_id
@@ -568,11 +574,12 @@ impl TrophyRepository {
                         r.get::<_, String>(10)?,
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, String>(12)?,
-                        r.get::<_, Option<i64>>(13)?,
-                        r.get::<_, String>(14)?,
-                        r.get::<_, i64>(15)? != 0,
-                        r.get::<_, Option<String>>(16)?,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, Option<i64>>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, i64>(16)? != 0,
                         r.get::<_, Option<String>>(17)?,
+                        r.get::<_, Option<String>>(18)?,
                     ))
                 })
                 .map_err(|e| DomainError::Database(e.to_string()))?;
@@ -594,12 +601,13 @@ impl TrophyRepository {
                     description: r.10,
                     icon_path: r.11,
                     category: TrophyCategory::parse(&r.12)?,
-                    rarity_percent: r.13,
-                    origin: TrophyOrigin::parse(&r.14)?,
-                    is_hidden: r.15,
-                    is_unlocked: r.16.is_some(),
-                    unlocked_at: r.16,
-                    console_local_user_name: r.17,
+                    points: r.13,
+                    rarity_percent: r.14,
+                    origin: TrophyOrigin::parse(&r.15)?,
+                    is_hidden: r.16,
+                    is_unlocked: r.17.is_some(),
+                    unlocked_at: r.17,
+                    console_local_user_name: r.18,
                 });
             }
             Ok(out)

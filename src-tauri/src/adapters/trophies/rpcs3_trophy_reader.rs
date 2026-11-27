@@ -159,8 +159,10 @@ pub fn parse_tropconf_sfm(bytes: &[u8]) -> Result<TropConfData, DomainError> {
                 name,
                 description,
                 category,
+                points: 0,
                 is_hidden: hidden,
                 icon_path: None,
+                embedded_icon_png: None,
             });
         }
 
@@ -403,6 +405,7 @@ impl Rpcs3TrophyReader {
             title: conf.title,
             detail: conf.detail,
             icon_path: set_icon,
+            embedded_icon_png: None,
             trophies: conf.trophies,
             unlocks,
         })

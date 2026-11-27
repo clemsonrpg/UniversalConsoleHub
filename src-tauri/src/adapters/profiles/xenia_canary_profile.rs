@@ -458,7 +458,11 @@ impl ConsoleProfileProvider for XeniaCanaryProfileProvider {
             native_game_scan_dirs,
             native_save_count,
             native_trophy_dir_present: gpd_files_detected > 0,
-            trophy_sync_readiness: TrophySyncReadiness::Unavailable,
+            trophy_sync_readiness: if gpd_files_detected > 0 {
+                TrophySyncReadiness::Ready
+            } else {
+                TrophySyncReadiness::Unavailable
+            },
             native_metadata_json: metadata.to_string(),
             diagnostics,
         }

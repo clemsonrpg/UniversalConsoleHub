@@ -65,6 +65,7 @@ pub fn run() {
             // Refresh configured console profiles (Gamertag, STFS Gamerpics, firmware versions)
             // in a background thread on startup without delaying initial UI paint.
             let sync_svc = services.console_profile_sync_service().clone();
+            let xbox_live_svc = services.xbox_live_service().clone();
             let configured_slugs: Vec<String> = services
                 .repos
                 .list_emulators()
@@ -81,6 +82,9 @@ pub fn run() {
                             sync_svc.sync_console_profile(&slug, SyncTrigger::EmulatorConfigured)
                         {
                             let _ = startup_handle.emit("profile:synced", &report);
+                        }
+                        if slug == "xbox360" && xbox_live_svc.sync_from_xenia().is_ok() {
+                            let _ = startup_handle.emit("xbox-live:updated", true);
                         }
                     }
                 });
@@ -147,6 +151,32 @@ pub fn run() {
             ipc::commands::toggle_session_guide_overlay,
             ipc::commands::switch_session_to_game,
             ipc::commands::switch_session_to_system,
+            // Universal Xbox Live commands
+            ipc::commands::get_xbox_live_overview,
+            ipc::commands::sync_xbox_live_from_xenia,
+            ipc::commands::create_xbox_live_profile,
+            ipc::commands::update_xbox_live_profile,
+            ipc::commands::set_xbox_live_profile_gamerpic,
+            ipc::commands::set_active_xbox_live_profile,
+            ipc::commands::set_primary_xbox_live_profile,
+            ipc::commands::delete_xbox_live_profile,
+            ipc::commands::set_xbox_live_subscription_state,
+            ipc::commands::set_xbox_live_presence_state,
+            ipc::commands::record_manual_xbox_achievement,
+            ipc::commands::add_xbox_live_friend,
+            ipc::commands::remove_xbox_live_friend,
+            ipc::commands::create_xbox_live_group,
+            ipc::commands::delete_xbox_live_group,
+            ipc::commands::set_xbox_live_group_membership,
+            ipc::commands::send_xbox_live_message,
+            ipc::commands::mark_xbox_live_message_read,
+            ipc::commands::delete_xbox_live_message,
+            ipc::commands::create_xbox_live_session,
+            ipc::commands::join_xbox_live_session,
+            ipc::commands::update_xbox_live_session_status,
+            ipc::commands::backup_xbox_live_profile,
+            ipc::commands::export_xbox_live_profile_json,
+            ipc::commands::import_xbox_live_profile_json,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

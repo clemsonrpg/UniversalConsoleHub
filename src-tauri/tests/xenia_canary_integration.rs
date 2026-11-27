@@ -363,13 +363,11 @@ fn syncs_xenia_canary_profiles_saves_stfs_covers_honestly_and_preserves_missing_
         .iter()
         .any(|u| u.native_user_key == "E0000000AABBCCDD" && u.display_name == "Spartan 117"));
 
-    // Trophy readiness MUST honestly describe experimental .gpd status (not claim Xbox 360 has no achievements)
-    assert_eq!(overview.trophy_readiness.origin, DataOrigin::Unavailable);
-    assert!(overview.trophy_readiness.value.is_none());
-    let trophy_note = overview.trophy_readiness.notes.as_deref().unwrap_or("");
-    assert!(
-        trophy_note.contains(".gpd") && trophy_note.contains("Fase 5.1"),
-        "unexpected xbox360 trophy note: {trophy_note}"
+    // Trophy readiness MUST reflect native XDBF/GPD reader readiness when .gpd files are present
+    assert_eq!(overview.trophy_readiness.origin, DataOrigin::NativePlatform);
+    assert_eq!(
+        overview.trophy_readiness.value,
+        Some(universal_console_hub_lib::domain::console_profile::TrophySyncReadiness::Ready)
     );
 
     // Embedded STFS PNG cover MUST have been cached safely inside cover_dir

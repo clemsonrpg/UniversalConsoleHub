@@ -8,3 +8,4 @@ pub mod session_service;
 pub mod statistics_service;
 pub mod theme_service;
 pub mod trophy_sync_service;
+pub mod xbox_live_service;

@@ -17,6 +17,9 @@ use crate::domain::emulator::{
     SessionOutcome, SystemBootReadiness, SystemFilesReport,
 };
 use crate::domain::error::DomainError;
+use crate::domain::xbox_live::{
+    validate_xbox_gamertag, validate_xbox_xuid, XeniaNetplayCapabilityReport,
+};
 use crate::infrastructure::system::security::SecurityManager;
 
 pub const XEX2_MAGIC: &[u8; 4] = b"XEX2";
@@ -992,6 +995,347 @@ impl XeniaCanaryAdapter {
             backup_path: backup_path.to_string_lossy().to_string(),
             updated_keys,
         })
+    }
+
+    /// Updates `[Profiles] logged_profile_slot_0_xuid` (and optionally `create_profile_gamertag`)
+    /// in `xenia-*.config.toml`, ALWAYS creating a verified `.bak.<ts>` backup before writing.
+    pub fn set_logged_profile_slot_0(
+        config_path: &Path,
+        xuid: Option<&str>,
+        create_gamertag: Option<&str>,
+    ) -> Result<XeniaConfigApplyReport, DomainError> {
+        let valid_cfg = SecurityManager::validate_existing_file(config_path)?;
+        let is_toml = valid_cfg
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        if !is_toml {
+            return Err(DomainError::Validation(
+                "o arquivo de configuração do Xenia precisa ter extensão .toml".to_string(),
+            ));
+        }
+
+        let validated_xuid = match xuid {
+            Some(raw) if !raw.trim().is_empty() => validate_xbox_xuid(raw)?,
+            _ => String::new(),
+        };
+        let validated_gt = match create_gamertag {
+            Some(raw) if !raw.trim().is_empty() => validate_xbox_gamertag(raw)?,
+            _ => String::new(),
+        };
+
+        let original_content = fs::read_to_string(&valid_cfg).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao ler '{}' para backup de perfil: {e}",
+                valid_cfg.display()
+            ))
+        })?;
+
+        let desired_xuid_quoted = format!("\"{validated_xuid}\"");
+        let desired_gt_quoted = format!("\"{validated_gt}\"");
+
+        // Fast no-op check: avoid unnecessary `.bak` churn if values already match exactly
+        let cur_xuid = Self::parse_toml_string_key(&original_content, "logged_profile_slot_0_xuid")
+            .unwrap_or_default();
+        let cur_gt = Self::parse_toml_string_key(&original_content, "create_profile_gamertag")
+            .unwrap_or_default();
+        let has_slot0_key = original_content
+            .lines()
+            .any(|l| l.trim_start().starts_with("logged_profile_slot_0_xuid"));
+        if has_slot0_key && cur_xuid.eq_ignore_ascii_case(&validated_xuid) && cur_gt == validated_gt
+        {
+            return Ok(XeniaConfigApplyReport {
+                config_path: valid_cfg.to_string_lossy().to_string(),
+                backup_path: String::new(),
+                updated_keys: Vec::new(),
+            });
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let orig_name = valid_cfg
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("xenia-canary.config.toml");
+        let backup_path = valid_cfg
+            .parent()
+            .ok_or_else(|| DomainError::Io("diretório pai do .toml indisponível".to_string()))?
+            .join(format!("{orig_name}.bak.{ts}"));
+
+        fs::write(&backup_path, &original_content).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao criar backup obrigatório '{}': {e}",
+                backup_path.display()
+            ))
+        })?;
+
+        let line_ending = if original_content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut updated_keys = Vec::new();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut found_slot0 = false;
+        let mut found_create_gt = false;
+
+        for line in original_content.lines() {
+            let trimmed = line.trim();
+            let mut replaced_line: Option<String> = None;
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('[') {
+                if let Some((lhs, rhs)) = line.split_once('=') {
+                    let key_name = lhs.trim();
+                    if key_name == "logged_profile_slot_0_xuid" {
+                        found_slot0 = true;
+                        let comment_suffix = rhs
+                            .find('#')
+                            .map(|idx| format!(" {}", &rhs[idx..]))
+                            .unwrap_or_default();
+                        updated_keys.push(format!(
+                            "logged_profile_slot_0_xuid = {desired_xuid_quoted}"
+                        ));
+                        replaced_line = Some(format!(
+                            "logged_profile_slot_0_xuid = {desired_xuid_quoted}{comment_suffix}"
+                        ));
+                    } else if key_name == "create_profile_gamertag" {
+                        found_create_gt = true;
+                        let comment_suffix = rhs
+                            .find('#')
+                            .map(|idx| format!(" {}", &rhs[idx..]))
+                            .unwrap_or_default();
+                        updated_keys.push(format!("create_profile_gamertag = {desired_gt_quoted}"));
+                        replaced_line = Some(format!(
+                            "create_profile_gamertag = {desired_gt_quoted}{comment_suffix}"
+                        ));
+                    }
+                }
+            }
+            out_lines.push(replaced_line.unwrap_or_else(|| line.to_string()));
+        }
+
+        if !found_slot0 || (!validated_gt.is_empty() && !found_create_gt) {
+            if !original_content.contains("[Profiles]") {
+                out_lines.push(String::new());
+                out_lines.push("[Profiles]".to_string());
+            }
+            if !found_slot0 {
+                out_lines.push(format!(
+                    "logged_profile_slot_0_xuid = {desired_xuid_quoted}"
+                ));
+                updated_keys.push(format!(
+                    "logged_profile_slot_0_xuid = {desired_xuid_quoted}"
+                ));
+            }
+            if !validated_gt.is_empty() && !found_create_gt {
+                out_lines.push(format!("create_profile_gamertag = {desired_gt_quoted}"));
+                updated_keys.push(format!("create_profile_gamertag = {desired_gt_quoted}"));
+            }
+        }
+
+        let mut rebuilt = out_lines.join(line_ending);
+        if original_content.ends_with('\n') {
+            rebuilt.push_str(line_ending);
+        }
+        fs::write(&valid_cfg, rebuilt).map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao gravar configuração de perfil '{}': {e}",
+                valid_cfg.display()
+            ))
+        })?;
+
+        Ok(XeniaConfigApplyReport {
+            config_path: valid_cfg.to_string_lossy().to_string(),
+            backup_path: backup_path.to_string_lossy().to_string(),
+            updated_keys,
+        })
+    }
+
+    /// Honestly detects Xenia Canary Netplay (`api_address` / System Link), Guide LLE (`xam.xex` /
+    /// `hud.xex`), Avatar Asset Pack (`FFFE07DF00000002`), and configured slot-0 XUID read-only.
+    pub fn detect_netplay_and_avatar_capabilities(
+        root_dir: Option<&Path>,
+        exe_path: Option<&Path>,
+    ) -> XeniaNetplayCapabilityReport {
+        let Some(root) = root_dir.filter(|p| p.is_dir()) else {
+            return XeniaNetplayCapabilityReport {
+                xenia_configured: false,
+                build_variant: "Não configurado".to_string(),
+                config_path: None,
+                supports_netplay_api: false,
+                api_address: None,
+                upnp_enabled: None,
+                supports_system_link_lan: false,
+                supports_native_guide_lle: false,
+                avatar_asset_pack_detected: false,
+                avatar_asset_pack_path: None,
+                configured_slot_0_xuid: None,
+                notes: vec![
+                    "Xenia Canary ainda não configurado. O Universal Xbox Live continua funcionando offline para gerenciar perfis, conquistas locais, amigos e mensagens.".to_string(),
+                ],
+            };
+        };
+
+        let layout = Self::resolve_storage_layout(root);
+        let raw_toml = layout
+            .config_path
+            .as_deref()
+            .and_then(|p| Self::read_bounded_utf8(p, MAX_CONFIG_PROBE_BYTES));
+
+        let is_guide_lle = Self::is_guide_lle_installation(root, raw_toml.as_deref());
+        let has_api_address_key = raw_toml.as_deref().is_some_and(|raw| {
+            raw.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with('#') && t.starts_with("api_address")
+            })
+        });
+        let api_address = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_string_key(r, "api_address"));
+        let upnp_enabled = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_bool_key(r, "upnp"));
+        let has_network_guid_key = raw_toml.as_deref().is_some_and(|raw| {
+            raw.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with('#') && t.starts_with("network_guid")
+            })
+        });
+        let configured_slot_0_xuid = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_string_key(r, "logged_profile_slot_0_xuid"))
+            .map(|s| s.to_ascii_uppercase());
+
+        let exe_lower = exe_path
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let build_variant = if is_guide_lle {
+            "Xenia Guide LLE".to_string()
+        } else if has_api_address_key {
+            "Xenia Canary Netplay".to_string()
+        } else if exe_lower.contains("edge") {
+            "Xenia Edge".to_string()
+        } else {
+            "Xenia Canary".to_string()
+        };
+
+        let mut avatar_candidates: Vec<PathBuf> = Vec::new();
+        if let Some(aux) = raw_toml
+            .as_deref()
+            .and_then(|r| Self::parse_toml_string_key(r, "kernel_system_aux_path"))
+        {
+            avatar_candidates.push(Self::resolve_config_relative_path(
+                &layout.storage_root,
+                &aux,
+            ));
+        }
+        if let Some(sys_dir) = Self::find_imported_system_dir(&layout.storage_root, root, None) {
+            avatar_candidates.push(sys_dir.join("_packages").join("FFFE07DF00000002"));
+        }
+        avatar_candidates.push(
+            layout
+                .storage_root
+                .join("systems")
+                .join("17559")
+                .join("_packages")
+                .join("FFFE07DF00000002"),
+        );
+
+        let avatar_pack_path = avatar_candidates.into_iter().find(|dir| {
+            dir.join("AvatarAssetPack.toc").is_file()
+                || dir.join("AvatarAssetPackLegacyV1.toc").is_file()
+        });
+        let avatar_asset_pack_detected = avatar_pack_path.is_some();
+
+        let mut notes = Vec::new();
+        if is_guide_lle {
+            notes.push(
+                "Xenia Guide LLE detectado: Dashboard Metro/NXE e Xbox Guide (hud.xex) executam nativamente com perfis do slot 0 e arquivos .gpd.".to_string(),
+            );
+        }
+        if has_api_address_key {
+            notes.push(format!(
+                "Fork Xenia Canary Netplay detectado (api_address = '{}'). Sessões System Link / XOnline Netplay compatíveis.",
+                api_address.as_deref().unwrap_or("não definido")
+            ));
+        } else {
+            notes.push(
+                "O executável atual não expõe a cvar `api_address` do fork Xenia Canary Netplay. Partidas em grupo local (Hub Party) funcionam localmente; System Link/Netplay em rede requer um build Xenia Canary Netplay.".to_string(),
+            );
+        }
+        if avatar_asset_pack_detected {
+            notes.push(
+                "Pacote legal de Avatares (AvatarAssetPack.toc) detectado no armazenamento local: a personalização 3D autêntica roda diretamente dentro da Dashboard Xbox 360.".to_string(),
+            );
+        } else {
+            notes.push(
+                "Pacote de Avatares 3D (FFFE07DF00000002) não detectado; utilize Gamerpics e Cartão de Jogador personalizados no Hub.".to_string(),
+            );
+        }
+
+        XeniaNetplayCapabilityReport {
+            xenia_configured: true,
+            build_variant,
+            config_path: layout.config_path.map(|p| p.to_string_lossy().to_string()),
+            supports_netplay_api: has_api_address_key,
+            api_address,
+            upnp_enabled,
+            supports_system_link_lan: has_api_address_key || has_network_guid_key,
+            supports_native_guide_lle: is_guide_lle,
+            avatar_asset_pack_detected,
+            avatar_asset_pack_path: avatar_pack_path.map(|p| p.to_string_lossy().to_string()),
+            configured_slot_0_xuid,
+            notes,
+        }
+    }
+
+    /// Counts real save slots on disk belonging strictly to a specific Xbox 360 XUID.
+    pub fn count_profile_saves_on_disk(root_dir: &Path, xuid: &str) -> i64 {
+        let layout = Self::resolve_storage_layout(root_dir);
+        let mut roots = Vec::new();
+        if let Some(hdd) = layout.virtual_hdd_content_dir {
+            if hdd.is_dir() {
+                roots.push(hdd);
+            }
+        }
+        if layout.content_dir.is_dir() && !roots.iter().any(|p| p == &layout.content_dir) {
+            roots.push(layout.content_dir);
+        }
+        let mut count = 0i64;
+        for content_root in roots {
+            let xuid_dir = content_root.join(xuid);
+            let Ok(entries) = fs::read_dir(&xuid_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.len() != 8
+                    || !name.chars().all(|c| c.is_ascii_hexdigit())
+                    || name.eq_ignore_ascii_case("FFFE07D1")
+                {
+                    continue;
+                }
+                let save_dir = entry.path().join("00000001");
+                if let Ok(saves) = fs::read_dir(&save_dir) {
+                    count += saves
+                        .flatten()
+                        .filter(|s| s.file_type().is_ok_and(|t| !t.is_symlink()))
+                        .count() as i64;
+                }
+            }
+        }
+        count
     }
 
     fn resolve_config_relative_path(base_dir: &Path, raw: &str) -> PathBuf {

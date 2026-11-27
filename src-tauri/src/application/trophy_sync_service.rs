@@ -140,8 +140,9 @@ impl TrophySyncService {
         let mut affected_game_ids = Vec::new();
 
         for set in batch.sets {
-            let cached_set_icon = self.cache_optional_icon(
+            let cached_set_icon = self.cache_optional_icon_or_bytes(
                 set.icon_path.as_deref(),
+                set.embedded_icon_png.as_deref(),
                 &mut icons_cached,
                 &mut diagnostics,
             );
@@ -171,8 +172,9 @@ impl TrophySyncService {
 
             let mut trophy_by_ext_id: BTreeMap<String, DetailedTrophyRow> = BTreeMap::new();
             for def in &set.trophies {
-                let cached_icon = self.cache_optional_icon(
+                let cached_icon = self.cache_optional_icon_or_bytes(
                     def.icon_path.as_deref(),
+                    def.embedded_icon_png.as_deref(),
                     &mut icons_cached,
                     &mut diagnostics,
                 );
@@ -188,7 +190,8 @@ impl TrophySyncService {
                             description: def.description.clone(),
                             icon_path: cached_icon,
                             category: def.category,
-                            rarity_percent: None, // Offline RPCS3 trophies NEVER invent global rarity
+                            points: def.points,
+                            rarity_percent: None, // Offline emulator trophies NEVER invent global rarity
                             origin: TrophyOrigin::Emulator,
                             is_hidden: def.is_hidden,
                         })?;
@@ -437,32 +440,47 @@ impl TrophySyncService {
         Ok(None)
     }
 
-    fn cache_optional_icon(
+    fn cache_optional_icon_or_bytes(
         &self,
         icon_path: Option<&Path>,
+        embedded_png: Option<&[u8]>,
         icons_cached: &mut usize,
         diagnostics: &mut Vec<String>,
     ) -> Option<String> {
-        let src = icon_path?;
-        match CoverCache::import_local_image(src, &self.cover_cache_dir) {
-            Ok(cached) => {
-                *icons_cached += 1;
-                Some(cached.to_string_lossy().to_string())
-            }
-            Err(err) => {
-                diagnostics.push(format!(
-                    "Ícone de troféu ignorado ('{}'): {err}",
-                    src.display()
-                ));
-                None
-            }
+        if let Some(src) = icon_path {
+            return match CoverCache::import_local_image(src, &self.cover_cache_dir) {
+                Ok(cached) => {
+                    *icons_cached += 1;
+                    Some(cached.to_string_lossy().to_string())
+                }
+                Err(err) => {
+                    diagnostics.push(format!(
+                        "Ícone de troféu ignorado ('{}'): {err}",
+                        src.display()
+                    ));
+                    None
+                }
+            };
         }
+        if let Some(bytes) = embedded_png {
+            return match CoverCache::import_image_bytes(bytes, &self.cover_cache_dir) {
+                Ok(cached) => {
+                    *icons_cached += 1;
+                    Some(cached.to_string_lossy().to_string())
+                }
+                Err(err) => {
+                    diagnostics.push(format!("Ícone PNG embutido de conquista ignorado: {err}"));
+                    None
+                }
+            };
+        }
+        None
     }
 
     fn resolve_or_create_game_for_trophy_set(
         &self,
         console_id: &str,
-        _console_slug: &str,
+        console_slug: &str,
         set: &ParsedTrophySet,
         cached_icon_path: Option<&str>,
     ) -> Result<String, DomainError> {
@@ -535,13 +553,18 @@ impl TrophySyncService {
                 .optional()
                 .map_err(|e| DomainError::Database(e.to_string()))?;
 
+            let metadata_source = if console_slug == "xbox360" {
+                "xenia_gpd_set"
+            } else {
+                "rpcs3_trophy_set"
+            };
             let new_game_id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO games (
                     id, console_id, canonical_key, title, description, cover_path,
                     metadata_source, install_state, associated_emulator_id,
                     completion_percent, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'rpcs3_trophy_set', 'missing_files', ?7, 0, ?8, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'missing_files', ?8, 0, ?9, ?9)",
                 params![
                     new_game_id,
                     console_id,
@@ -549,11 +572,14 @@ impl TrophySyncService {
                     trimmed_title,
                     set.detail.trim(),
                     cached_icon_path,
+                    metadata_source,
                     default_emu_id,
                     now,
                 ],
             )
-            .map_err(|e| DomainError::Database(format!("insert game from trophy set failed: {e}")))?;
+            .map_err(|e| {
+                DomainError::Database(format!("insert game from trophy set failed: {e}"))
+            })?;
 
             tx.commit()
                 .map_err(|e| DomainError::Database(e.to_string()))?;
