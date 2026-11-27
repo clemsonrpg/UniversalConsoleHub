@@ -25,14 +25,19 @@ import type {
   GameRecord,
   HubBootstrapDto,
   InstalledThemePackage,
+  IssuedXboxAuthTokenDto,
   LiveRestoreReport,
+  MarketplaceItemRecord,
   NewlyUnlockedTrophy,
   PlayerProfile,
   RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
   RegisterGameRequest,
+  RegisterMarketplaceItemRequest,
   Rpcs3InspectionDto,
   RuntimeVerificationRecord,
+  SaveXboxAvatarRequest,
+  SaveXboxPrivacyRequest,
   ScanProgressEvent,
   ScanSummaryDto,
   SendXboxMessageRequest,
@@ -45,6 +50,11 @@ import type {
   UpdateProfileRequest,
   UpdateXboxProfileRequest,
   Xbox360DashboardDiagnostics,
+  XboxAchievementComparisonDto,
+  XboxAvatarProfileRecord,
+  XboxConnectedEcosystemDto,
+  XboxDownloadRecord,
+  XboxFriendRequestRecord,
   XboxLiveAchievementRecord,
   XboxLiveFriendRecord,
   XboxLiveGroupRecord,
@@ -54,7 +64,9 @@ import type {
   XboxLiveProfileBackupReport,
   XboxLiveSessionRecord,
   XboxLiveSyncReport,
+  XboxNetworkStatusDto,
   XboxPresenceState,
+  XboxProfilePrivacyRecord,
   XboxSessionStatus,
   XboxSubscriptionState,
   XeniaConfigApplyReport,
@@ -502,6 +514,131 @@ export class HubApiClient {
 
   importXboxLiveProfileJson(rawJson: string): Promise<XboxLiveProfile> {
     return this.transport.invoke('import_xbox_live_profile_json', { rawJson });
+  }
+
+  // ===== Universal Xbox 360 Connected Ecosystem IPC =====
+
+  getXboxConnectedEcosystem(
+    selectedProfileId?: string | null,
+    runLiveProbe = false
+  ): Promise<XboxConnectedEcosystemDto> {
+    return this.transport.invoke('get_xbox_connected_ecosystem', {
+      selectedProfileId: selectedProfileId ?? null,
+      runLiveProbe,
+    });
+  }
+
+  probeXboxNetworkStatus(): Promise<XboxNetworkStatusDto> {
+    return this.transport.invoke('probe_xbox_network_status');
+  }
+
+  issueXboxAuthToken(
+    profileId: string,
+    deviceLabel: string,
+    ttlDays?: number
+  ): Promise<IssuedXboxAuthTokenDto> {
+    return this.transport.invoke('issue_xbox_auth_token', {
+      profileId,
+      deviceLabel,
+      ttlDays: ttlDays ?? null,
+    });
+  }
+
+  revokeXboxAuthToken(sessionId: string): Promise<boolean> {
+    return this.transport.invoke('revoke_xbox_auth_token', { sessionId });
+  }
+
+  saveXboxAvatarProfile(request: SaveXboxAvatarRequest): Promise<XboxAvatarProfileRecord> {
+    return this.transport.invoke('save_xbox_avatar_profile', { request });
+  }
+
+  launchXbox360AvatarEditor(): Promise<ActiveSessionSnapshot> {
+    return this.transport.invoke('launch_xbox360_avatar_editor');
+  }
+
+  updateXboxProfilePrivacy(request: SaveXboxPrivacyRequest): Promise<XboxProfilePrivacyRecord> {
+    return this.transport.invoke('update_xbox_profile_privacy', { request });
+  }
+
+  toggleXboxFavoriteTitle(
+    profileId: string,
+    titleIdHex: string,
+    gameId: string | null,
+    titleName: string
+  ): Promise<boolean> {
+    return this.transport.invoke('toggle_xbox_favorite_title', {
+      profileId,
+      titleIdHex,
+      gameId,
+      titleName,
+    });
+  }
+
+  sendXboxFriendRequest(
+    senderProfileId: string,
+    recipientProfileId: string,
+    message: string
+  ): Promise<XboxFriendRequestRecord> {
+    return this.transport.invoke('send_xbox_friend_request', {
+      senderProfileId,
+      recipientProfileId,
+      message,
+    });
+  }
+
+  respondXboxFriendRequest(
+    requestId: string,
+    actorProfileId: string,
+    action: 'accept' | 'decline' | 'cancel'
+  ): Promise<XboxFriendRequestRecord> {
+    return this.transport.invoke('respond_xbox_friend_request', {
+      requestId,
+      actorProfileId,
+      action,
+    });
+  }
+
+  compareXboxAchievements(
+    profileAId: string,
+    profileBId: string
+  ): Promise<XboxAchievementComparisonDto> {
+    return this.transport.invoke('compare_xbox_achievements', { profileAId, profileBId });
+  }
+
+  registerMarketplaceItem(
+    request: RegisterMarketplaceItemRequest
+  ): Promise<MarketplaceItemRecord> {
+    return this.transport.invoke('register_marketplace_item', { request });
+  }
+
+  acquireMarketplaceItem(
+    profileId: string,
+    marketplaceItemId: string
+  ): Promise<MarketplaceItemRecord> {
+    return this.transport.invoke('acquire_marketplace_item', { profileId, marketplaceItemId });
+  }
+
+  startMarketplaceDownload(
+    profileId: string,
+    marketplaceItemId: string
+  ): Promise<XboxDownloadRecord> {
+    return this.transport.invoke('start_marketplace_download', { profileId, marketplaceItemId });
+  }
+
+  pauseMarketplaceDownload(downloadId: string): Promise<XboxDownloadRecord> {
+    return this.transport.invoke('pause_marketplace_download', { downloadId });
+  }
+
+  resumeMarketplaceDownload(downloadId: string): Promise<XboxDownloadRecord> {
+    return this.transport.invoke('resume_marketplace_download', { downloadId });
+  }
+
+  cancelMarketplaceDownload(downloadId: string): Promise<XboxDownloadRecord> {
+    return this.transport.invoke('cancel_marketplace_download', { downloadId });
+  }
+
+  installMarketplaceDownload(downloadId: string): Promise<XboxDownloadRecord> {
+    return this.transport.invoke('install_marketplace_download', { downloadId });
   }
 }
 

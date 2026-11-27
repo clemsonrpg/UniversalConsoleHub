@@ -644,3 +644,15 @@
   height: 100%;
   background: #52b043;
 }
+
+.avatarStageSvg {
+  width: 220px;
+  height: 296px;
+  display: block;
+}
+
+.avatarBustSvg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}

@@ -1144,3 +1144,282 @@ export interface CreateXboxSessionRequest {
   endpointHint?: string | null;
   notes?: string | null;
 }
+
+// ===== Universal Xbox 360 Connected Ecosystem Contracts =====
+
+export type ConnectedFeatureStatus =
+  | 'native_xenia'
+  | 'hub_integration'
+  | 'app_only'
+  | 'simulated_local'
+  | 'blocked_by_xenia'
+  | 'planned_not_implemented';
+
+export type NetworkLayerKind = 'host_internet' | 'xenia_process' | 'hub_local_api' | 'peer_lan';
+
+export interface NetworkLayerProbe {
+  layer: NetworkLayerKind;
+  title: string;
+  connected: boolean;
+  statusLabel: string;
+  endpoint: string | null;
+  latencyMs: number | null;
+  detail: string;
+}
+
+export interface XboxNetworkLogEntry {
+  id: string;
+  timestamp: string;
+  layer: NetworkLayerKind;
+  method: string;
+  endpoint: string;
+  statusCode: number | null;
+  latencyMs: number | null;
+  outcome: string;
+  detail: string;
+}
+
+export interface XboxNetworkStatusDto {
+  checkedAt: string;
+  localApiBaseUrl: string | null;
+  localApiRunning: boolean;
+  hostInternet: NetworkLayerProbe;
+  xeniaProcess: NetworkLayerProbe;
+  hubLocalApi: NetworkLayerProbe;
+  peerLan: NetworkLayerProbe;
+  recentLogs: XboxNetworkLogEntry[];
+}
+
+export interface XboxAuthSessionRecord {
+  id: string;
+  profileId: string;
+  tokenPrefix: string;
+  deviceLabel: string;
+  isRevoked: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string;
+}
+
+export interface IssuedXboxAuthTokenDto {
+  session: XboxAuthSessionRecord;
+  bearerToken: string;
+}
+
+export interface XboxAvatarProfileRecord {
+  profileId: string;
+  bodyType: string;
+  skinTone: string;
+  hairStyle: string;
+  hairColor: string;
+  eyeStyle: string;
+  eyeColor: string;
+  facialHair: string;
+  outfitStyle: string;
+  outfitColor: string;
+  bottomStyle: string;
+  bottomColor: string;
+  accessory: string;
+  accessoryColor: string;
+  expression: string;
+  backdropTheme: string;
+  unlockedItems: string[];
+  nativeAvatarPackDetected: boolean;
+  nativeAvatarEditorPath: string | null;
+  updatedAt: string;
+}
+
+export interface SaveXboxAvatarRequest {
+  profileId: string;
+  bodyType: string;
+  skinTone: string;
+  hairStyle: string;
+  hairColor: string;
+  eyeStyle: string;
+  eyeColor: string;
+  facialHair: string;
+  outfitStyle: string;
+  outfitColor: string;
+  bottomStyle: string;
+  bottomColor: string;
+  accessory: string;
+  accessoryColor: string;
+  expression: string;
+  backdropTheme: string;
+}
+
+export interface XboxFriendRequestRecord {
+  id: string;
+  senderProfileId: string;
+  senderGamertag: string;
+  senderXuid: string;
+  recipientProfileId: string;
+  recipientGamertag: string;
+  recipientXuid: string;
+  message: string;
+  status: string;
+  createdAt: string;
+  respondedAt: string | null;
+}
+
+export interface XboxProfilePrivacyRecord {
+  profileId: string;
+  onlineStatusVisibility: string;
+  friendsListVisibility: string;
+  achievementsVisibility: string;
+  allowMessagesFrom: string;
+  allowSessionInvites: boolean;
+  networkMode: string;
+  preferredEndpoint: string;
+  updatedAt: string;
+}
+
+export interface SaveXboxPrivacyRequest {
+  profileId: string;
+  onlineStatusVisibility: string;
+  friendsListVisibility: string;
+  achievementsVisibility: string;
+  allowMessagesFrom: string;
+  allowSessionInvites: boolean;
+  networkMode: string;
+  preferredEndpoint: string;
+}
+
+export interface XboxProfileFavoriteTitle {
+  profileId: string;
+  titleIdHex: string;
+  gameId: string | null;
+  titleName: string;
+  addedAt: string;
+}
+
+export interface XboxAchievementComparisonEntry {
+  titleIdHex: string;
+  titleName: string;
+  achievementId: number;
+  name: string;
+  gamerscore: number;
+  origin: string;
+  profileAUnlocked: boolean;
+  profileAUnlockedAt: string | null;
+  profileBUnlocked: boolean;
+  profileBUnlockedAt: string | null;
+}
+
+export interface XboxAchievementComparisonDto {
+  profileAId: string;
+  profileAGamertag: string;
+  profileAGamerscore: number;
+  profileBId: string;
+  profileBGamertag: string;
+  profileBGamerscore: number;
+  sharedTitlesCount: number;
+  entries: XboxAchievementComparisonEntry[];
+}
+
+export type MarketplaceContentType =
+  | 'game'
+  | 'dlc'
+  | 'title_update'
+  | 'avatar_item'
+  | 'theme'
+  | 'addon'
+  | 'system_content';
+
+export type DownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'installed'
+  | 'failed'
+  | 'cancelled';
+
+export interface MarketplaceItemRecord {
+  id: string;
+  slug: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  publisher: string;
+  contentType: MarketplaceContentType;
+  category: string;
+  titleIdHex: string | null;
+  version: string;
+  priceLabel: string;
+  isFree: boolean;
+  fileSizeBytes: number;
+  sha256Expected: string;
+  downloadUrl: string;
+  coverPath: string | null;
+  screenshots: string[];
+  xeniaCompatibilityNote: string;
+  installTargetKind: string;
+  sourceOrigin: string;
+  payloadMetadataJson: string;
+  ownedByActiveProfile: boolean;
+  installedVersion: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RegisterMarketplaceItemRequest {
+  slug: string;
+  title: string;
+  subtitle?: string | null;
+  description?: string | null;
+  publisher?: string | null;
+  contentType: MarketplaceContentType;
+  category?: string | null;
+  titleIdHex?: string | null;
+  version?: string | null;
+  sha256Expected?: string | null;
+  downloadUrl: string;
+  xeniaCompatibilityNote?: string | null;
+  installTargetKind: string;
+}
+
+export interface XboxDownloadRecord {
+  id: string;
+  profileId: string;
+  marketplaceItemId: string;
+  title: string;
+  contentType: MarketplaceContentType;
+  sourceUrl: string;
+  localTempPath: string;
+  installedPath: string | null;
+  backupPath: string | null;
+  status: DownloadStatus;
+  bytesDownloaded: number;
+  totalBytes: number;
+  progressPercent: number;
+  expectedSha256: string;
+  actualSha256: string | null;
+  integrityVerified: boolean;
+  errorMessage: string | null;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface ConnectedFeatureMatrixItem {
+  key: string;
+  title: string;
+  status: ConnectedFeatureStatus;
+  statusLabel: string;
+  detail: string;
+}
+
+export interface XboxConnectedEcosystemDto {
+  profileId: string | null;
+  network: XboxNetworkStatusDto;
+  authSessions: XboxAuthSessionRecord[];
+  avatar: XboxAvatarProfileRecord | null;
+  privacy: XboxProfilePrivacyRecord | null;
+  favoriteTitles: XboxProfileFavoriteTitle[];
+  friendRequests: XboxFriendRequestRecord[];
+  marketplaceItems: MarketplaceItemRecord[];
+  downloads: XboxDownloadRecord[];
+  featureMatrix: ConnectedFeatureMatrixItem[];
+}

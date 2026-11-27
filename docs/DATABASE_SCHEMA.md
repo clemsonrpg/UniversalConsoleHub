@@ -269,6 +269,22 @@ CREATE INDEX IF NOT EXISTS idx_trophies_set ON trophies(trophy_set_id) WHERE tro
 
 ---
 
+## Schema Definitivo — Migrations `0005` & `0006` (`user_version = 6`, 42 Tabelas `STRICT`)
+
+- **Migration `0005_universal_xbox_live.sql` (`v4 → v5`, 25 → 33 tabelas `STRICT`)**: adiciona coluna `points` em `trophies`, cria as 8 tabelas do **Universal Xbox Live** (`xbox_live_profiles` #26, `xbox_live_profile_titles` #27, `xbox_live_profile_achievements` #28 com trigger de imutabilidade em `origin`, `xbox_live_friends` #29, `xbox_live_groups` #30, `xbox_live_group_members` #31, `xbox_live_messages` #32, `xbox_live_sessions` #33).
+- **Migration `0006_xbox_connected_ecosystem.sql` (`v5 → v6`, 33 → 42 tabelas `STRICT`)**: estritamente aditiva, cria as 9 tabelas do **Universal Xbox 360 Connected Ecosystem**:
+  - `#34 xbox_live_auth_sessions` — Sessões autenticadas próprias do Hub (apenas `token_hash` SHA-256 persistido; zero credenciais Microsoft).
+  - `#35 xbox_live_avatar_profiles` — Configuração completa de Avatar por perfil + `unlocked_items_json`.
+  - `#36 xbox_live_friend_requests` — Pedidos de amizade (`pending`/`accepted`/`declined`/`cancelled`); aceitação insere amizade mútua transacional em `xbox_live_friends`.
+  - `#37 xbox_live_profile_privacy` — Preferências de privacidade e modo de rede por perfil (`connected_hub`/`offline_only`/`lan_bridge`).
+  - `#38 xbox_live_profile_favorites` — Jogos favoritos Xbox 360 por perfil.
+  - `#39 xbox_live_marketplace_items` — Catálogo Marketplace estritamente legal/autorizado nas 7 categorias (`game`, `dlc`, `title_update`, `avatar_item`, `theme`, `addon`, `system_content`).
+  - `#40 xbox_live_profile_entitlements` — Biblioteca de itens adquiridos/instalados por perfil.
+  - `#41 xbox_live_downloads` — Fila e histórico de downloads resumíveis (bytes, status, `expected_sha256`, `actual_sha256`, `integrity_verified`, `installed_path`, `backup_path`).
+  - `#42 xbox_live_network_logs` — Log auditável (limitado às 200 entradas mais recentes) das 4 camadas de conectividade e tráfego HTTP local.
+
+---
+
 ## Protocolo Seguro de Backup e Restauração no Windows
 - **Criação:** `VACUUM INTO ?1` (consistente em modo WAL com conexões abertas) seguido de validação read-only `PRAGMA quick_check` e `PRAGMA foreign_key_check`.
 - **Inspeção Pré-Restauração (`inspect_backup`):** Abre o backup em modo somente leitura, executa `PRAGMA quick_check`, `PRAGMA foreign_key_check`, confirma `1 <= user_version <= LATEST_SCHEMA_VERSION` e coleta contagem de perfis/jogos para confirmação explícita na UI.

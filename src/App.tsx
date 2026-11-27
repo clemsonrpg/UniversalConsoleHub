@@ -44,6 +44,9 @@ import type {
   NewlyUnlockedTrophy,
   RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
+  RegisterMarketplaceItemRequest,
+  SaveXboxAvatarRequest,
+  SaveXboxPrivacyRequest,
   ScanProgressEvent,
   SendXboxMessageRequest,
   StatisticsOverview,
@@ -52,6 +55,7 @@ import type {
   UpdateProfileRequest,
   UpdateXboxProfileRequest,
   Xbox360DashboardDiagnostics,
+  XboxConnectedEcosystemDto,
   XboxLiveOverviewDto,
   XboxPresenceState,
   XboxSessionStatus,
@@ -104,6 +108,8 @@ export function App() {
   const [xbox360Diagnostics, setXbox360Diagnostics] =
     useState<Xbox360DashboardDiagnostics | null>(null);
   const [xboxLiveOverview, setXboxLiveOverview] = useState<XboxLiveOverviewDto | null>(null);
+  const [xboxConnectedEcosystem, setXboxConnectedEcosystem] =
+    useState<XboxConnectedEcosystemDto | null>(null);
   const [selectedXboxLiveProfileId, setSelectedXboxLiveProfileId] = useState<string | null>(null);
   const [sessionDiagnosticBanner, setSessionDiagnosticBanner] = useState<{
     consoleSlug: string;
@@ -195,8 +201,14 @@ export function App() {
       const targetId =
         overrideProfileId !== undefined ? overrideProfileId : selectedXboxLiveProfileId;
       try {
-        const dto = await clientResolution.client.getXboxLiveOverview(targetId);
+        const [dto, connected] = await Promise.all([
+          clientResolution.client.getXboxLiveOverview(targetId),
+          clientResolution.client.getXboxConnectedEcosystem(targetId, false).catch(() => null),
+        ]);
         setXboxLiveOverview(dto);
+        if (connected) {
+          setXboxConnectedEcosystem(connected);
+        }
         if (overrideProfileId !== undefined) {
           setSelectedXboxLiveProfileId(overrideProfileId);
         }
@@ -853,6 +865,7 @@ export function App() {
         consoleTrophyOverview={consoleTrophyOverview}
         xbox360Diagnostics={xbox360Diagnostics}
         xboxLiveOverview={xboxLiveOverview}
+        xboxConnectedEcosystem={xboxConnectedEcosystem}
         onRefreshXboxLiveOverview={refreshXboxLiveOverview}
         activeSessionConsoleProfile={activeSessionConsoleProfile}
         sessionGuideOverlayOpen={sessionGuideOverlayOpen}
@@ -928,6 +941,7 @@ interface AppThemedWorkspaceProps {
   consoleTrophyOverview: TrophyCenterOverviewDto | null;
   xbox360Diagnostics: Xbox360DashboardDiagnostics | null;
   xboxLiveOverview: XboxLiveOverviewDto | null;
+  xboxConnectedEcosystem: XboxConnectedEcosystemDto | null;
   onRefreshXboxLiveOverview: (selectedProfileId?: string | null) => Promise<void>;
   activeSessionConsoleProfile: ConsoleProfileOverviewDto | null;
   sessionGuideOverlayOpen: boolean;
@@ -1006,6 +1020,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
     consoleTrophyOverview,
     xbox360Diagnostics,
     xboxLiveOverview,
+    xboxConnectedEcosystem,
     onRefreshXboxLiveOverview,
     activeSessionConsoleProfile,
     sessionGuideOverlayOpen,
@@ -1301,6 +1316,7 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
         {!selectedGameDetails && section === 'xbox_live' ? (
           <UniversalXboxLivePage
             overview={xboxLiveOverview}
+            connected={xboxConnectedEcosystem}
             activeSession={activeSession}
             canLaunchXbox360={systemBootReadySlugs.has('xbox360')}
             onRefresh={onRefreshXboxLiveOverview}
@@ -1395,6 +1411,79 @@ function AppThemedWorkspace(props: AppThemedWorkspaceProps) {
             onImportProfileJson={async (rawJson) => {
               const imported = await client.importXboxLiveProfileJson(rawJson);
               await onRefreshXboxLiveOverview(imported.id);
+            }}
+            onProbeNetwork={async () => {
+              await client.probeXboxNetworkStatus();
+              await onRefreshXboxLiveOverview();
+            }}
+            onIssueAuthToken={async (profileId, deviceLabel) => {
+              const issued = await client.issueXboxAuthToken(profileId, deviceLabel);
+              await onRefreshXboxLiveOverview();
+              return issued;
+            }}
+            onRevokeAuthToken={async (sessionId) => {
+              await client.revokeXboxAuthToken(sessionId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onSaveAvatar={async (req: SaveXboxAvatarRequest) => {
+              await client.saveXboxAvatarProfile(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onLaunchNativeAvatarEditor={async () => {
+              await client.launchXbox360AvatarEditor();
+            }}
+            onSavePrivacy={async (req: SaveXboxPrivacyRequest) => {
+              await client.updateXboxProfilePrivacy(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onToggleFavoriteTitle={async (profileId, titleIdHex, gameId, titleName) => {
+              const isFav = await client.toggleXboxFavoriteTitle(
+                profileId,
+                titleIdHex,
+                gameId,
+                titleName
+              );
+              await onRefreshXboxLiveOverview();
+              return isFav;
+            }}
+            onSendFriendRequest={async (senderId, recipientId, message) => {
+              await client.sendXboxFriendRequest(senderId, recipientId, message);
+              await onRefreshXboxLiveOverview();
+            }}
+            onRespondFriendRequest={async (requestId, actorId, action) => {
+              await client.respondXboxFriendRequest(requestId, actorId, action);
+              await onRefreshXboxLiveOverview();
+            }}
+            onCompareAchievements={(profileAId, profileBId) =>
+              client.compareXboxAchievements(profileAId, profileBId)
+            }
+            onRegisterMarketplaceItem={async (req: RegisterMarketplaceItemRequest) => {
+              await client.registerMarketplaceItem(req);
+              await onRefreshXboxLiveOverview();
+            }}
+            onAcquireMarketplaceItem={async (profileId, itemId) => {
+              await client.acquireMarketplaceItem(profileId, itemId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onStartMarketplaceDownload={async (profileId, itemId) => {
+              await client.startMarketplaceDownload(profileId, itemId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onPauseMarketplaceDownload={async (downloadId) => {
+              await client.pauseMarketplaceDownload(downloadId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onResumeMarketplaceDownload={async (downloadId) => {
+              await client.resumeMarketplaceDownload(downloadId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onCancelMarketplaceDownload={async (downloadId) => {
+              await client.cancelMarketplaceDownload(downloadId);
+              await onRefreshXboxLiveOverview();
+            }}
+            onInstallMarketplaceDownload={async (downloadId) => {
+              await client.installMarketplaceDownload(downloadId);
+              await Promise.all([onRefreshXboxLiveOverview(), onRefreshInstalledThemes()]);
             }}
           />
         ) : null}

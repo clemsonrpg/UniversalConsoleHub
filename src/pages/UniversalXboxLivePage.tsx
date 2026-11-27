@@ -6,6 +6,7 @@ import {
   Crown,
   Download,
   Gamepad2,
+  Globe,
   Image as ImageIcon,
   Mail,
   Plus,
@@ -13,6 +14,9 @@ import {
   RefreshCw,
   Send,
   Shield,
+  ShoppingBag,
+  Sparkles,
+  Star,
   Trash2,
   Tv,
   Upload,
@@ -23,14 +27,29 @@ import {
 import { pickFile } from '../api/dialogClient';
 import { resolveCoverAssetUrl } from '../api/tauriClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DEFAULT_XBOX_AVATAR, XboxAvatarRenderer } from '../components/XboxAvatarRenderer';
+import {
+  XboxAchievementComparisonPanel,
+  XboxAvatarEditorPanel,
+  XboxConnectedFeatureMatrixPanel,
+  XboxFriendRequestsPanel,
+  XboxMarketplacePanel,
+  XboxNetworkAndApiPanel,
+} from '../components/XboxConnectedPanels';
 import type {
   ActiveSessionSnapshot,
   AddXboxFriendRequest,
   CreateXboxProfileRequest,
   CreateXboxSessionRequest,
+  IssuedXboxAuthTokenDto,
   RecordManualXboxAchievementRequest,
+  RegisterMarketplaceItemRequest,
+  SaveXboxAvatarRequest,
+  SaveXboxPrivacyRequest,
   SendXboxMessageRequest,
   UpdateXboxProfileRequest,
+  XboxAchievementComparisonDto,
+  XboxConnectedEcosystemDto,
   XboxGamerZone,
   XboxLiveOverviewDto,
   XboxLiveProfileBackupReport,
@@ -43,10 +62,20 @@ import type {
 } from '../types/domain';
 import styles from './UniversalXboxLivePage.module.css';
 
-type XboxLiveTab = 'profiles' | 'achievements' | 'social' | 'messages' | 'sessions' | 'services';
+type XboxLiveTab =
+  | 'profiles'
+  | 'avatar'
+  | 'network'
+  | 'marketplace'
+  | 'achievements'
+  | 'social'
+  | 'messages'
+  | 'sessions'
+  | 'services';
 
 export interface UniversalXboxLivePageProps {
   overview: XboxLiveOverviewDto | null;
+  connected?: XboxConnectedEcosystemDto | null;
   activeSession: ActiveSessionSnapshot;
   canLaunchXbox360: boolean;
   onRefresh: (selectedProfileId?: string | null) => Promise<void>;
@@ -84,6 +113,39 @@ export interface UniversalXboxLivePageProps {
   onBackupProfile: (profileId: string) => Promise<XboxLiveProfileBackupReport>;
   onExportProfileJson: (profileId: string) => Promise<string>;
   onImportProfileJson: (rawJson: string) => Promise<void>;
+  onProbeNetwork?: () => Promise<void>;
+  onIssueAuthToken?: (profileId: string, deviceLabel: string) => Promise<IssuedXboxAuthTokenDto>;
+  onRevokeAuthToken?: (sessionId: string) => Promise<void>;
+  onSaveAvatar?: (request: SaveXboxAvatarRequest) => Promise<void>;
+  onLaunchNativeAvatarEditor?: () => Promise<void>;
+  onSavePrivacy?: (request: SaveXboxPrivacyRequest) => Promise<void>;
+  onToggleFavoriteTitle?: (
+    profileId: string,
+    titleIdHex: string,
+    gameId: string | null,
+    titleName: string
+  ) => Promise<boolean>;
+  onSendFriendRequest?: (
+    senderId: string,
+    recipientId: string,
+    message: string
+  ) => Promise<void>;
+  onRespondFriendRequest?: (
+    requestId: string,
+    actorId: string,
+    action: 'accept' | 'decline' | 'cancel'
+  ) => Promise<void>;
+  onCompareAchievements?: (
+    profileAId: string,
+    profileBId: string
+  ) => Promise<XboxAchievementComparisonDto>;
+  onRegisterMarketplaceItem?: (request: RegisterMarketplaceItemRequest) => Promise<void>;
+  onAcquireMarketplaceItem?: (profileId: string, itemId: string) => Promise<void>;
+  onStartMarketplaceDownload?: (profileId: string, itemId: string) => Promise<void>;
+  onPauseMarketplaceDownload?: (downloadId: string) => Promise<void>;
+  onResumeMarketplaceDownload?: (downloadId: string) => Promise<void>;
+  onCancelMarketplaceDownload?: (downloadId: string) => Promise<void>;
+  onInstallMarketplaceDownload?: (downloadId: string) => Promise<void>;
 }
 
 const SUBSCRIPTION_LABELS: Record<XboxSubscriptionState, string> = {
@@ -125,9 +187,10 @@ const CLASSIFICATION_META: Record<string, { label: string; cls: string }> = {
 };
 
 export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
-  const { overview, activeSession, canLaunchXbox360 } = props;
+  const { overview, connected = null, activeSession, canLaunchXbox360 } = props;
 
   const [tab, setTab] = useState<XboxLiveTab>('profiles');
+  const [heroShowAvatar, setHeroShowAvatar] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [pendingDeleteProfileId, setPendingDeleteProfileId] = useState<string | null>(null);
@@ -370,6 +433,10 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
             : '';
 
   const activeGamerpicUrl = resolveCoverAssetUrl(activeProfile?.gamerpicPath ?? null);
+  const favoriteTitleIds = useMemo(
+    () => new Set((connected?.favoriteTitles ?? []).map((f) => f.titleIdHex.toUpperCase())),
+    [connected?.favoriteTitles]
+  );
 
   return (
     <div className={styles.page}>
@@ -378,17 +445,32 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
         className={`${styles.gamercard} ${isGoldActive ? styles.gamercardGold : ''}`}
         aria-label="Gamercard Universal Xbox Live"
       >
-        <div className={styles.gamerpicFrame}>
-          {activeGamerpicUrl ? (
+        <div
+          className={styles.gamerpicFrame}
+          onClick={() => setHeroShowAvatar((v) => !v)}
+          title="Clique para alternar entre Gamerpic e Avatar"
+          style={{ cursor: 'pointer' }}
+        >
+          {activeGamerpicUrl && !heroShowAvatar ? (
             <img
               src={activeGamerpicUrl}
               alt={`Gamerpic de ${activeProfile?.gamertag ?? 'Jogador'}`}
               className={styles.gamerpicImg}
             />
+          ) : connected?.avatar ? (
+            <XboxAvatarRenderer
+              avatar={connected.avatar}
+              variant="bust"
+              className={styles.avatarBustSvg}
+              title={`Avatar de ${activeProfile?.gamertag ?? 'Jogador'}`}
+            />
           ) : (
-            <span className={styles.gamerpicFallback} aria-hidden="true">
-              {(activeProfile?.gamertag?.[0] ?? 'X').toUpperCase()}
-            </span>
+            <XboxAvatarRenderer
+              avatar={DEFAULT_XBOX_AVATAR}
+              variant="bust"
+              className={styles.avatarBustSvg}
+              title={`Avatar de ${activeProfile?.gamertag ?? 'Jogador'}`}
+            />
           )}
         </div>
 
@@ -413,6 +495,11 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
                 >
                   {SUBSCRIPTION_LABELS[activeProfile.subscriptionState]}
                 </span>
+                {connected?.network.localApiRunning ? (
+                  <span className={styles.badgeGreen}>
+                    API Local {connected.network.localApiBaseUrl ?? '127.0.0.1'}
+                  </span>
+                ) : null}
               </>
             ) : null}
           </div>
@@ -524,6 +611,13 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
         {(
           [
             { id: 'profiles', label: `Perfis (${overview.profiles.length})`, Icon: UserCheck },
+            { id: 'avatar', label: 'Avatar', Icon: Sparkles },
+            { id: 'network', label: 'Rede & API', Icon: Globe },
+            {
+              id: 'marketplace',
+              label: `Marketplace (${connected?.marketplaceItems.length ?? 0})`,
+              Icon: ShoppingBag,
+            },
             {
               id: 'achievements',
               label: `Conquistas & G (${overview.achievements.length})`,
@@ -561,6 +655,129 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
       </nav>
 
       {/* PIVOT 1: PROFILES, GAMERCARD, VIRTUAL GOLD & BACKUP */}
+      {tab === 'avatar' ? (
+        <XboxAvatarEditorPanel
+          activeProfile={activeProfile}
+          avatar={connected?.avatar ?? null}
+          busy={busy}
+          sessionBusy={sessionBusy}
+          onSaveAvatar={async (req) => {
+            if (!props.onSaveAvatar) return;
+            await runAction(async () => {
+              await props.onSaveAvatar!(req);
+              return 'Avatar personalizado salvo no perfil Xbox 360.';
+            });
+          }}
+          onLaunchNativeAvatarEditor={async () => {
+            if (!props.onLaunchNativeAvatarEditor) return;
+            await runAction(async () => {
+              await props.onLaunchNativeAvatarEditor!();
+              return 'AvatarEditor.xex nativo iniciado no Xenia Canary com seu perfil no Slot 0.';
+            });
+          }}
+        />
+      ) : null}
+
+      {tab === 'network' ? (
+        <XboxNetworkAndApiPanel
+          activeProfile={activeProfile}
+          network={connected?.network ?? null}
+          authSessions={connected?.authSessions ?? []}
+          privacy={connected?.privacy ?? null}
+          busy={busy}
+          onProbeNetwork={async () => {
+            if (!props.onProbeNetwork) return;
+            await runAction(async () => {
+              await props.onProbeNetwork!();
+              return 'Diagnóstico real das 4 camadas de rede concluído.';
+            });
+          }}
+          onIssueAuthToken={async (profileId, deviceLabel) => {
+            if (!props.onIssueAuthToken) {
+              throw new Error('Emissão de token local indisponível.');
+            }
+            const issued = await props.onIssueAuthToken(profileId, deviceLabel);
+            setFeedback({
+              kind: 'ok',
+              text: `Token Bearer local emitido (${issued.session.tokenPrefix}…) — armazenado somente como hash SHA-256.`,
+            });
+            return issued;
+          }}
+          onRevokeAuthToken={async (sessionId) => {
+            if (!props.onRevokeAuthToken) return;
+            await runAction(async () => {
+              await props.onRevokeAuthToken!(sessionId);
+              return 'Sessão de autenticação local revogada com sucesso.';
+            });
+          }}
+          onSavePrivacy={async (req) => {
+            if (!props.onSavePrivacy) return;
+            await runAction(async () => {
+              await props.onSavePrivacy!(req);
+              return 'Preferências de privacidade e rede do perfil salvas.';
+            });
+          }}
+        />
+      ) : null}
+
+      {tab === 'marketplace' ? (
+        <XboxMarketplacePanel
+          activeProfile={activeProfile}
+          items={connected?.marketplaceItems ?? []}
+          downloads={connected?.downloads ?? []}
+          busy={busy}
+          onAcquireItem={async (profileId, itemId) => {
+            if (!props.onAcquireMarketplaceItem) return;
+            await runAction(async () => {
+              await props.onAcquireMarketplaceItem!(profileId, itemId);
+              return 'Item adicionado à biblioteca do perfil.';
+            });
+          }}
+          onStartDownload={async (profileId, itemId) => {
+            if (!props.onStartMarketplaceDownload) return;
+            await runAction(async () => {
+              await props.onStartMarketplaceDownload!(profileId, itemId);
+              return 'Download concluído e integridade SHA-256 verificada.';
+            });
+          }}
+          onPauseDownload={async (downloadId) => {
+            if (!props.onPauseMarketplaceDownload) return;
+            await runAction(async () => {
+              await props.onPauseMarketplaceDownload!(downloadId);
+              return 'Download pausado.';
+            });
+          }}
+          onResumeDownload={async (downloadId) => {
+            if (!props.onResumeMarketplaceDownload) return;
+            await runAction(async () => {
+              await props.onResumeMarketplaceDownload!(downloadId);
+              return 'Download retomado via HTTP Range e verificado.';
+            });
+          }}
+          onCancelDownload={async (downloadId) => {
+            if (!props.onCancelMarketplaceDownload) return;
+            await runAction(async () => {
+              await props.onCancelMarketplaceDownload!(downloadId);
+              return 'Download cancelado e arquivo temporário removido.';
+            });
+          }}
+          onInstallDownload={async (downloadId) => {
+            if (!props.onInstallMarketplaceDownload) return;
+            await runAction(async () => {
+              await props.onInstallMarketplaceDownload!(downloadId);
+              return 'Conteúdo verificado instalado com segurança.';
+            });
+          }}
+          onRegisterItem={async (req) => {
+            if (!props.onRegisterMarketplaceItem) return;
+            await runAction(async () => {
+              await props.onRegisterMarketplaceItem!(req);
+              return 'Conteúdo legal/autorizado registrado no catálogo do Marketplace.';
+            });
+          }}
+        />
+      ) : null}
+
       {tab === 'profiles' ? (
         <>
           <section className={styles.tile}>
@@ -1038,6 +1255,39 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
                         <div className={styles.progressTrack}>
                           <div className={styles.progressFill} style={{ width: `${pct}%` }} />
                         </div>
+                        {activeProfile && props.onToggleFavoriteTitle ? (
+                          <div className={styles.rowActions}>
+                            <button
+                              type="button"
+                              className={
+                                favoriteTitleIds.has(t.titleIdHex.toUpperCase())
+                                  ? styles.btnGold
+                                  : styles.btnSlate
+                              }
+                              disabled={busy}
+                              onClick={() =>
+                                void runAction(async () => {
+                                  const isFav = await props.onToggleFavoriteTitle!(
+                                    activeProfile.id,
+                                    t.titleIdHex,
+                                    t.gameId,
+                                    t.titleName
+                                  );
+                                  return isFav
+                                    ? `'${t.titleName}' marcado como favorito deste perfil.`
+                                    : `'${t.titleName}' removido dos favoritos deste perfil.`;
+                                })
+                              }
+                            >
+                              <Star size={13} aria-hidden="true" />
+                              <span>
+                                {favoriteTitleIds.has(t.titleIdHex.toUpperCase())
+                                  ? 'Favorito'
+                                  : 'Favoritar'}
+                              </span>
+                            </button>
+                          </div>
+                        ) : null}
                       </article>
                     );
                   })}
@@ -1113,6 +1363,15 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
               </div>
             )}
           </section>
+
+          {props.onCompareAchievements ? (
+            <XboxAchievementComparisonPanel
+              activeProfile={activeProfile}
+              otherProfiles={otherLocalProfiles}
+              busy={busy}
+              onCompare={props.onCompareAchievements}
+            />
+          ) : null}
 
           {activeProfile ? (
             <section className={styles.tile}>
@@ -1414,6 +1673,29 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
             ) : null}
           </section>
         </div>
+      ) : null}
+
+      {tab === 'social' && props.onSendFriendRequest && props.onRespondFriendRequest ? (
+        <XboxFriendRequestsPanel
+          activeProfile={activeProfile}
+          otherProfiles={otherLocalProfiles}
+          requests={connected?.friendRequests ?? []}
+          busy={busy}
+          onSendRequest={async (senderId, recipientId, message) => {
+            await runAction(async () => {
+              await props.onSendFriendRequest!(senderId, recipientId, message);
+              return 'Pedido de amizade enviado.';
+            });
+          }}
+          onRespondRequest={async (requestId, actorId, action) => {
+            await runAction(async () => {
+              await props.onRespondFriendRequest!(requestId, actorId, action);
+              return action === 'accept'
+                ? 'Pedido aceito — amizade mútua criada nos dois perfis!'
+                : 'Pedido atualizado.';
+            });
+          }}
+        />
       ) : null}
 
       {/* PIVOT 4: LOCAL MESSAGES */}
@@ -1778,6 +2060,8 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
               ))}
             </ul>
           </section>
+
+          <XboxConnectedFeatureMatrixPanel items={connected?.featureMatrix ?? []} />
 
           <section className={styles.tile}>
             <h2 className={styles.tileTitle}>

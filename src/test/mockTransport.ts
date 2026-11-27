@@ -20,12 +20,17 @@ import type {
   GameVersionRecord,
   HubBootstrapDto,
   InstalledThemePackage,
+  IssuedXboxAuthTokenDto,
   LiveRestoreReport,
+  MarketplaceItemRecord,
   PlayerProfile,
   RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
   RegisterGameRequest,
+  RegisterMarketplaceItemRequest,
   RuntimeVerificationRecord,
+  SaveXboxAvatarRequest,
+  SaveXboxPrivacyRequest,
   ScanProgressEvent,
   ScanSummaryDto,
   SendXboxMessageRequest,
@@ -35,6 +40,12 @@ import type {
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
   UpdateXboxProfileRequest,
+  XboxAchievementComparisonDto,
+  XboxAuthSessionRecord,
+  XboxAvatarProfileRecord,
+  XboxConnectedEcosystemDto,
+  XboxDownloadRecord,
+  XboxFriendRequestRecord,
   XboxLiveAchievementRecord,
   XboxLiveFriendRecord,
   XboxLiveGroupRecord,
@@ -45,7 +56,11 @@ import type {
   XboxLiveSessionRecord,
   XboxLiveSyncReport,
   XboxLiveTitleRecord,
+  XboxNetworkLogEntry,
+  XboxNetworkStatusDto,
   XboxPresenceState,
+  XboxProfileFavoriteTitle,
+  XboxProfilePrivacyRecord,
   XboxSessionStatus,
   XboxSubscriptionState,
 } from '../types/domain';
@@ -1028,7 +1043,25 @@ export function createStatefulTestTransport(): HubTransport {
         case 'update_xbox_live_session_status':
         case 'backup_xbox_live_profile':
         case 'export_xbox_live_profile_json':
-        case 'import_xbox_live_profile_json': {
+        case 'import_xbox_live_profile_json':
+        case 'get_xbox_connected_ecosystem':
+        case 'probe_xbox_network_status':
+        case 'issue_xbox_auth_token':
+        case 'revoke_xbox_auth_token':
+        case 'save_xbox_avatar_profile':
+        case 'launch_xbox360_avatar_editor':
+        case 'update_xbox_profile_privacy':
+        case 'toggle_xbox_favorite_title':
+        case 'send_xbox_friend_request':
+        case 'respond_xbox_friend_request':
+        case 'compare_xbox_achievements':
+        case 'register_marketplace_item':
+        case 'acquire_marketplace_item':
+        case 'start_marketplace_download':
+        case 'pause_marketplace_download':
+        case 'resume_marketplace_download':
+        case 'cancel_marketplace_download':
+        case 'install_marketplace_download': {
           const holder = state as unknown as {
             __uxl?: {
               profiles: XboxLiveProfile[];
@@ -1038,6 +1071,14 @@ export function createStatefulTestTransport(): HubTransport {
               groups: XboxLiveGroupRecord[];
               messages: XboxLiveMessageRecord[];
               sessions: XboxLiveSessionRecord[];
+              authSessions: XboxAuthSessionRecord[];
+              avatars: Record<string, XboxAvatarProfileRecord>;
+              privacy: Record<string, XboxProfilePrivacyRecord>;
+              favorites: XboxProfileFavoriteTitle[];
+              friendRequests: XboxFriendRequestRecord[];
+              marketplaceItems: MarketplaceItemRecord[];
+              downloads: XboxDownloadRecord[];
+              networkLogs: XboxNetworkLogEntry[];
               seq: number;
             };
           };
@@ -1134,6 +1175,131 @@ export function createStatefulTestTransport(): HubTransport {
               groups: [],
               messages: [],
               sessions: [],
+              authSessions: [],
+              avatars: {
+                'uxl-prof-1': {
+                  profileId: 'uxl-prof-1',
+                  bodyType: 'standard',
+                  skinTone: '#D8A47F',
+                  hairStyle: 'short_crop',
+                  hairColor: '#2B211A',
+                  eyeStyle: 'classic',
+                  eyeColor: '#2F6F4E',
+                  facialHair: 'none',
+                  outfitStyle: 'hoodie',
+                  outfitColor: '#107C10',
+                  bottomStyle: 'jeans',
+                  bottomColor: '#26323D',
+                  accessory: 'none',
+                  accessoryColor: '#52B043',
+                  expression: 'smile',
+                  backdropTheme: 'nxe_green',
+                  unlockedItems: [],
+                  nativeAvatarPackDetected: true,
+                  nativeAvatarEditorPath: 'C:\\Xenia\\systems\\17559\\AvatarEditor.xex',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+              },
+              privacy: {},
+              favorites: [],
+              friendRequests: [],
+              marketplaceItems: [
+                {
+                  id: 'mkt-avatar-visor-nxe',
+                  slug: 'avatar-visor-nxe',
+                  title: 'Traje Visor NXE + Headset',
+                  subtitle: 'Desbloqueia Traje Visor e Headset no Editor de Avatar',
+                  description: 'Pacote autoral do Universal Console Hub.',
+                  publisher: 'Universal Console Hub',
+                  contentType: 'avatar_item',
+                  category: 'Avatares',
+                  titleIdHex: null,
+                  version: '1.0.0',
+                  priceLabel: 'Gratuito (Ecossistema Local)',
+                  isFree: true,
+                  fileSizeBytes: 312,
+                  sha256Expected: 'abc123def456',
+                  downloadUrl: 'hub://catalog/avatar-visor-nxe',
+                  coverPath: null,
+                  screenshots: [],
+                  xeniaCompatibilityNote: 'Aplicado ao Avatar do Hub.',
+                  installTargetKind: 'hub_avatar_item',
+                  sourceOrigin: 'hub_catalog',
+                  payloadMetadataJson: '{"unlockItems":["visor_suit","headset"]}',
+                  ownedByActiveProfile: false,
+                  installedVersion: null,
+                  createdAt: '2026-11-27T10:00:00Z',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+                {
+                  id: 'mkt-theme-metro-17559',
+                  slug: 'theme-metro-17559',
+                  title: 'Tema Metro 17559 (Hub)',
+                  subtitle: 'Tema instalável para o Universal Console Hub',
+                  description: 'Instala tema Metro 17559 via ThemePackageService.',
+                  publisher: 'Universal Console Hub',
+                  contentType: 'theme',
+                  category: 'Temas',
+                  titleIdHex: null,
+                  version: '1.0.0',
+                  priceLabel: 'Gratuito (Ecossistema Local)',
+                  isFree: true,
+                  fileSizeBytes: 980,
+                  sha256Expected: 'def789abc012',
+                  downloadUrl: 'hub://catalog/theme-metro-17559',
+                  coverPath: null,
+                  screenshots: [],
+                  xeniaCompatibilityNote: 'Tema instalável no aplicativo.',
+                  installTargetKind: 'hub_theme_package',
+                  sourceOrigin: 'hub_catalog',
+                  payloadMetadataJson: '{"themeId":"xbox360-metro-17559"}',
+                  ownedByActiveProfile: false,
+                  installedVersion: null,
+                  createdAt: '2026-11-27T10:00:00Z',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+                {
+                  id: 'mkt-title-update-local-channel',
+                  slug: 'title-update-local-channel',
+                  title: 'Canal Local de Title Updates (TU)',
+                  subtitle: 'Instalação segura com backup .bak',
+                  description: 'Instala TUs legais do usuário em 000B0000 com .bak.',
+                  publisher: 'Universal Console Hub',
+                  contentType: 'title_update',
+                  category: 'Atualizações',
+                  titleIdHex: '584111F7',
+                  version: '1.0.0',
+                  priceLabel: 'Gratuito (Ecossistema Local)',
+                  isFree: true,
+                  fileSizeBytes: 256,
+                  sha256Expected: '11223344',
+                  downloadUrl: 'hub://catalog/title-update-local-channel',
+                  coverPath: null,
+                  screenshots: [],
+                  xeniaCompatibilityNote: 'Compatível com 000B0000 no Xenia.',
+                  installTargetKind: 'metadata_only',
+                  sourceOrigin: 'hub_catalog',
+                  payloadMetadataJson: '{}',
+                  ownedByActiveProfile: false,
+                  installedVersion: null,
+                  createdAt: '2026-11-27T10:00:00Z',
+                  updatedAt: '2026-11-27T10:00:00Z',
+                },
+              ],
+              downloads: [],
+              networkLogs: [
+                {
+                  id: 'log-init-1',
+                  timestamp: '2026-11-27T10:00:00Z',
+                  layer: 'hub_local_api',
+                  method: 'GET',
+                  endpoint: '/health',
+                  statusCode: 200,
+                  latencyMs: 2,
+                  outcome: 'ok',
+                  detail: 'HTTP 200 em 127.0.0.1:36090',
+                },
+              ],
               seq: 10,
             };
           }
@@ -1545,6 +1711,444 @@ export function createStatefulTestTransport(): HubTransport {
             };
             uxl.profiles.push(imported);
             return structuredClone(imported) as T;
+          }
+
+          const buildMockNetwork = (): XboxNetworkStatusDto => ({
+            checkedAt: now,
+            localApiBaseUrl: 'http://127.0.0.1:36090',
+            localApiRunning: true,
+            hostInternet: {
+              layer: 'host_internet',
+              title: '1. Internet no Computador',
+              connected: true,
+              statusLabel: 'Conectado',
+              endpoint: '1.1.1.1:53',
+              latencyMs: 12,
+              detail: 'Conexão TCP neutra verificada (zero servidores Microsoft).',
+            },
+            xeniaProcess: {
+              layer: 'xenia_process',
+              title: '2. Conectividade do Processo Xenia',
+              connected: false,
+              statusLabel: 'Limitado ao build Guide LLE',
+              endpoint: null,
+              latencyMs: null,
+              detail: 'Xenia Guide LLE executa Dashboard e Guide nativos; XOnline requer fork Netplay.',
+            },
+            hubLocalApi: {
+              layer: 'hub_local_api',
+              title: '3. Serviços Próprios do Hub (API Local)',
+              connected: true,
+              statusLabel: 'Online (127.0.0.1)',
+              endpoint: 'http://127.0.0.1:36090/health',
+              latencyMs: 1,
+              detail: 'API HTTP/1.1 própria respondendo em 127.0.0.1:36090.',
+            },
+            peerLan: {
+              layer: 'peer_lan',
+              title: '4. Conectividade Entre Consoles / Usuários',
+              connected: false,
+              statusLabel: `Apenas Grupo Local no Hub (${uxl.sessions.length} salas)`,
+              endpoint: 'http://127.0.0.1:36090/sessions',
+              latencyMs: null,
+              detail: 'Salas de Grupo Local no Hub + rota /sessions pronta para forks Netplay.',
+            },
+            recentLogs: structuredClone(uxl.networkLogs),
+          });
+
+          if (command === 'get_xbox_connected_ecosystem') {
+            const selId = (args?.selectedProfileId as string | null) ?? null;
+            const active =
+              (selId ? uxl.profiles.find((p) => p.id === selId) : null) ??
+              uxl.profiles.find((p) => p.isActive) ??
+              uxl.profiles[0] ??
+              null;
+            const pid = active?.id ?? '';
+            const avatar = active
+              ? (uxl.avatars[pid] ?? {
+                  profileId: pid,
+                  bodyType: 'standard',
+                  skinTone: '#D8A47F',
+                  hairStyle: 'short_crop',
+                  hairColor: '#2B211A',
+                  eyeStyle: 'classic',
+                  eyeColor: '#2F6F4E',
+                  facialHair: 'none',
+                  outfitStyle: 'hoodie',
+                  outfitColor: '#107C10',
+                  bottomStyle: 'jeans',
+                  bottomColor: '#26323D',
+                  accessory: 'none',
+                  accessoryColor: '#52B043',
+                  expression: 'smile',
+                  backdropTheme: 'nxe_green',
+                  unlockedItems: [],
+                  nativeAvatarPackDetected: true,
+                  nativeAvatarEditorPath: 'C:\\Xenia\\systems\\17559\\AvatarEditor.xex',
+                  updatedAt: now,
+                })
+              : null;
+            const privacy = active
+              ? (uxl.privacy[pid] ?? {
+                  profileId: pid,
+                  onlineStatusVisibility: 'everyone',
+                  friendsListVisibility: 'friends_only',
+                  achievementsVisibility: 'everyone',
+                  allowMessagesFrom: 'everyone',
+                  allowSessionInvites: true,
+                  networkMode: 'connected_hub',
+                  preferredEndpoint: '',
+                  updatedAt: now,
+                })
+              : null;
+            const dto: XboxConnectedEcosystemDto = {
+              profileId: active?.id ?? null,
+              network: buildMockNetwork(),
+              authSessions: structuredClone(uxl.authSessions.filter((s) => s.profileId === pid)),
+              avatar: structuredClone(avatar),
+              privacy: structuredClone(privacy),
+              favoriteTitles: structuredClone(uxl.favorites.filter((f) => f.profileId === pid)),
+              friendRequests: structuredClone(
+                uxl.friendRequests.filter(
+                  (r) => r.senderProfileId === pid || r.recipientProfileId === pid
+                )
+              ),
+              marketplaceItems: structuredClone(uxl.marketplaceItems),
+              downloads: structuredClone(uxl.downloads.filter((d) => d.profileId === pid)),
+              featureMatrix: [
+                {
+                  key: 'native_dash',
+                  title: 'Dashboard Xbox 360 Original & Guide (hud.xex)',
+                  status: 'native_xenia',
+                  statusLabel: 'FUNCIONANDO NATIVAMENTE NO XENIA',
+                  detail: 'Execução real no Xenia Guide LLE.',
+                },
+                {
+                  key: 'hub_api',
+                  title: 'API HTTP Local (127.0.0.1), Auth Bearer e Downloads SHA-256',
+                  status: 'hub_integration',
+                  statusLabel: 'FUNCIONANDO POR INTEGRAÇÃO COM O HUB',
+                  detail: 'Servidor HTTP local + instalação com backup .bak.',
+                },
+                {
+                  key: 'avatar_svg',
+                  title: 'Editor Interativo de Avatar SVG & Pedidos de Amizade',
+                  status: 'app_only',
+                  statusLabel: 'FUNCIONANDO APENAS NO APLICATIVO',
+                  detail: 'Persistido em SQLite v6.',
+                },
+                {
+                  key: 'virtual_gold',
+                  title: 'Gold Virtual, Mensagens Locais e Party Hub',
+                  status: 'simulated_local',
+                  statusLabel: 'SIMULADO LOCALMENTE',
+                  detail: 'Ecossistema local independente.',
+                },
+                {
+                  key: 'xonline',
+                  title: 'XOnline / XSessionCreate no Xenia Guide LLE',
+                  status: 'blocked_by_xenia',
+                  statusLabel: 'BLOQUEADO POR LIMITAÇÃO DO XENIA',
+                  detail: 'Stubs retornam implemented in netplay.',
+                },
+                {
+                  key: 'wan_cloud',
+                  title: 'Sincronização em Nuvem Multi-Dispositivo e VoIP WAN',
+                  status: 'planned_not_implemented',
+                  statusLabel: 'PLANEJADO, AINDA NÃO IMPLEMENTADO',
+                  detail: 'Previsto para fase futura.',
+                },
+              ],
+            };
+            return dto as T;
+          }
+          if (command === 'probe_xbox_network_status') {
+            uxl.seq += 1;
+            uxl.networkLogs.unshift({
+              id: `log-${uxl.seq}`,
+              timestamp: now,
+              layer: 'host_internet',
+              method: 'TCP',
+              endpoint: '1.1.1.1:53',
+              statusCode: 200,
+              latencyMs: 11,
+              outcome: 'ok',
+              detail: 'Sonda TCP neutra concluída.',
+            });
+            return buildMockNetwork() as T;
+          }
+          if (command === 'issue_xbox_auth_token') {
+            uxl.seq += 1;
+            const pid = String(args?.profileId ?? 'uxl-prof-1');
+            const token = `uch_xl_mocktoken_${uxl.seq}_abcdef123456`;
+            const sess: XboxAuthSessionRecord = {
+              id: `auth-${uxl.seq}`,
+              profileId: pid,
+              tokenPrefix: token.slice(0, 12),
+              deviceLabel: String(args?.deviceLabel ?? 'Local'),
+              isRevoked: false,
+              createdAt: now,
+              lastUsedAt: null,
+              expiresAt: '2026-12-27T12:00:00Z',
+            };
+            uxl.authSessions.unshift(sess);
+            const issued: IssuedXboxAuthTokenDto = { session: sess, bearerToken: token };
+            return structuredClone(issued) as T;
+          }
+          if (command === 'revoke_xbox_auth_token') {
+            const s = uxl.authSessions.find((x) => x.id === args?.sessionId);
+            if (s) s.isRevoked = true;
+            return Boolean(s) as T;
+          }
+          if (command === 'save_xbox_avatar_profile') {
+            const req = args?.request as SaveXboxAvatarRequest;
+            const prev = uxl.avatars[req.profileId];
+            const saved: XboxAvatarProfileRecord = {
+              ...req,
+              unlockedItems: prev?.unlockedItems ?? [],
+              nativeAvatarPackDetected: true,
+              nativeAvatarEditorPath: 'C:\\Xenia\\systems\\17559\\AvatarEditor.xex',
+              updatedAt: `${now.slice(0, 18)}${uxl.seq++ % 10}Z`,
+            };
+            uxl.avatars[req.profileId] = saved;
+            return structuredClone(saved) as T;
+          }
+          if (command === 'launch_xbox360_avatar_editor') {
+            return {
+              phase: 'running',
+              sessionId: null,
+              target: { kind: 'system_boot', consoleSlug: 'xbox360' },
+              consoleSlug: 'xbox360',
+              gameId: null,
+              gameTitle: 'Xbox 360 — Editor de Avatar Nativo (AvatarEditor.xex)',
+              emulatorSlug: 'xenia-canary',
+              pid: 4321,
+              startedAt: now,
+              lastHeartbeatAt: now,
+              elapsedSeconds: 0,
+            } as T;
+          }
+          if (command === 'update_xbox_profile_privacy') {
+            const req = args?.request as SaveXboxPrivacyRequest;
+            const saved: XboxProfilePrivacyRecord = { ...req, updatedAt: now };
+            uxl.privacy[req.profileId] = saved;
+            return structuredClone(saved) as T;
+          }
+          if (command === 'toggle_xbox_favorite_title') {
+            const pid = String(args?.profileId ?? '');
+            const tid = String(args?.titleIdHex ?? '').toUpperCase();
+            const exists = uxl.favorites.findIndex(
+              (f) => f.profileId === pid && f.titleIdHex === tid
+            );
+            if (exists >= 0) {
+              uxl.favorites.splice(exists, 1);
+              return false as T;
+            }
+            uxl.favorites.push({
+              profileId: pid,
+              titleIdHex: tid,
+              gameId: (args?.gameId as string | null) ?? null,
+              titleName: String(args?.titleName ?? tid),
+              addedAt: now,
+            });
+            return true as T;
+          }
+          if (command === 'send_xbox_friend_request') {
+            uxl.seq += 1;
+            const sender = uxl.profiles.find((p) => p.id === args?.senderProfileId);
+            const recip = uxl.profiles.find((p) => p.id === args?.recipientProfileId);
+            const fr: XboxFriendRequestRecord = {
+              id: `fr-${uxl.seq}`,
+              senderProfileId: sender?.id ?? '',
+              senderGamertag: sender?.gamertag ?? 'Sender',
+              senderXuid: sender?.xuid ?? 'E030000000000001',
+              recipientProfileId: recip?.id ?? '',
+              recipientGamertag: recip?.gamertag ?? 'Recipient',
+              recipientXuid: recip?.xuid ?? 'E030000000000002',
+              message: String(args?.message ?? ''),
+              status: 'pending',
+              createdAt: now,
+              respondedAt: null,
+            };
+            uxl.friendRequests.unshift(fr);
+            return structuredClone(fr) as T;
+          }
+          if (command === 'respond_xbox_friend_request') {
+            const fr = uxl.friendRequests.find((r) => r.id === args?.requestId);
+            const act = String(args?.action ?? 'decline');
+            if (fr) {
+              fr.status = act === 'accept' ? 'accepted' : act === 'cancel' ? 'cancelled' : 'declined';
+              fr.respondedAt = now;
+              if (act === 'accept') {
+                uxl.seq += 1;
+                uxl.friends.push({
+                  id: `uxl-fr-m1-${uxl.seq}`,
+                  ownerProfileId: fr.senderProfileId,
+                  friendProfileId: fr.recipientProfileId,
+                  friendXuid: fr.recipientXuid,
+                  friendGamertag: fr.recipientGamertag,
+                  gamerpicPath: null,
+                  gamerscore: 0,
+                  presenceState: 'online',
+                  currentActivity: '',
+                  recentGames: [],
+                  isFavorite: false,
+                  notes: 'Amizade aceita',
+                  addedAt: now,
+                });
+                uxl.friends.push({
+                  id: `uxl-fr-m2-${uxl.seq}`,
+                  ownerProfileId: fr.recipientProfileId,
+                  friendProfileId: fr.senderProfileId,
+                  friendXuid: fr.senderXuid,
+                  friendGamertag: fr.senderGamertag,
+                  gamerpicPath: null,
+                  gamerscore: 0,
+                  presenceState: 'online',
+                  currentActivity: '',
+                  recentGames: [],
+                  isFavorite: false,
+                  notes: 'Amizade aceita',
+                  addedAt: now,
+                });
+              }
+            }
+            return structuredClone(fr) as T;
+          }
+          if (command === 'compare_xbox_achievements') {
+            const pa = uxl.profiles.find((p) => p.id === args?.profileAId) ?? uxl.profiles[0];
+            const pb = uxl.profiles.find((p) => p.id === args?.profileBId) ?? uxl.profiles[1] ?? pa;
+            const entries = uxl.achievements
+              .filter((a) => a.profileId === pa?.id || a.profileId === pb?.id)
+              .map((a) => ({
+                titleIdHex: a.titleIdHex,
+                titleName: a.titleName,
+                achievementId: a.achievementId,
+                name: a.name,
+                gamerscore: a.gamerscore,
+                origin: a.origin,
+                profileAUnlocked: a.profileId === pa?.id && a.isUnlocked,
+                profileAUnlockedAt: a.profileId === pa?.id ? a.unlockedAt : null,
+                profileBUnlocked: a.profileId === pb?.id && a.isUnlocked,
+                profileBUnlockedAt: a.profileId === pb?.id ? a.unlockedAt : null,
+              }));
+            const cmp: XboxAchievementComparisonDto = {
+              profileAId: pa?.id ?? '',
+              profileAGamertag: pa?.gamertag ?? 'A',
+              profileAGamerscore: pa?.gamerscore ?? 0,
+              profileBId: pb?.id ?? '',
+              profileBGamertag: pb?.gamertag ?? 'B',
+              profileBGamerscore: pb?.gamerscore ?? 0,
+              sharedTitlesCount: 1,
+              entries,
+            };
+            return cmp as T;
+          }
+          if (command === 'register_marketplace_item') {
+            const req = args?.request as RegisterMarketplaceItemRequest;
+            uxl.seq += 1;
+            const created: MarketplaceItemRecord = {
+              id: `mkt-custom-${uxl.seq}`,
+              slug: req.slug,
+              title: req.title,
+              subtitle: req.subtitle ?? '',
+              description: req.description ?? 'Conteúdo autorizado do usuário.',
+              publisher: req.publisher ?? 'Usuário',
+              contentType: req.contentType,
+              category: req.category ?? 'Autorizado',
+              titleIdHex: req.titleIdHex ?? null,
+              version: req.version ?? '1.0.0',
+              priceLabel: 'Autorizado pelo Usuário',
+              isFree: true,
+              fileSizeBytes: 512,
+              sha256Expected: req.sha256Expected ?? 'deadbeef',
+              downloadUrl: req.downloadUrl,
+              coverPath: null,
+              screenshots: [],
+              xeniaCompatibilityNote: req.xeniaCompatibilityNote ?? '',
+              installTargetKind: req.installTargetKind,
+              sourceOrigin: 'user_local_source',
+              payloadMetadataJson: '{}',
+              ownedByActiveProfile: false,
+              installedVersion: null,
+              createdAt: now,
+              updatedAt: now,
+            };
+            uxl.marketplaceItems.unshift(created);
+            return structuredClone(created) as T;
+          }
+          if (command === 'acquire_marketplace_item') {
+            const item = uxl.marketplaceItems.find((i) => i.id === args?.marketplaceItemId);
+            if (item) item.ownedByActiveProfile = true;
+            return structuredClone(item) as T;
+          }
+          if (command === 'start_marketplace_download') {
+            const pid = String(args?.profileId ?? 'uxl-prof-1');
+            const item = uxl.marketplaceItems.find((i) => i.id === args?.marketplaceItemId);
+            if (!item) throw new Error('Item Marketplace não encontrado');
+            item.ownedByActiveProfile = true;
+            uxl.seq += 1;
+            const dl: XboxDownloadRecord = {
+              id: `dl-${uxl.seq}`,
+              profileId: pid,
+              marketplaceItemId: item.id,
+              title: item.title,
+              contentType: item.contentType,
+              sourceUrl: `http://127.0.0.1:36090/api/v1/marketplace/files/${item.slug}`,
+              localTempPath: `C:\\Downloads\\${item.slug}.verified`,
+              installedPath: null,
+              backupPath: null,
+              status: 'completed',
+              bytesDownloaded: item.fileSizeBytes,
+              totalBytes: item.fileSizeBytes,
+              progressPercent: 100,
+              expectedSha256: item.sha256Expected,
+              actualSha256: item.sha256Expected,
+              integrityVerified: true,
+              errorMessage: null,
+              startedAt: now,
+              updatedAt: now,
+              completedAt: now,
+            };
+            uxl.downloads.unshift(dl);
+            return structuredClone(dl) as T;
+          }
+          if (command === 'pause_marketplace_download') {
+            const dl = uxl.downloads.find((d) => d.id === args?.downloadId);
+            if (dl) dl.status = 'paused';
+            return structuredClone(dl) as T;
+          }
+          if (command === 'resume_marketplace_download') {
+            const dl = uxl.downloads.find((d) => d.id === args?.downloadId);
+            if (dl) {
+              dl.status = 'completed';
+              dl.progressPercent = 100;
+              dl.integrityVerified = true;
+            }
+            return structuredClone(dl) as T;
+          }
+          if (command === 'cancel_marketplace_download') {
+            const dl = uxl.downloads.find((d) => d.id === args?.downloadId);
+            if (dl) dl.status = 'cancelled';
+            return structuredClone(dl) as T;
+          }
+          if (command === 'install_marketplace_download') {
+            const dl = uxl.downloads.find((d) => d.id === args?.downloadId);
+            if (dl) {
+              dl.status = 'installed';
+              dl.installedPath = `hub://installed/${dl.marketplaceItemId}`;
+              const item = uxl.marketplaceItems.find((i) => i.id === dl.marketplaceItemId);
+              if (item) {
+                item.installedVersion = item.version;
+                if (item.installTargetKind === 'hub_avatar_item') {
+                  const av = uxl.avatars[dl.profileId];
+                  if (av && !av.unlockedItems.includes('visor_suit')) {
+                    av.unlockedItems.push('visor_suit', 'headset');
+                  }
+                }
+              }
+            }
+            return structuredClone(dl) as T;
           }
           throw new Error(`Comando Xbox Live não tratado: ${command}`);
         }

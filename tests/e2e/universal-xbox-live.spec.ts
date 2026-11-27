@@ -85,6 +85,60 @@ test.beforeEach(async ({ page }) => {
     const groups: Array<Record<string, unknown>> = [];
     const messages: Array<Record<string, unknown>> = [];
     const sessions: Array<Record<string, unknown>> = [];
+    const authSessions: Array<Record<string, unknown>> = [];
+    const friendRequests: Array<Record<string, unknown>> = [];
+    const downloads: Array<Record<string, unknown>> = [];
+    const avatarState: Record<string, unknown> = {
+      profileId: 'uxl-1',
+      bodyType: 'standard',
+      skinTone: '#D8A47F',
+      hairStyle: 'short_crop',
+      hairColor: '#2B211A',
+      eyeStyle: 'classic',
+      eyeColor: '#2F6F4E',
+      facialHair: 'none',
+      outfitStyle: 'hoodie',
+      outfitColor: '#107C10',
+      bottomStyle: 'jeans',
+      bottomColor: '#26323D',
+      accessory: 'none',
+      accessoryColor: '#52B043',
+      expression: 'smile',
+      backdropTheme: 'nxe_green',
+      unlockedItems: [] as string[],
+      nativeAvatarPackDetected: true,
+      nativeAvatarEditorPath: 'C:\\Xenia\\systems\\17559\\AvatarEditor.xex',
+      updatedAt: now,
+    };
+    const marketplaceItems: Array<Record<string, unknown>> = [
+      {
+        id: 'mkt-avatar-visor-nxe',
+        slug: 'avatar-visor-nxe',
+        title: 'Traje Visor NXE + Headset',
+        subtitle: 'Desbloqueia Traje Visor e Headset',
+        description: 'Pacote legal autoral do Hub.',
+        publisher: 'Universal Console Hub',
+        contentType: 'avatar_item',
+        category: 'Avatares',
+        titleIdHex: null,
+        version: '1.0.0',
+        priceLabel: 'Gratuito (Ecossistema Local)',
+        isFree: true,
+        fileSizeBytes: 312,
+        sha256Expected: 'abc123',
+        downloadUrl: 'hub://catalog/avatar-visor-nxe',
+        coverPath: null,
+        screenshots: [],
+        xeniaCompatibilityNote: 'Avatar do Hub.',
+        installTargetKind: 'hub_avatar_item',
+        sourceOrigin: 'hub_catalog',
+        payloadMetadataJson: '{}',
+        ownedByActiveProfile: false,
+        installedVersion: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
     let seq = 10;
 
     const recompute = (pid: string) => {
@@ -359,6 +413,156 @@ test.beforeEach(async ({ page }) => {
             sessions.unshift(sess);
             return structuredClone(sess);
           }
+          case 'get_xbox_connected_ecosystem': {
+            const active = profiles.find((p) => p.isActive) ?? profiles[0] ?? null;
+            return structuredClone({
+              profileId: active?.id ?? null,
+              network: {
+                checkedAt: now,
+                localApiBaseUrl: 'http://127.0.0.1:36090',
+                localApiRunning: true,
+                hostInternet: {
+                  layer: 'host_internet',
+                  title: '1. Internet no Computador',
+                  connected: true,
+                  statusLabel: 'Conectado',
+                  endpoint: '1.1.1.1:53',
+                  latencyMs: 10,
+                  detail: 'Sonda TCP neutra (sem Microsoft).',
+                },
+                xeniaProcess: {
+                  layer: 'xenia_process',
+                  title: '2. Conectividade do Processo Xenia',
+                  connected: false,
+                  statusLabel: 'Limitado ao build Guide LLE',
+                  endpoint: null,
+                  latencyMs: null,
+                  detail: 'XOnline requer fork Netplay.',
+                },
+                hubLocalApi: {
+                  layer: 'hub_local_api',
+                  title: '3. Serviços Próprios do Hub (API Local)',
+                  connected: true,
+                  statusLabel: 'Online (127.0.0.1)',
+                  endpoint: 'http://127.0.0.1:36090/health',
+                  latencyMs: 1,
+                  detail: 'API HTTP/1.1 local ativa.',
+                },
+                peerLan: {
+                  layer: 'peer_lan',
+                  title: '4. Conectividade Entre Consoles / Usuários',
+                  connected: false,
+                  statusLabel: 'Apenas Grupo Local no Hub',
+                  endpoint: 'http://127.0.0.1:36090/sessions',
+                  latencyMs: null,
+                  detail: 'Salas locais prontas.',
+                },
+                recentLogs: [],
+              },
+              authSessions,
+              avatar: avatarState,
+              privacy: {
+                profileId: active?.id ?? 'uxl-1',
+                onlineStatusVisibility: 'everyone',
+                friendsListVisibility: 'friends_only',
+                achievementsVisibility: 'everyone',
+                allowMessagesFrom: 'everyone',
+                allowSessionInvites: true,
+                networkMode: 'connected_hub',
+                preferredEndpoint: '',
+                updatedAt: now,
+              },
+              favoriteTitles: [],
+              friendRequests,
+              marketplaceItems,
+              downloads,
+              featureMatrix: [
+                {
+                  key: 'native_dash',
+                  title: 'Dashboard & Guide LLE',
+                  status: 'native_xenia',
+                  statusLabel: 'FUNCIONANDO NATIVAMENTE NO XENIA',
+                  detail: 'Execução real.',
+                },
+                {
+                  key: 'hub_api',
+                  title: 'API Local & Downloads',
+                  status: 'hub_integration',
+                  statusLabel: 'FUNCIONANDO POR INTEGRAÇÃO COM O HUB',
+                  detail: 'Loopback 127.0.0.1.',
+                },
+                {
+                  key: 'xonline',
+                  title: 'XOnline no Guide LLE',
+                  status: 'blocked_by_xenia',
+                  statusLabel: 'BLOQUEADO POR LIMITAÇÃO DO XENIA',
+                  detail: 'Stub implemented in netplay.',
+                },
+              ],
+            });
+          }
+          case 'probe_xbox_network_status':
+            return { localApiRunning: true };
+          case 'issue_xbox_auth_token': {
+            seq += 1;
+            const tok = `uch_xl_e2e_${seq}`;
+            const sess = {
+              id: `auth-${seq}`,
+              profileId: String(args?.profileId ?? 'uxl-1'),
+              tokenPrefix: tok.slice(0, 12),
+              deviceLabel: String(args?.deviceLabel ?? 'E2E'),
+              isRevoked: false,
+              createdAt: now,
+              lastUsedAt: null,
+              expiresAt: '2026-12-27T12:00:00Z',
+            };
+            authSessions.unshift(sess);
+            return structuredClone({ session: sess, bearerToken: tok });
+          }
+          case 'save_xbox_avatar_profile': {
+            const req = args?.request as Record<string, unknown>;
+            Object.assign(avatarState, req, { updatedAt: `2026-11-27T12:00:${seq++ % 60}Z` });
+            return structuredClone(avatarState);
+          }
+          case 'start_marketplace_download': {
+            seq += 1;
+            const item = marketplaceItems[0]!;
+            item.ownedByActiveProfile = true;
+            const dl = {
+              id: `dl-${seq}`,
+              profileId: String(args?.profileId ?? 'uxl-1'),
+              marketplaceItemId: item.id,
+              title: item.title,
+              contentType: item.contentType,
+              sourceUrl: 'http://127.0.0.1:36090/api/v1/marketplace/files/avatar-visor-nxe',
+              localTempPath: 'C:\\Downloads\\avatar-visor-nxe.verified',
+              installedPath: null as string | null,
+              backupPath: null,
+              status: 'completed',
+              bytesDownloaded: 312,
+              totalBytes: 312,
+              progressPercent: 100,
+              expectedSha256: 'abc123',
+              actualSha256: 'abc123',
+              integrityVerified: true,
+              errorMessage: null,
+              startedAt: now,
+              updatedAt: now,
+              completedAt: now,
+            };
+            downloads.unshift(dl);
+            return structuredClone(dl);
+          }
+          case 'install_marketplace_download': {
+            const dl = downloads.find((d) => d.id === args?.downloadId);
+            if (dl) {
+              dl.status = 'installed';
+              dl.installedPath = 'hub://avatar-wardrobe/avatar-visor-nxe';
+              (avatarState.unlockedItems as string[]).push('visor_suit');
+              marketplaceItems[0]!.installedVersion = '1.0.0';
+            }
+            return structuredClone(dl);
+          }
           default:
             return null;
         }
@@ -412,5 +616,28 @@ test('Universal Xbox Live UI E2E: profiles, switching isolation, Virtual Gold, a
   // Honest services & Xenia diagnostics tab
   await page.getByRole('button', { name: /Serviços & Xenia/i }).click();
   await expect(page.getByText(/Matriz Honesta de Compatibilidade/i)).toBeVisible();
+  await expect(page.getByText('FUNCIONANDO NATIVAMENTE NO XENIA')).toBeVisible();
+  await expect(page.getByText('BLOQUEADO POR LIMITAÇÃO DO XENIA')).toBeVisible();
   await expect(page.getByText('Xenia Guide LLE').first()).toBeVisible();
+
+  // Connected Ecosystem: Interactive Avatar Editor
+  await page.getByRole('button', { name: /^Avatar$/i }).click();
+  await expect(page.getByText(/Palco Interativo do Avatar/i)).toBeVisible();
+  await page.getByRole('button', { name: /Salvar Avatar no Perfil/i }).click();
+  await expect(page.getByText(/Avatar personalizado salvo no perfil Xbox 360/i)).toBeVisible();
+
+  // Connected Ecosystem: 4-Layer Real Network & Own Bearer Token Auth
+  await page.getByRole('button', { name: /Rede & API/i }).click();
+  await expect(page.getByText('1. Internet no Computador')).toBeVisible();
+  await expect(page.getByText('3. Serviços Próprios do Hub (API Local)')).toBeVisible();
+  await page.getByRole('button', { name: /Emitir Token Local do Hub/i }).click();
+  await expect(page.getByText(/Authorization: Bearer uch_xl_/i)).toBeVisible();
+
+  // Connected Ecosystem: Marketplace Download -> SHA-256 Verify -> Install
+  await page.getByRole('button', { name: /Marketplace/i }).click();
+  await expect(page.getByText('Traje Visor NXE + Headset')).toBeVisible();
+  await page.getByRole('button', { name: /Baixar & Verificar/i }).first().click();
+  await expect(page.getByText(/SHA-256 Verificado/i)).toBeVisible();
+  await page.getByRole('button', { name: /Instalar Conteúdo Verificado/i }).click();
+  await expect(page.getByText(/Conteúdo verificado instalado com segurança/i)).toBeVisible();
 });
