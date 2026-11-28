@@ -2,13 +2,13 @@
 //!
 //! Serves authentic Retail Metro 17559 `dash.xex` EPIX XML manifests (`dashhome.xml`
 //! and sub-manifests) using `dash.xex`'s own built-in Metro layouts:
-//! - `bing`        -> `epix://Template4HD.xur` (local Search via Retail `Dash.Search.xex` + Hub)
-//! - `home`        -> `epix://Template1HD.xur` (exact 9-slot asymmetric Metro Home: Disc, My Pins, Recent, 466x264 Hero, Kinect Central, Recommended)
+//! - `bing`        -> `epix://Template20HD.xur` (authentic native search tab launching Retail `Dash.Search.xex` via `search:` URI)
+//! - `home`        -> `epix://Template1HD.xur` (exact 9-slot asymmetric Metro Home: Disc, My Pins, Recent, 466x264 Featured, native slots)
 //! - `social`      -> `channel://BuiltIn.Social.Lua.Offline.xzp` (authentic Retail `socxzp` 3D Avatar stage: Friends, Avatar Store, Sign In or Out, real 3D Avatars + Gamertag + Gamerscore + 3x3 Achievements)
 //! - `games`       -> `epix://Template3HD.xur` (exact 10-slot Metro Games: My Games / Browse Games / Search Games left column peeking into Social + asymmetric feature tiles)
 //! - `tv & movies` -> `epix://Template8HD.xur` (local video library, players & sources)
 //! - `music`       -> `epix://Template8HD.xur` (local music library, playback & audio sources)
-//! - `apps`        -> `epix://Template8HD.xur` (installed apps, Avatar Editor & Hub tools)
+//! - `apps`        -> `epix://Template19HD.xur` (exact 9-slot Metro Apps layout: My Apps / Browse Apps / Search Apps + 2 large 352x264 + 4 bottom 174x130)
 //! - `settings`    -> `epix://template6hd.xur` (100% authentic Retail 17559 Settings 8-tile grid)
 //!
 //! Guardrails:
@@ -77,54 +77,26 @@ fn xml_escape(input: &str) -> String {
 /// (`channel://BuiltIn.Social.Lua.Offline.xzp`).
 pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> String {
     let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
-    let gt = xml_escape(if snap.gamertag.trim().is_empty() {
-        "Universal Live"
-    } else {
-        snap.gamertag.trim()
-    });
-    let gamerscore = snap.gamerscore;
-    let home_hero_desc = format!("Universal Live - {} ({}G)", gt, snap.gamerscore);
-    let party_beacons_desc = if snap.party_member_count > 0 || snap.active_beacons_count > 0 {
-        format!(
-            "Party ({}/8) &amp; Beacons ({})",
-            snap.party_member_count, snap.active_beacons_count
-        )
-    } else {
-        format!("Social &amp; Amigos ({} online)", snap.friends_online)
-    };
-    let lan_desc = if snap.open_sessions > 0 {
-        format!(
-            "System Link ({} sessoes | {} peers)",
-            snap.open_sessions, snap.lan_peers_paired
-        )
-    } else {
-        format!("Rede LAN ({} peers)", snap.lan_peers_paired)
-    };
-    let mkt_desc = format!(
-        "Universal Marketplace ({} itens)",
-        snap.marketplace_items_count
-    );
-    let profile_desc = format!("Conquistas &amp; Perfil ({}G)", snap.gamerscore);
 
-    let mut xml = String::with_capacity(22 * 1024);
+    let mut xml = String::with_capacity(20 * 1024);
     let _ = write!(
         xml,
         r##"<manifest>
     <id>nuihub</id>
     <defaultchannelid>HOME</defaultchannelid>
 
-    <!-- 1. BING / LOCAL SEARCH HUB (Authentic Retail Search Tab to the Left of Home) -->
+    <!-- 1. BING / NATIVE SEARCH HUB (8-Tab Retail Metro Leftmost Tab launching Dash.Search.xex via search: URI) -->
     <channel>
         <id>BING</id>
-        <channeldef layouttemplate="epix://Template4HD.xur">
+        <channeldef layouttemplate="epix://Template20HD.xur">
             <description>bing</description>
             <searchcontext>all</searchcontext>
 
-            <!-- Slot 1 (0,0) 174x130: Native Retail Dash.Search.xex -->
+            <!-- Slot 1 (0,0) 707x398: Primary Bing Search launching Retail Dash.Search.xex -->
             <slotgroup>
                 <slot>
-                    <name>Search</name>
-                    <description>Buscar no Console</description>
+                    <name>Bing Search</name>
+                    <description>bing</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -139,41 +111,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Transparent Local Search Banner -->
+            <!-- Slot 2 (711,0) 174x130: Search Games -->
             <slotgroup>
                 <slot>
-                    <name>Local Search</name>
-                    <description>Busca Local Universal Live (Zero Bing Cloud)</description>
-                    <shallowimg>{base}/assets/bing-search.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>search:</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- Slot 3 (445,0) 263x197: Browse Legal Hub Catalog -->
-            <slotgroup>
-                <slot>
-                    <name>Catalog</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- Slot 4 (0,134) 174x130: My Games -->
-            <slotgroup>
-                <slot>
-                    <name>My Games</name>
-                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
+                    <name>Search Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_SEARCH_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -183,55 +125,45 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                        <param>search:filter=games</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (0,268) 174x130: Recent -->
+            <!-- Slot 3 (711,134) 174x130: Search All (Peeks cleanly at mid-left of Home!) -->
             <slotgroup>
                 <slot>
-                    <name>Recent</name>
-                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
+                    <name>Search</name>
+                    <description>%EvResStr(IDS_SLOT_APPS_SEARCH_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_clock.png</param>
+                        <param>common://ico_64x_search.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
+                        <param>search:</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 6 (178,201) 263x197: Universal Live Hub -->
+            <!-- Slot 4 (711,268) 174x130: Search Movies and TV -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
+                    <name>Search Movies</name>
+                    <description>%EvResStr(IDS_SLOT_VIDEO_SEARCH_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_movie.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- Slot 7 (445,201) 263x197: LAN and System Link -->
-            <slotgroup>
-                <slot>
-                    <name>LAN Network</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:filter=video</param>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -252,30 +184,40 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 466x264: Large Asymmetric Central Featured Hero -->
+            <!-- Slot 2 (178,0) 466x264: Large Asymmetric Central Featured Slot -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live Portal</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-hero.png</shallowimg>
+                    <name>Featured Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_controller.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 3 (648,0) 174x130: Top-Right Featured (Kinect Central / Hub Local) -->
+            <!-- Slot 3 (648,0) 174x130: Top-Right (Browse Games) -->
             <slotgroup>
                 <slot>
-                    <name>Kinect Central</name>
-                    <description>Kinect Central (Hub Local)</description>
-                    <shallowimg>{base}/assets/kinect-central.png</shallowimg>
+                    <name>Browse Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_MARKETPLACE_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_marketplace.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -299,17 +241,21 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (648,134) 174x130: Mid-Right Highlight (Universal Marketplace) -->
+            <!-- Slot 5 (648,134) 174x130: Mid-Right (My Apps) -->
             <slotgroup>
                 <slot>
-                    <name>Universal Marketplace</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>My Apps</name>
+                    <description>%EvResStr(IDS_SLOT_APPS_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_apps.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <cmd>EcNavToURI</cmd>
+                        <param>applibrary:_LibraryType=apps;</param>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -333,15 +279,15 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (178,268) 231x130: Bottom-Center-Left (My Games) -->
+            <!-- Slot 7 (178,268) 231x130: Bottom-Center-Left (Installed Games) -->
             <slotgroup>
                 <slot>
-                    <name>My Games</name>
-                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
+                    <name>Installed Games</name>
+                    <description>Installed Games</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_controller.png</param>
+                        <param>common://ico_64x_installedgame.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -352,44 +298,51 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (412,268) 231x130: Bottom-Center-Right (Party and Beacons / Social) -->
+            <!-- Slot 8 (412,268) 231x130: Bottom-Center-Right (My Video Apps) -->
             <slotgroup>
                 <slot>
-                    <name>Social &amp; Party</name>
-                    <description>{party_beacons_desc}</description>
-                    <shallowimg>{base}/assets/social-live.png</shallowimg>
+                    <name>My Video Apps</name>
+                    <description>%EvResStr(IDS_SLOT_VIDEO_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_video.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToVideoLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 9 (648,268) 174x130: Bottom-Right Recommended (Rede LAN and System Link) -->
+            <!-- Slot 9 (648,268) 174x130: Bottom-Right (My Music Apps) -->
             <slotgroup>
                 <slot>
-                    <name>LAN Network</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <name>My Music Apps</name>
+                    <description>%EvResStr(IDS_SLOT_MUSIC_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_SongFile.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToMusicLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- 3. SOCIAL HUB (100% Authentic Retail 17559 Social 3D Avatar Channel: Friends, Avatar Store, Sign In or Out + Real 3D Avatars!) -->
+    <!-- 3. SOCIAL HUB (100% Authentic Retail 17559 Social 3D Avatar Channel: Friends, Activity Feed, Avatar Store, Sign In or Out + Real 3D Avatar) -->
     <channel>
         <id>social</id>
         <definitionpath>channel://BuiltIn.Social.Lua.Offline.xzp</definitionpath>
     </channel>
 
-    <!-- 4. GAMES HUB (Exact Retail 17559 10-Slot Layout via Template3HD.xur — Left Column My Games / Browse / Search peeks into Social!) -->
+    <!-- 4. GAMES HUB (Exact Retail 17559 10-Slot Layout via Template3HD.xur — Left Column My Games / Browse / Search peeks into Social) -->
     <channel>
         <id>GAMES</id>
         <metadata>
@@ -402,7 +355,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <description>%EvResStr(IDS_CHANNEL_GAMES_VUI_DISPLAY)%</description>
             <searchcontext>games</searchcontext>
 
-            <!-- Slot 1 (0,0) 174x130: My Games (Peeks on right of Social!) -->
+            <!-- Slot 1 (0,0) 174x130: My Games -->
             <slotgroup>
                 <slot>
                     <name>My Games</name>
@@ -421,7 +374,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Recent Games -->
+            <!-- Slot 2 (178,0) 263x197: Recent -->
             <slotgroup>
                 <slot>
                     <name>Recent Games</name>
@@ -444,11 +397,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Installed Games</name>
-                    <description>Jogos Instalados (HDD)</description>
+                    <description>Installed Games</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_installedgame.png</param>
+                        <param>common://ico_96x_installedgame.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -459,22 +412,26 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 4 (712,0) 231x130: Game Demos and Discovery -->
+            <!-- Slot 4 (712,0) 231x130: Games on Demand -->
             <slotgroup>
                 <slot>
-                    <name>Game Discovery</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>Games on Demand</name>
+                    <description>Games on Demand</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gond.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (0,134) 174x130: Browse Games (Peeks on right of Social!) -->
+            <!-- Slot 5 (0,134) 174x130: Browse Games -->
             <slotgroup>
                 <slot>
                     <name>Browse Games</name>
@@ -497,7 +454,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Game Add-ons</name>
-                    <description>Complementos &amp; DLC Local</description>
+                    <description>Game Add-ons</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -512,7 +469,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (0,268) 174x130: Search Games (Peeks on right of Social!) -->
+            <!-- Slot 7 (0,268) 174x130: Search Games -->
             <slotgroup>
                 <slot>
                     <name>Search Games</name>
@@ -526,57 +483,70 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>search:</param>
+                        <param>search:filter=games</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (178,201) 263x197: System Link and LAN Sessions -->
+            <!-- Slot 8 (178,201) 263x197: Game Demos -->
             <slotgroup>
                 <slot>
-                    <name>System Link Sessions</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <name>Game Demos</name>
+                    <description>Game Demos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_gamedemo.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 9 (445,201) 263x197: Achievements and Gamerscore -->
+            <!-- Slot 9 (445,201) 263x197: Game Videos -->
             <slotgroup>
                 <slot>
-                    <name>Profile Achievements</name>
-                    <description>{profile_desc}</description>
-                    <shallowimg>{base}/assets/profile-live.png</shallowimg>
+                    <name>Game Videos</name>
+                    <description>Game Videos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_GameVideos.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
+                        <cmd>EcNavToVideoLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 10 (712,268) 231x130: Universal Live Portal -->
+            <!-- Slot 10 (712,268) 231x130: My Pins -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live Portal</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
+                    <name>My Pins</name>
+                    <description>%EvResStr(IDS_SLOT_PINS_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- 5. TV AND MOVIES HUB (8-Slot Asymmetric Layout via Template8HD.xur - Local Video and Media Sources) -->
+    <!-- 5. TV AND MOVIES HUB (8-Slot Asymmetric Layout via Template8HD.xur - Native System Video and Media Functions Only) -->
     <channel>
         <id>VIDEO</id>
         <metadata>
@@ -586,7 +556,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             </property>
         </metadata>
         <channeldef layouttemplate="epix://Template8HD.xur">
-            <description>tv &amp; movies</description>
+            <description>%EvResStr(IDS_CHANNEL_VIDEO_VUI_DISPLAY)%</description>
             <searchcontext>video</searchcontext>
 
             <!-- Slot 1 (0,0) 174x130: My Video Apps -->
@@ -607,12 +577,16 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Local Video Library -->
+            <!-- Slot 2 (178,0) 263x197: System Video Player -->
             <slotgroup>
                 <slot>
-                    <name>Video Library</name>
-                    <description>Biblioteca de Videos Local</description>
-                    <shallowimg>{base}/assets/video-live.png</shallowimg>
+                    <name>System Video Player</name>
+                    <description>System Video Player</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_movie.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -621,11 +595,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 3 (445,0) 231x130: Picture Library -->
+            <!-- Slot 3 (445,0) 231x130: Picture Viewer -->
             <slotgroup>
                 <slot>
-                    <name>Picture Library</name>
-                    <description>Biblioteca de Imagens</description>
+                    <name>Picture Viewer</name>
+                    <description>Picture Viewer</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -639,7 +613,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 4 (0,134) 174x130: Browse Videos -->
+            <!-- Slot 4 (0,134) 174x130: Browse Movies and TV -->
             <slotgroup>
                 <slot>
                     <name>Browse Videos</name>
@@ -658,26 +632,25 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (445,134) 231x130: Local Players -->
+            <!-- Slot 5 (445,134) 231x130: TV -->
             <slotgroup>
                 <slot>
-                    <name>Video Players</name>
-                    <description>Players &amp; Fontes Locais</description>
+                    <name>TV</name>
+                    <description>TV</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_apps.png</param>
+                        <param>common://ico_64x_tv.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>applibrary:Category=4;_LibraryType=video;</param>
+                        <cmd>EcNavToVideoLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 6 (0,268) 174x130: Search Videos -->
+            <!-- Slot 6 (0,268) 174x130: Search Movies and TV -->
             <slotgroup>
                 <slot>
                     <name>Search Videos</name>
@@ -691,20 +664,20 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>search:</param>
+                        <param>search:filter=video</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (178,201) 263x197: Media Center / Local Sources -->
+            <!-- Slot 7 (178,201) 263x197: Windows Media Center -->
             <slotgroup>
                 <slot>
-                    <name>Media Sources</name>
-                    <description>Windows Media Center / Fontes</description>
+                    <name>Windows Media Center</name>
+                    <description>Windows Media Center</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_tv.png</param>
+                        <param>common://ico_64x_PC_white.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -714,23 +687,28 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (445,268) 231x130: Network Isolation -->
+            <!-- Slot 8 (445,268) 231x130: Video Apps -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live Network</name>
-                    <description>Universal Live - Isolamento Ativo</description>
-                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
+                    <name>Video Apps</name>
+                    <description>%EvResStr(IDS_SLOT_APPS_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_apps.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToURI</cmd>
+                        <param>applibrary:Category=4;_LibraryType=video;</param>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- 6. MUSIC HUB (8-Slot Asymmetric Layout via Template8HD.xur — Authentic Retail Music Category) -->
+    <!-- 6. MUSIC HUB (8-Slot Asymmetric Layout via Template8HD.xur — Native System Music Functions Only) -->
     <channel>
         <id>MUSIC</id>
         <metadata>
@@ -761,12 +739,16 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Local Music Library -->
+            <!-- Slot 2 (178,0) 263x197: System Music Player -->
             <slotgroup>
                 <slot>
-                    <name>Music Library</name>
-                    <description>Biblioteca Musical Local</description>
-                    <shallowimg>{base}/assets/music-live.png</shallowimg>
+                    <name>System Music Player</name>
+                    <description>System Music Player</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_groove.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -775,11 +757,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 3 (445,0) 231x130: Recent Media -->
+            <!-- Slot 3 (445,0) 231x130: Recent -->
             <slotgroup>
                 <slot>
                     <name>Recent</name>
-                    <description>Historico de Reproducao</description>
+                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -812,20 +794,20 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (445,134) 231x130: Picture Library -->
+            <!-- Slot 5 (445,134) 231x130: USB Music -->
             <slotgroup>
                 <slot>
-                    <name>Picture Library</name>
-                    <description>Biblioteca de Imagens</description>
+                    <name>USB Devices</name>
+                    <description>Portable Devices</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_pic.png</param>
+                        <param>common://ico_96x_USB.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToPictureLibrary</cmd>
+                        <cmd>EcNavToMusicLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -844,16 +826,16 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>search:</param>
+                        <param>search:filter=music</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (178,201) 263x197: Audio CD / Local Playback -->
+            <!-- Slot 7 (178,201) 263x197: Audio CD -->
             <slotgroup>
                 <slot>
-                    <name>Audio Playback</name>
-                    <description>Reproducao Local &amp; Audio CD</description>
+                    <name>Audio CD</name>
+                    <description>Audio CD</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -868,26 +850,30 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (445,268) 231x130: Universal Live Hub -->
+            <!-- Slot 8 (445,268) 231x130: Windows Media Center -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
+                    <name>Windows Media Center</name>
+                    <description>Windows Media Center</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_PC_white.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToMediaCenter</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- 7. APPS HUB (8-Slot Asymmetric Layout via Template8HD.xur - Installed Apps and Hub Tools) -->
+    <!-- 7. APPS HUB (Exact Retail 17559 9-Slot Asymmetric Layout via Template19HD.xur — Matches REF-A1!) -->
     <channel>
         <id>APPS</id>
-        <channeldef layouttemplate="epix://Template8HD.xur">
+        <channeldef layouttemplate="epix://Template19HD.xur">
             <description>%EvResStr(IDS_CHANNEL_APPS_VUI_DISPLAY)%</description>
             <searchcontext>apps</searchcontext>
 
@@ -910,34 +896,38 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Universal Live Hub Tools -->
+            <!-- Slot 2 (178,0) 352x264: Large Top-Left Feature (System Video Player) -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live Hub</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- Slot 3 (445,0) 231x130: Profile and Avatar -->
-            <slotgroup>
-                <slot>
-                    <name>Avatar &amp; Profile</name>
-                    <description>{gt} ({gamerscore}G)</description>
+                    <name>System Video Player</name>
+                    <description>System Video Player</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_CustomAvatar.png</param>
+                        <param>common://ico_96x_movie.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
+                        <cmd>EcNavToVideoLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 3 (534,0) 352x264: Large Top-Right Feature (System Music Player) -->
+            <slotgroup>
+                <slot>
+                    <name>System Music Player</name>
+                    <description>System Music Player</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_groove.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToMusicLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -961,25 +951,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (445,134) 231x130: Party and Beacons -->
-            <slotgroup>
-                <slot>
-                    <name>Party &amp; Beacons</name>
-                    <description>{party_beacons_desc}</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_ActivityFeed.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- Slot 6 (0,268) 174x130: Search Apps -->
+            <!-- Slot 5 (0,268) 174x130: Search Apps -->
             <slotgroup>
                 <slot>
                     <name>Search Apps</name>
@@ -993,37 +965,81 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>search:</param>
+                        <param>search:filter=apps</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (178,201) 263x197: Rede LAN and System Link -->
+            <!-- Slot 6 (178,268) 174x130: Picture Viewer -->
             <slotgroup>
                 <slot>
-                    <name>LAN Network</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <name>Picture Viewer</name>
+                    <description>Picture Viewer</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_pic.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToPictureLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (445,268) 231x130: Isolation Audit -->
+            <!-- Slot 7 (356,268) 174x130: Windows Media Center -->
             <slotgroup>
                 <slot>
-                    <name>Network Isolation</name>
-                    <description>Isolamento Microsoft (Zero MS)</description>
-                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
+                    <name>Windows Media Center</name>
+                    <description>Windows Media Center</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_PC_white.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToMediaCenter</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 8 (534,268) 174x130: My Pins -->
+            <slotgroup>
+                <slot>
+                    <name>My Pins</name>
+                    <description>%EvResStr(IDS_SLOT_PINS_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>applibrary:_LibraryType=apps;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 9 (712,268) 174x130: Recent -->
+            <slotgroup>
+                <slot>
+                    <name>Recent</name>
+                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -1107,7 +1123,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
 
             <slotgroup>
                 <slot>
-                    <name>Universal Live Account</name>
+                    <name>Account</name>
                     <description>%EvResStr(IDS_SLOT_SETTINGS_ACCOUNT_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
@@ -2286,17 +2302,20 @@ mod tests {
                 && p_apps < p_settings
         );
 
-        // Authentic Retail 17559 templates & native Social 3D channel
+        // Authentic Retail 17559 templates, native Bing search tab, & native Social 3D channel
+        assert!(xml.contains("epix://Template20HD.xur"));
         assert!(xml.contains("epix://Template1HD.xur"));
         assert!(xml.contains("channel://BuiltIn.Social.Lua.Offline.xzp"));
         assert!(xml.contains("epix://Template3HD.xur"));
         assert!(xml.contains("epix://Template8HD.xur"));
+        assert!(xml.contains("epix://Template19HD.xur"));
         assert!(xml.contains("epix://template6hd.xur"));
         assert!(xml.contains("slot://DiscInTray"));
-        assert!(xml.contains("Universal Live - AlphaLive360 (1250G)"));
-        assert!(xml.contains(
-            "http://127.0.0.1:36090/api/v1/universal-live/assets/home-hero.png</shallowimg>"
-        ));
+        // Strict immersion: ZERO Universal Live / Rede LAN / Isolamento tiles on the main Dashboard
+        assert!(!xml.contains("Universal Live"));
+        assert!(!xml.contains("Rede LAN"));
+        assert!(!xml.contains("Isolamento Microsoft"));
+        assert!(!xml.contains("Kinect Central"));
         assert!(!xml.contains(".png?"));
         assert!(!xml.contains(" & "));
         assert!(!xml.contains("Offline_Slot_Home.jpg"));
