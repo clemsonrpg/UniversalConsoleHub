@@ -939,11 +939,10 @@ pub fn issue_xbox_auth_token(
     app_handle: AppHandle,
     services: State<'_, AppServices>,
 ) -> Result<IssuedXboxAuthTokenDto, DomainError> {
-    let issued = services.xbox_connected_service().issue_auth_token(
-        &profile_id,
-        &device_label,
-        ttl_days,
-    )?;
+    let issued =
+        services
+            .xbox_connected_service()
+            .issue_auth_token(&profile_id, &device_label, ttl_days)?;
     let _ = app_handle.emit("xbox-live:updated", true);
     Ok(issued)
 }
@@ -1092,11 +1091,10 @@ pub async fn start_marketplace_download(
     services: State<'_, AppServices>,
 ) -> Result<XboxDownloadRecord, DomainError> {
     let svc = services.xbox_connected_service().clone();
-    let rec = tokio::task::spawn_blocking(move || {
-        svc.start_download(&profile_id, &marketplace_item_id)
-    })
-    .await
-    .map_err(|e| DomainError::Process(format!("falha na tarefa de download: {e}")))??;
+    let rec =
+        tokio::task::spawn_blocking(move || svc.start_download(&profile_id, &marketplace_item_id))
+            .await
+            .map_err(|e| DomainError::Process(format!("falha na tarefa de download: {e}")))??;
     let _ = app_handle.emit("xbox-live:updated", true);
     Ok(rec)
 }

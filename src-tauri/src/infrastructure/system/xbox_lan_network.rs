@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
+use std::net::{
+    Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -164,7 +166,12 @@ impl XboxLanNetworkRuntime {
     }
 
     pub fn broadcast_beacon_now(&self, kind: &str) {
-        let _ = send_discovery_beacon_once(&self.db, self.inner.discovery_port, self.lan_http_port(), kind);
+        let _ = send_discovery_beacon_once(
+            &self.db,
+            self.inner.discovery_port,
+            self.lan_http_port(),
+            kind,
+        );
     }
 
     pub fn shutdown(&self) {
@@ -496,7 +503,11 @@ pub fn send_peer_http_json(
         .write_all(req.as_bytes())
         .and_then(|_| stream.write_all(&body_bytes))
         .and_then(|_| stream.flush())
-        .map_err(|e| DomainError::Io(format!("falha ao enviar requisicao LAN para {addr_str}: {e}")))?;
+        .map_err(|e| {
+            DomainError::Io(format!(
+                "falha ao enviar requisicao LAN para {addr_str}: {e}"
+            ))
+        })?;
 
     let mut raw_resp = Vec::new();
     let _ = stream.read_to_end(&mut raw_resp);
@@ -515,9 +526,9 @@ pub fn send_peer_http_json(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
     let resp_body = &raw_resp[head_end + 4..];
-    let parsed: serde_json::Value = serde_json::from_slice(resp_body).unwrap_or_else(|_| {
-        serde_json::json!({ "raw": String::from_utf8_lossy(resp_body).to_string() })
-    });
+    let parsed: serde_json::Value = serde_json::from_slice(resp_body).unwrap_or_else(
+        |_| serde_json::json!({ "raw": String::from_utf8_lossy(resp_body).to_string() }),
+    );
 
     let connected_repo = XboxConnectedRepository::new(db.clone());
     let _ = connected_repo.record_network_log(
@@ -728,7 +739,11 @@ async fn handle_lan_connection(
         } else {
             "rejected"
         },
-        &format!("inbound LAN peer {} ({} bytes)", remote_addr.ip(), body.len()),
+        &format!(
+            "inbound LAN peer {} ({} bytes)",
+            remote_addr.ip(),
+            body.len()
+        ),
     );
     Ok(())
 }
@@ -860,7 +875,11 @@ fn route_lan_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1/lan/health") => {
             let Ok(id) = lan_repo.get_or_init_identity() else {
-                return (500, "Internal Server Error", serde_json::json!({ "error": "lan identity error" }));
+                return (
+                    500,
+                    "Internal Server Error",
+                    serde_json::json!({ "error": "lan identity error" }),
+                );
             };
             let active = resolve_local_active_profile(&live_repo);
             (
@@ -888,10 +907,18 @@ fn route_lan_request(
         // Mutual cryptographic pairing handshake requiring explicit 6-digit PIN match
         ("POST", "/api/v1/lan/pair/request") => {
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let Ok(my_id) = lan_repo.get_or_init_identity() else {
-                return (500, "Internal Server Error", serde_json::json!({ "error": "identity error" }));
+                return (
+                    500,
+                    "Internal Server Error",
+                    serde_json::json!({ "error": "identity error" }),
+                );
             };
             let peer_inst_id = body
                 .get("installationId")
@@ -1004,7 +1031,11 @@ fn route_lan_request(
                 nonce_a,
                 &nonce_b,
             );
-            let token_for_requester = format!("uch_lan_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let token_for_requester = format!(
+                "uch_lan_{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            );
             let inbound_hash = sha256_bytes_hex(token_for_requester.as_bytes());
             let expires_at = (Utc::now() + ChronoDuration::days(7))
                 .format("%Y-%m-%dT%H:%M:%SZ")
@@ -1053,7 +1084,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let _ = lan_repo.revoke_peer(&peer_auth.peer.installation_id);
-            (200, "OK", serde_json::json!({ "ok": true, "revoked": true }))
+            (
+                200,
+                "OK",
+                serde_json::json!({ "ok": true, "revoked": true }),
+            )
         }
 
         // Signed presence update
@@ -1063,7 +1098,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let xuid = body
                 .get("xuid")
@@ -1124,10 +1163,18 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let Some(local_profile) = resolve_local_active_profile(&live_repo) else {
-                return (404, "Not Found", serde_json::json!({ "error": "nenhum perfil ativo local" }));
+                return (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": "nenhum perfil ativo local" }),
+                );
             };
             let req_id = body
                 .get("id")
@@ -1173,7 +1220,11 @@ fn route_lan_request(
                 created_at,
             }) {
                 Ok(r) => (200, "OK", serde_json::json!({ "ok": true, "request": r })),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 
@@ -1184,10 +1235,17 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let req_id = body.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-            let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("accept");
+            let action = body
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("accept");
             let status = match action {
                 "accept" | "accepted" => "accepted",
                 "decline" | "declined" => "declined",
@@ -1197,7 +1255,11 @@ fn route_lan_request(
             if let Ok(Some(_)) = lan_repo.get_remote_friend_request(req_id) {
                 match lan_repo.respond_remote_friend_request(req_id, status) {
                     Ok(r) => (200, "OK", serde_json::json!({ "ok": true, "request": r })),
-                    Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                    Err(e) => (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({ "error": e.to_string() }),
+                    ),
                 }
             } else if status == "accepted" {
                 // Fallback if request row was reconciled by XUID
@@ -1216,18 +1278,24 @@ fn route_lan_request(
                         .get("responderGamerscore")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(peer_auth.peer.active_gamerscore);
-                    if let Ok(up) = lan_repo.upsert_remote_friend_request(UpsertRemoteFriendRequestInput {
-                        id: if req_id.is_empty() { Uuid::new_v4().to_string() } else { req_id.to_string() },
-                        direction: "outgoing".to_string(),
-                        local_profile_id: local_profile.id,
-                        peer_installation_id: peer_auth.peer.installation_id,
-                        remote_xuid,
-                        remote_gamertag: remote_gt,
-                        remote_gamerscore: remote_gs,
-                        message: String::new(),
-                        status: "pending".to_string(),
-                        created_at: now_utc_rfc3339(),
-                    }) {
+                    if let Ok(up) =
+                        lan_repo.upsert_remote_friend_request(UpsertRemoteFriendRequestInput {
+                            id: if req_id.is_empty() {
+                                Uuid::new_v4().to_string()
+                            } else {
+                                req_id.to_string()
+                            },
+                            direction: "outgoing".to_string(),
+                            local_profile_id: local_profile.id,
+                            peer_installation_id: peer_auth.peer.installation_id,
+                            remote_xuid,
+                            remote_gamertag: remote_gt,
+                            remote_gamerscore: remote_gs,
+                            message: String::new(),
+                            status: "pending".to_string(),
+                            created_at: now_utc_rfc3339(),
+                        })
+                    {
                         let _ = lan_repo.respond_remote_friend_request(&up.id, "accepted");
                     }
                 }
@@ -1244,7 +1312,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             if let Some(local_profile) = resolve_local_active_profile(&live_repo) {
                 let remote_xuid = body
@@ -1263,10 +1335,18 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let Some(local_profile) = resolve_local_active_profile(&live_repo) else {
-                return (404, "Not Found", serde_json::json!({ "error": "nenhum perfil ativo local" }));
+                return (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": "nenhum perfil ativo local" }),
+                );
             };
             let msg_id = body
                 .get("id")
@@ -1296,9 +1376,17 @@ fn route_lan_request(
                 .trim()
                 .to_string();
             if text.is_empty() || text.len() > 2000 {
-                return (400, "Bad Request", serde_json::json!({ "error": "corpo de mensagem invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "corpo de mensagem invalido" }),
+                );
             }
-            let msg_type = match body.get("messageType").and_then(|v| v.as_str()).unwrap_or("text") {
+            let msg_type = match body
+                .get("messageType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
+            {
                 "game_invite" => "game_invite",
                 "party_invite" => "party_invite",
                 "system" => "system",
@@ -1329,7 +1417,11 @@ fn route_lan_request(
                     "OK",
                     serde_json::json!({ "ok": true, "id": msg_id, "deduplicated": !inserted }),
                 ),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 
@@ -1340,7 +1432,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let id = body
                 .get("id")
@@ -1349,7 +1445,11 @@ fn route_lan_request(
                 .unwrap_or("")
                 .to_string();
             if id.is_empty() {
-                return (400, "Bad Request", serde_json::json!({ "error": "session id obrigatorio" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "session id obrigatorio" }),
+                );
             }
             let participants: Vec<LanSessionParticipant> = body
                 .get("participants")
@@ -1438,7 +1538,11 @@ fn route_lan_request(
                     .unwrap_or(now),
             }) {
                 Ok(s) => (200, "OK", serde_json::json!({ "ok": true, "session": s })),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 
@@ -1449,7 +1553,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let session_id = body.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             let participant = LanSessionParticipant {
@@ -1468,7 +1576,11 @@ fn route_lan_request(
             };
             match lan_repo.join_lan_session(session_id, participant) {
                 Ok(s) => (200, "OK", serde_json::json!({ "ok": true, "session": s })),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 
@@ -1478,7 +1590,11 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let session_id = body.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             let xuid = body
@@ -1487,7 +1603,11 @@ fn route_lan_request(
                 .unwrap_or(&peer_auth.peer.active_profile_xuid);
             match lan_repo.leave_lan_session(session_id, xuid) {
                 Ok(s) => (200, "OK", serde_json::json!({ "ok": true, "session": s })),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 
@@ -1498,10 +1618,18 @@ fn route_lan_request(
                 Err(resp) => return resp,
             };
             let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                return (400, "Bad Request", serde_json::json!({ "error": "JSON invalido" }));
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON invalido" }),
+                );
             };
             let Some(local_profile) = resolve_local_active_profile(&live_repo) else {
-                return (404, "Not Found", serde_json::json!({ "error": "nenhum perfil ativo local" }));
+                return (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": "nenhum perfil ativo local" }),
+                );
             };
             let now = now_utc_rfc3339();
             let session_id = body
@@ -1534,7 +1662,13 @@ fn route_lan_request(
                 .unwrap_or(&peer_auth.peer.active_gamertag)
                 .to_string();
 
-            if !session_id.is_empty() && lan_repo.get_lan_session(&session_id).ok().flatten().is_none() {
+            if !session_id.is_empty()
+                && lan_repo
+                    .get_lan_session(&session_id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            {
                 let _ = lan_repo.upsert_lan_session(UpsertLanSessionInput {
                     id: session_id.clone(),
                     host_installation_id: peer_auth.peer.installation_id.clone(),
@@ -1601,7 +1735,169 @@ fn route_lan_request(
                 created_at: now,
             }) {
                 Ok(inv) => (200, "OK", serde_json::json!({ "ok": true, "invite": inv })),
-                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+
+        // Phase 7 — Signed Hub-to-Hub Party Sync & Party Invites + Beacons
+        ("POST", "/api/v1/lan/sync/party") => {
+            if let Err(resp) = verify_signed_lan_peer(&lan_repo, req) {
+                return resp;
+            }
+            let Ok(party) = serde_json::from_slice::<
+                crate::infrastructure::db::xbox_phase7_repo::UniversalPartyRecord,
+            >(&req.body) else {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON de Party inválido" }),
+                );
+            };
+            let phase7_repo =
+                crate::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository::new(db.clone());
+            match phase7_repo.upsert_synced_party(&party) {
+                Ok(saved) => (200, "OK", serde_json::json!({ "ok": true, "party": saved })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+
+        ("POST", "/api/v1/lan/sync/party-invite") => {
+            let peer_auth = match verify_signed_lan_peer(&lan_repo, req) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON inválido" }),
+                );
+            };
+            let Some(local_profile) = resolve_local_active_profile(&live_repo) else {
+                return (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": "Nenhum perfil local ativo" }),
+                );
+            };
+            let phase7_repo =
+                crate::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository::new(db.clone());
+            let party_id = body
+                .get("partyId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sender_xuid = body
+                .get("senderXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sender_gt = body
+                .get("senderGamertag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Amigo LAN")
+                .to_string();
+            let message = body
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Convite de Party LAN");
+            if let Some(party_val) = body.get("party") {
+                if let Ok(party_rec) = serde_json::from_value::<
+                    crate::infrastructure::db::xbox_phase7_repo::UniversalPartyRecord,
+                >(party_val.clone())
+                {
+                    let _ = phase7_repo.upsert_synced_party(&party_rec);
+                }
+            }
+            match phase7_repo.record_party_invite(
+                body.get("id").and_then(|v| v.as_str()),
+                &party_id,
+                "incoming",
+                &local_profile.id,
+                &peer_auth.peer.installation_id,
+                &sender_xuid,
+                &sender_gt,
+                &local_profile.xuid,
+                &local_profile.gamertag,
+                message,
+            ) {
+                Ok(inv) => (200, "OK", serde_json::json!({ "ok": true, "invite": inv })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+
+        ("POST", "/api/v1/lan/sync/beacon") => {
+            let peer_auth = match verify_signed_lan_peer(&lan_repo, req) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON inválido" }),
+                );
+            };
+            let phase7_repo =
+                crate::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository::new(db.clone());
+            let author_xuid = body
+                .get("authorXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let author_gt = body
+                .get("authorGamertag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Amigo LAN")
+                .to_string();
+            let title_id_hex = body
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let title_name = body
+                .get("titleName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Xbox 360")
+                .to_string();
+            let message = body
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match phase7_repo.record_beacon_or_activity(
+                &crate::infrastructure::db::xbox_phase7_repo::RecordBeaconActivityInput {
+                    id: body
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    profile_id: None,
+                    author_xuid,
+                    author_gamertag: author_gt,
+                    installation_id: peer_auth.peer.installation_id,
+                    kind: "beacon".to_string(),
+                    title_id_hex,
+                    title_name,
+                    message,
+                },
+            ) {
+                Ok(b) => (200, "OK", serde_json::json!({ "ok": true, "beacon": b })),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
             }
         }
 

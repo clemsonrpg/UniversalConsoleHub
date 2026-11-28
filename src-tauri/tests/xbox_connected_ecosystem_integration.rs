@@ -53,9 +53,8 @@ fn http_request(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let payload = body.unwrap_or("");
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
-    );
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -98,7 +97,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -109,7 +108,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 49, "expected 49 STRICT tables at v7");
+        assert_eq!(tables.len(), 56, "expected 56 STRICT tables at v8");
         for t in [
             "xbox_live_auth_sessions",
             "xbox_live_avatar_profiles",
@@ -144,13 +143,11 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
         .xbox_connected_service()
         .local_api_port()
         .expect("local loopback HTTP API must be listening");
-    assert!(
-        services
-            .xbox_connected_service()
-            .local_api_base_url()
-            .unwrap()
-            .starts_with("http://127.0.0.1:")
-    );
+    assert!(services
+        .xbox_connected_service()
+        .local_api_base_url()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
 
     let p1 = services
         .xbox_live_service()
@@ -196,12 +193,10 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
     assert!(ok_body.contains("\"valid\":true"));
     assert!(ok_body.contains(&p1.xuid));
 
-    assert!(
-        services
-            .xbox_connected_service()
-            .revoke_auth_session(&issued.session.id)
-            .expect("revoke session")
-    );
+    assert!(services
+        .xbox_connected_service()
+        .revoke_auth_session(&issued.session.id)
+        .expect("revoke session"));
     let (revoked_status, _, _) = http_request(
         port,
         "GET",
@@ -354,7 +349,14 @@ fn resumable_http_range_download_sha256_verification_corrupt_rejection_and_backu
 
     // 4. Register user-authorized Title Update -> install into synthetic Xenia content folder WITH `.bak` backup!
     let xenia_dir = tmp.path().join("xenia_portable");
-    fs::create_dir_all(xenia_dir.join("content").join("0000000000000000").join("584111F7").join("000B0000")).unwrap();
+    fs::create_dir_all(
+        xenia_dir
+            .join("content")
+            .join("0000000000000000")
+            .join("584111F7")
+            .join("000B0000"),
+    )
+    .unwrap();
     fs::write(xenia_dir.join("portable.txt"), b"").unwrap();
     let fake_xenia_exe = xenia_dir.join("xenia_canary.exe");
     fs::write(&fake_xenia_exe, b"MZfake-xenia-exe").unwrap();
@@ -443,7 +445,8 @@ fn resumable_http_range_download_sha256_verification_corrupt_rejection_and_backu
 }
 
 #[test]
-fn avatar_persistence_native_avatar_editor_detection_friend_requests_favorites_privacy_and_comparison() {
+fn avatar_persistence_native_avatar_editor_detection_friend_requests_favorites_privacy_and_comparison(
+) {
     let tmp = TempDir::new().expect("tempdir");
     let db_path = tmp.path().join("social_avatar.db");
 
@@ -546,12 +549,10 @@ fn avatar_persistence_native_avatar_editor_detection_friend_requests_favorites_p
         assert_eq!(priv_rec.network_mode, "lan_bridge");
 
         // Toggle Favorite Title
-        assert!(
-            services
-                .xbox_connected_service()
-                .toggle_favorite_title(&p1.id, "584111F7", None, "Minecraft")
-                .expect("add fav")
-        );
+        assert!(services
+            .xbox_connected_service()
+            .toggle_favorite_title(&p1.id, "584111F7", None, "Minecraft")
+            .expect("add fav"));
 
         // Send Friend Request -> Accept -> Mutual Friends created!
         let fr = services
@@ -574,8 +575,14 @@ fn avatar_persistence_native_avatar_editor_detection_friend_requests_favorites_p
             .xbox_live_service()
             .get_overview(Some(&p2.id), &idle)
             .unwrap();
-        assert!(ov1.friends.iter().any(|f| f.friend_gamertag == "ArbiterBeta"));
-        assert!(ov2.friends.iter().any(|f| f.friend_gamertag == "SpartanAlpha"));
+        assert!(ov1
+            .friends
+            .iter()
+            .any(|f| f.friend_gamertag == "ArbiterBeta"));
+        assert!(ov2
+            .friends
+            .iter()
+            .any(|f| f.friend_gamertag == "SpartanAlpha"));
 
         // Head-to-head Achievement Comparison
         services
@@ -678,11 +685,19 @@ fn console_bridge_http_endpoints_and_binary_detection() {
     // 1. Verify binary detection distinguishes stock Xenia vs UCH-Live-Bridge-enabled Xenia
     let stock_exe = tmp.path().join("xenia_stock.exe");
     fs::write(&stock_exe, b"MZstock-xenia-canary-without-bridge").unwrap();
-    assert!(!XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(&stock_exe)));
+    assert!(!XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(
+        &stock_exe
+    )));
 
     let bridge_exe = tmp.path().join("xenia_uch_bridge.exe");
-    fs::write(&bridge_exe, b"MZxenia-canary\0uch_live_api_url\0uch_live_enabled\0").unwrap();
-    assert!(XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(&bridge_exe)));
+    fs::write(
+        &bridge_exe,
+        b"MZxenia-canary\0uch_live_api_url\0uch_live_enabled\0",
+    )
+    .unwrap();
+    assert!(XeniaCanaryAdapter::detect_uch_live_bridge_support(Some(
+        &bridge_exe
+    )));
 
     let prof = services
         .xbox_live_service()
@@ -830,12 +845,10 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         .get_ecosystem_snapshot(Some(&prof.id), None, false)
         .expect("ecosystem");
     assert!(
-        eco.network
-            .recent_logs
-            .iter()
-            .any(|l| l.layer == universal_console_hub_lib::domain::xbox_connected::NetworkLayerKind::XeniaProcess
-                && l.endpoint == "/api/v1/console/bootstrap"
-                && l.outcome == "ok"),
+        eco.network.recent_logs.iter().any(|l| l.layer
+            == universal_console_hub_lib::domain::xbox_connected::NetworkLayerKind::XeniaProcess
+            && l.endpoint == "/api/v1/console/bootstrap"
+            && l.outcome == "ok"),
         "real console HTTP requests must be recorded under layer 'xenia_process'"
     );
 

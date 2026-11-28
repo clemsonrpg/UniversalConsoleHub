@@ -38,6 +38,9 @@ pub struct UniversalLiveDashboardSnapshot {
     pub recent_titles_count: usize,
     pub external_blocked_count: usize,
     pub redirected_count: usize,
+    pub avatar_manifest_synced: bool,
+    pub party_member_count: usize,
+    pub active_beacons_count: usize,
     pub featured_catalog_titles: Vec<String>,
     pub online_friend_names: Vec<String>,
 }
@@ -1013,11 +1016,20 @@ pub fn render_dynamic_tile_png(tile_name: &str, snap: &UniversalLiveDashboardSna
             ),
         ),
         "social-live" => {
-            let top_friend = snap
-                .online_friend_names
-                .first()
-                .map(|n| format!("ONLINE: {}", n.to_ascii_uppercase()))
-                .unwrap_or_else(|| "PORTAL SOCIAL UCH".to_string());
+            let line3 = if let Some(n) = snap.online_friend_names.first() {
+                format!(
+                    "ONLINE: {} | PARTY {}/8",
+                    n.to_ascii_uppercase(),
+                    snap.party_member_count
+                )
+            } else if snap.party_member_count > 0 || snap.active_beacons_count > 0 {
+                format!(
+                    "PARTY: {}/8 | BEACONS: {}",
+                    snap.party_member_count, snap.active_beacons_count
+                )
+            } else {
+                "PORTAL SOCIAL UCH".to_string()
+            };
             (
                 [19u8, 86, 138], // Metro Social Blue
                 [58u8, 150, 221],
@@ -1027,7 +1039,7 @@ pub fn render_dynamic_tile_png(tile_name: &str, snap: &UniversalLiveDashboardSna
                     "PEDIDOS: {}  |  MSGS: {}",
                     snap.pending_requests, snap.unread_messages
                 ),
-                top_friend,
+                line3,
             )
         }
         "marketplace-live" => {
@@ -1064,7 +1076,15 @@ pub fn render_dynamic_tile_png(tile_name: &str, snap: &UniversalLiveDashboardSna
             [156u8, 136, 255],
             "PERFIL LIVE".to_string(),
             gt_upper,
-            format!("GAMERSCORE: {}G", snap.gamerscore),
+            format!(
+                "{}G | AVATAR 3D: {}",
+                snap.gamerscore,
+                if snap.avatar_manifest_synced {
+                    "GPD REAL"
+                } else {
+                    "PRONTO"
+                }
+            ),
             format!(
                 "CONQUISTAS: {} | JOGOS: {}",
                 snap.achievements_unlocked, snap.recent_titles_count
@@ -1513,6 +1533,9 @@ mod tests {
             recent_titles_count: 3,
             external_blocked_count: 5,
             redirected_count: 12,
+            avatar_manifest_synced: true,
+            party_member_count: 2,
+            active_beacons_count: 1,
             featured_catalog_titles: vec!["Tema Metro 17559".to_string()],
             online_friend_names: vec!["BetaFriend".to_string()],
         }

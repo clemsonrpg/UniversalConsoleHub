@@ -748,7 +748,9 @@ impl XboxLanRepository {
         Ok(self.list_peers_auth()?.into_iter().find(|m| {
             m.peer.trust_status == LanTrustStatus::Paired
                 && (m.peer.active_gamertag.eq_ignore_ascii_case(needle)
-                    || m.peer.active_profile_xuid.eq_ignore_ascii_case(&needle_upper)
+                    || m.peer
+                        .active_profile_xuid
+                        .eq_ignore_ascii_case(&needle_upper)
                     || m.peer.installation_id == needle)
         }))
     }
@@ -951,7 +953,11 @@ impl XboxLanRepository {
         input: RecordRemoteMessageInput,
     ) -> Result<bool, DomainError> {
         let now = now_utc_rfc3339();
-        let is_read = if input.direction == "outgoing" { 1i64 } else { 0i64 };
+        let is_read = if input.direction == "outgoing" {
+            1i64
+        } else {
+            0i64
+        };
         self.db.with_connection(|conn| {
             let inserted = conn
                 .execute(
@@ -1120,7 +1126,10 @@ impl XboxLanRepository {
             .ok_or_else(|| DomainError::NotFound(format!("lan session {}", input.id)))
     }
 
-    pub fn get_lan_session(&self, session_id: &str) -> Result<Option<LanSessionRecord>, DomainError> {
+    pub fn get_lan_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<LanSessionRecord>, DomainError> {
         self.db.with_connection(|conn| {
             conn.query_row(
                 "SELECT id, host_installation_id, host_xuid, host_gamertag, title_id_hex,
@@ -1207,12 +1216,12 @@ impl XboxLanRepository {
             .ok_or_else(|| DomainError::NotFound(format!("lan session {session_id}")))?;
         sess.participants
             .retain(|p| !p.xuid.eq_ignore_ascii_case(xuid));
-        let new_status = if sess.participants.is_empty() || sess.host_xuid.eq_ignore_ascii_case(xuid)
-        {
-            "closed"
-        } else {
-            sess.status.as_str()
-        };
+        let new_status =
+            if sess.participants.is_empty() || sess.host_xuid.eq_ignore_ascii_case(xuid) {
+                "closed"
+            } else {
+                sess.status.as_str()
+            };
         let now = now_utc_rfc3339();
         let p_json = serde_json::to_string(&sess.participants).unwrap_or_else(|_| "[]".to_string());
         self.db.with_connection(|conn| {
@@ -1361,7 +1370,9 @@ impl XboxLanRepository {
     // Row Mappers
     // -------------------------------------------------------------------------
 
-    fn map_peer_auth_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<LanPeerAuthMaterial, DomainError>> {
+    fn map_peer_auth_row(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<Result<LanPeerAuthMaterial, DomainError>> {
         let trust_raw: String = row.get(12)?;
         let trust_status = match LanTrustStatus::from_db_str(&trust_raw) {
             Ok(v) => v,

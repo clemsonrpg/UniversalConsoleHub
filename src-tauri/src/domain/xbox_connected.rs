@@ -389,7 +389,11 @@ pub fn validate_hex_color(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn validate_avatar_choice<'a>(raw: &'a str, allowed: &[&str], field: &str) -> Result<&'a str, DomainError> {
+pub fn validate_avatar_choice<'a>(
+    raw: &'a str,
+    allowed: &[&str],
+    field: &str,
+) -> Result<&'a str, DomainError> {
     let trimmed = raw.trim();
     if allowed.contains(&trimmed) {
         Ok(trimmed)
@@ -407,7 +411,10 @@ mod tests {
     #[test]
     fn validates_hex_colors_and_connected_feature_labels() {
         assert_eq!(validate_hex_color("#52b043", "#107C10"), "#52B043");
-        assert_eq!(validate_hex_color("javascript:alert(1)", "#107C10"), "#107C10");
+        assert_eq!(
+            validate_hex_color("javascript:alert(1)", "#107C10"),
+            "#107C10"
+        );
         assert_eq!(
             ConnectedFeatureStatus::NativeXenia.label_pt_br(),
             "FUNCIONANDO NATIVAMENTE NO XENIA"

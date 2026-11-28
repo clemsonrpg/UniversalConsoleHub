@@ -26,9 +26,17 @@ use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::xbox_connected_repo::{
     build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
 };
-use crate::infrastructure::db::xbox_lan_repo::XboxLanRepository;
+use crate::infrastructure::db::xbox_lan_repo::{UpsertLanSessionInput, XboxLanRepository};
 use crate::infrastructure::db::xbox_live_repo::{
     CreateXboxSessionInput, SendXboxMessageInput, UpsertXboxAchievementInput, XboxLiveRepository,
+};
+use crate::infrastructure::db::xbox_phase7_repo::{
+    CreatePartyInput, RecordBeaconActivityInput, UpsertAvatarItemInput, UpsertAvatarManifestInput,
+    XboxPhase7Repository, MAX_XBOX360_PARTY_MEMBERS,
+};
+use crate::infrastructure::system::universal_live_avatar::{
+    find_profile_dashboard_gpd, inspect_avatar_runtime_assets,
+    parse_avatar_manifest_from_gpd_bytes, X_AVATAR_METADATA_SIZE,
 };
 use crate::infrastructure::system::universal_live_epix::{
     build_dashhome_manifest_xml, build_lan_submanifest_xml, build_marketplace_submanifest_xml,
@@ -857,6 +865,7 @@ fn build_dashboard_snapshot(
     live_repo: &XboxLiveRepository,
     connected_repo: &XboxConnectedRepository,
     lan_repo: &XboxLanRepository,
+    phase7_repo: &XboxPhase7Repository,
     server: &ServerInner,
     console_auth_verified: bool,
     xuid_opt: Option<&str>,
@@ -974,6 +983,26 @@ fn build_dashboard_snapshot(
         .unwrap_or_default();
     let featured_catalog_titles: Vec<String> =
         catalog.iter().take(4).map(|it| it.title.clone()).collect();
+    let avatar_manifest_synced = profile_id_opt
+        .as_deref()
+        .and_then(|pid| phase7_repo.get_avatar_manifest(pid).ok().flatten())
+        .is_some();
+    let party_member_count = if !xuid.is_empty() {
+        phase7_repo
+            .get_active_party_for_xuid(&xuid)
+            .ok()
+            .flatten()
+            .map(|p| p.members.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let active_beacons_count = phase7_repo
+        .list_beacons_and_activity(30)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.kind == "beacon" && b.is_active)
+        .count();
 
     UniversalLiveDashboardSnapshot {
         hub_port: server.addr.port(),
@@ -1004,6 +1033,9 @@ fn build_dashboard_snapshot(
         recent_titles_count,
         external_blocked_count: server.external_blocked_count.load(Ordering::Relaxed),
         redirected_count: server.redirected_requests_count.load(Ordering::Relaxed),
+        avatar_manifest_synced,
+        party_member_count,
+        active_beacons_count,
         featured_catalog_titles,
         online_friend_names,
     }
@@ -3017,6 +3049,24 @@ fn dispatch_request(
                 }));
             }
 
+            // 6b. Pending incoming Party invites (Phase 7)
+            let phase7_repo_notif = XboxPhase7Repository::new(db.clone());
+            let party_invites = phase7_repo_notif
+                .list_party_invites(&profile.id)
+                .unwrap_or_default();
+            for pinv in party_invites
+                .iter()
+                .filter(|i| i.status == "pending" && i.direction == "incoming")
+                .take(2)
+            {
+                notifications.push(serde_json::json!({
+                    "id": format!("party_inv:{}", pinv.id),
+                    "category": "party_invite",
+                    "notifyType": 4,
+                    "text": format!("Convite de Party de {}", pinv.sender_gamertag),
+                }));
+            }
+
             HttpResponse::ok_json(&serde_json::json!({
                 "xuid": profile.xuid,
                 "notifications": notifications,
@@ -3026,6 +3076,49 @@ fn dispatch_request(
         ("GET", "/api/v1/console/party") => {
             let xuid_q = req.query_param("xuid");
             let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+
+            // 1. Check real Phase 7 Party (up to 8 members) first
+            if let Some(ref p) = profile {
+                if let Ok(Some(party)) = phase7_repo.get_active_party_for_xuid(&p.xuid) {
+                    let invites = phase7_repo.list_party_invites(&p.id).unwrap_or_default();
+                    let members: Vec<serde_json::Value> = party
+                        .members
+                        .iter()
+                        .map(|m| {
+                            serde_json::json!({
+                                "xuid": m.member_xuid,
+                                "onlineXuid": m.online_xuid,
+                                "gamertag": m.member_gamertag,
+                                "installationId": m.installation_id,
+                                "role": m.role,
+                                "presenceState": m.presence_state,
+                                "isMuted": m.is_muted,
+                                "isLocal": m.member_xuid.eq_ignore_ascii_case(&p.xuid),
+                            })
+                        })
+                        .collect();
+                    return HttpResponse::ok_json(&serde_json::json!({
+                        "inParty": true,
+                        "partyId": party.id,
+                        "sessionId": party.id,
+                        "leaderXuid": party.leader_xuid,
+                        "leaderGamertag": party.leader_gamertag,
+                        "isLeader": party.leader_xuid.eq_ignore_ascii_case(&p.xuid),
+                        "gameTitle": party.game_title,
+                        "maxMembers": party.max_members,
+                        "memberCount": members.len(),
+                        "members": members,
+                        "pendingInvites": invites.into_iter().filter(|i| i.status == "pending").collect::<Vec<_>>(),
+                        "openParties": phase7_repo.list_open_parties().unwrap_or_default(),
+                        "voiceChatSupported": false,
+                        "voiceChatStatus": "unavailable_in_xenia",
+                        "officialMicrosoftLive": false,
+                    }));
+                }
+            }
+
+            // 2. Fallback to open LAN/local sessions for backward compatibility with Phase 6
             let lan_sessions: Vec<_> = lan_repo
                 .list_lan_sessions()
                 .unwrap_or_default()
@@ -3050,6 +3143,7 @@ fn dispatch_request(
                         "onlineXuid": derive_independent_online_xuid(&p.xuid),
                         "gamertag": p.gamertag,
                         "installationId": p.installation_id,
+                        "role": if p.xuid.eq_ignore_ascii_case(&s.host_xuid) { "leader" } else { "member" },
                         "isLocal": profile.as_ref().is_some_and(|lp| lp.xuid.eq_ignore_ascii_case(&p.xuid)),
                     }));
                 }
@@ -3061,18 +3155,1000 @@ fn dispatch_request(
                         "xuid": profile.as_ref().map(|p| p.xuid.clone()).unwrap_or_default(),
                         "onlineXuid": profile.as_ref().map(|p| derive_independent_online_xuid(&p.xuid)).unwrap_or_default(),
                         "gamertag": gt,
+                        "role": "leader",
                         "isLocal": true,
                     }));
                 }
             }
+            let pending_invites = profile
+                .as_ref()
+                .map(|p| {
+                    phase7_repo
+                        .list_party_invites(&p.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|i| i.status == "pending")
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             HttpResponse::ok_json(&serde_json::json!({
                 "inParty": !members.is_empty(),
+                "partyId": active_session_id,
                 "sessionId": active_session_id,
                 "gameTitle": active_game_title,
+                "maxMembers": MAX_XBOX360_PARTY_MEMBERS,
                 "memberCount": members.len(),
                 "members": members,
+                "pendingInvites": pending_invites,
+                "openParties": phase7_repo.list_open_parties().unwrap_or_default(),
                 "voiceChatSupported": false,
                 "voiceChatStatus": "unavailable_in_xenia",
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("POST", "/api/v1/console/party/create") => {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Nenhum perfil ativo encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let inst_id = lan_repo
+                .get_or_init_identity()
+                .map(|i| i.installation_id)
+                .unwrap_or_else(|_| "local-hub".to_string());
+            let game_title = payload
+                .get("gameTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Dashboard Xbox 360 (Metro 17559)")
+                .to_string();
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let max_members = payload.get("maxMembers").and_then(|v| v.as_i64());
+            match phase7_repo.create_party(&CreatePartyInput {
+                id: None,
+                leader_installation_id: inst_id.clone(),
+                leader_xuid: profile.xuid.clone(),
+                leader_gamertag: profile.gamertag.clone(),
+                title_id_hex: title_id_hex.clone(),
+                game_title: game_title.clone(),
+                max_members,
+                joinable: true,
+            }) {
+                Ok(party) => {
+                    let _ = phase7_repo.record_beacon_or_activity(&RecordBeaconActivityInput {
+                        id: None,
+                        profile_id: Some(profile.id.clone()),
+                        author_xuid: profile.xuid.clone(),
+                        author_gamertag: profile.gamertag.clone(),
+                        installation_id: inst_id,
+                        kind: "party_created".to_string(),
+                        title_id_hex,
+                        title_name: game_title,
+                        message: format!(
+                            "{} criou uma Party (ate {} jogadores)",
+                            profile.gamertag, party.max_members
+                        ),
+                    });
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "party": party,
+                        "voiceChatSupported": false,
+                        "voiceChatStatus": "unavailable_in_xenia",
+                    }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/join") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let party_id = payload
+                .get("partyId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let inst_id = lan_repo
+                .get_or_init_identity()
+                .map(|i| i.installation_id)
+                .unwrap_or_else(|_| "local-hub".to_string());
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.join_party(party_id, &profile.xuid, &profile.gamertag, &inst_id) {
+                Ok(party) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "party": party }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/leave") => {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let party_id = payload
+                .get("partyId")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    phase7_repo
+                        .get_active_party_for_xuid(&profile.xuid)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.id)
+                });
+            let Some(pid) = party_id else {
+                return HttpResponse::ok_json(&serde_json::json!({ "ok": true, "left": false }));
+            };
+            match phase7_repo.leave_party(&pid, &profile.xuid) {
+                Ok(party) => HttpResponse::ok_json(
+                    &serde_json::json!({ "ok": true, "left": true, "party": party }),
+                ),
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/kick") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let party_id = payload
+                .get("partyId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let target_xuid = payload
+                .get("targetXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.kick_party_member(party_id, &profile.xuid, target_xuid) {
+                Ok(party) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "party": party }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/transfer-leader") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let party_id = payload
+                .get("partyId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let new_leader_xuid = payload
+                .get("newLeaderXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.transfer_party_leader(party_id, &profile.xuid, new_leader_xuid) {
+                Ok(party) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "party": party }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/invite") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let recipient_gt = payload
+                .get("recipientGamertag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let recipient_xuid_opt = payload
+                .get("recipientXuid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let inst_id = lan_repo
+                .get_or_init_identity()
+                .map(|i| i.installation_id)
+                .unwrap_or_else(|_| "local-hub".to_string());
+            let party = match phase7_repo.get_active_party_for_xuid(&profile.xuid) {
+                Ok(Some(p)) => p,
+                _ => match phase7_repo.create_party(&CreatePartyInput {
+                    id: None,
+                    leader_installation_id: inst_id.clone(),
+                    leader_xuid: profile.xuid.clone(),
+                    leader_gamertag: profile.gamertag.clone(),
+                    title_id_hex: None,
+                    game_title: "Dashboard Xbox 360 (Metro 17559)".to_string(),
+                    max_members: Some(MAX_XBOX360_PARTY_MEMBERS as i64),
+                    joinable: true,
+                }) {
+                    Ok(p) => p,
+                    Err(e) => return HttpResponse::error(400, "Bad Request", &e.to_string()),
+                },
+            };
+
+            let all_profiles = live_repo.list_profiles().unwrap_or_default();
+            let local_target = all_profiles.iter().find(|p| {
+                recipient_xuid_opt.is_some_and(|rx| p.xuid.eq_ignore_ascii_case(rx))
+                    || (!recipient_gt.is_empty() && p.gamertag.eq_ignore_ascii_case(recipient_gt))
+            });
+            let target_xuid = local_target
+                .map(|p| p.xuid.clone())
+                .or_else(|| recipient_xuid_opt.map(ToString::to_string))
+                .unwrap_or_else(|| "E030000000000002".to_string());
+            let target_gt = local_target.map(|p| p.gamertag.clone()).unwrap_or_else(|| {
+                if recipient_gt.is_empty() {
+                    target_xuid.clone()
+                } else {
+                    recipient_gt.to_string()
+                }
+            });
+            let msg = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Venha para a minha Party no Universal Live!");
+
+            let invite_id = uuid::Uuid::new_v4().to_string();
+            let out_inv = phase7_repo.record_party_invite(
+                Some(&invite_id),
+                &party.id,
+                "outgoing",
+                &profile.id,
+                &inst_id,
+                &profile.xuid,
+                &profile.gamertag,
+                &target_xuid,
+                &target_gt,
+                msg,
+            );
+            if let Some(lt) = local_target {
+                let _ = phase7_repo.record_party_invite(
+                    Some(&format!("{invite_id}:in")),
+                    &party.id,
+                    "incoming",
+                    &lt.id,
+                    &inst_id,
+                    &profile.xuid,
+                    &profile.gamertag,
+                    &lt.xuid,
+                    &lt.gamertag,
+                    msg,
+                );
+            }
+            match out_inv {
+                Ok(inv) => HttpResponse::ok_json(
+                    &serde_json::json!({ "ok": true, "party": party, "invite": inv }),
+                ),
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/party/invite/respond") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let invite_id = payload
+                .get("inviteId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let accept = payload
+                .get("accept")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.respond_party_invite(invite_id, accept) {
+                Ok(inv) => {
+                    let mut party_joined = None;
+                    if accept {
+                        let inst_id = lan_repo
+                            .get_or_init_identity()
+                            .map(|i| i.installation_id)
+                            .unwrap_or_else(|_| "local-hub".to_string());
+                        if let Ok(p) = phase7_repo.join_party(
+                            &inv.party_id,
+                            &profile.xuid,
+                            &profile.gamertag,
+                            &inst_id,
+                        ) {
+                            party_joined = Some(p);
+                        }
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "invite": inv,
+                        "party": party_joined,
+                    }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        // =====================================================================
+        // Phase 7 — Real 3D Avatar GPD Manifest, Runtime Assets & Inventory
+        // =====================================================================
+        ("GET", "/api/v1/console/avatar") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let manifest = phase7_repo.get_avatar_manifest(&profile.id).ok().flatten();
+            let inventory = phase7_repo
+                .list_avatar_inventory(&profile.id)
+                .unwrap_or_default();
+            let xenia_root = std::env::var("UCH_XENIA_ROOT")
+                .ok()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .join("emulators")
+                        .join("XENIA_GUIDE_HUD")
+                });
+            let runtime_report = inspect_avatar_runtime_assets(&xenia_root);
+            let avatar_style = connected_repo
+                .get_or_default_avatar(
+                    &profile.id,
+                    runtime_report.avatar_asset_pack_present,
+                    runtime_report.avatar_editor_path.clone(),
+                )
+                .ok();
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "gamertag": profile.gamertag,
+                "hasBinaryManifest": manifest.is_some(),
+                "binaryManifest": manifest,
+                "avatarStyle": avatar_style,
+                "inventory": inventory,
+                "runtimeAssets": runtime_report,
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("POST", "/api/v1/console/avatar/sync-gpd") => {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let xenia_root = payload
+                .get("xeniaRoot")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var("UCH_XENIA_ROOT")
+                        .ok()
+                        .map(std::path::PathBuf::from)
+                })
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .join("emulators")
+                        .join("XENIA_GUIDE_HUD")
+                });
+            let runtime_report = inspect_avatar_runtime_assets(&xenia_root);
+
+            // Support either direct manifestHex (exact 1000 bytes / 2000 hex) or reading real FFFE07D1.gpd
+            let direct_hex = payload
+                .get("manifestHex")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.len() == X_AVATAR_METADATA_SIZE * 2);
+
+            let (manifest_hex, manifest_sha256, body_type_code, gpd_path_str, source) =
+                if let Some(hex_str) = direct_hex {
+                    let mut raw = Vec::with_capacity(X_AVATAR_METADATA_SIZE);
+                    let mut valid = true;
+                    for chunk in hex_str.as_bytes().chunks_exact(2) {
+                        if let Ok(b) = std::str::from_utf8(chunk)
+                            .ok()
+                            .and_then(|s| u8::from_str_radix(s, 16).ok())
+                            .ok_or(())
+                        {
+                            raw.push(b);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid || raw.len() != X_AVATAR_METADATA_SIZE {
+                        return HttpResponse::error(400, "Bad Request", "manifestHex inválido");
+                    }
+                    let sha = crate::domain::xbox_lan::sha256_bytes_hex(&raw).to_ascii_uppercase();
+                    let bt = payload
+                        .get("bodyTypeCode")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1);
+                    let src = payload
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("retail_avatar_editor")
+                        .to_string();
+                    (
+                        hex_str.to_ascii_uppercase(),
+                        sha,
+                        bt,
+                        payload
+                            .get("gpdPath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        src,
+                    )
+                } else {
+                    let gpd_path = payload
+                        .get("gpdPath")
+                        .and_then(|v| v.as_str())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| find_profile_dashboard_gpd(&xenia_root, &profile.xuid));
+                    let Some(gp) = gpd_path else {
+                        return HttpResponse::ok_json(&serde_json::json!({
+                            "ok": true,
+                            "synced": false,
+                            "reason": "gpd_not_found",
+                            "runtimeAssets": runtime_report,
+                        }));
+                    };
+                    let bytes = match std::fs::read(&gp) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return HttpResponse::error(
+                                400,
+                                "Bad Request",
+                                &format!("falha ao ler FFFE07D1.gpd: {e}"),
+                            )
+                        }
+                    };
+                    match parse_avatar_manifest_from_gpd_bytes(&bytes) {
+                        Ok(Some(parsed)) => (
+                            parsed.manifest_hex,
+                            parsed.manifest_sha256,
+                            parsed.body_type_code,
+                            gp.to_string_lossy().to_string(),
+                            "gpd_sync".to_string(),
+                        ),
+                        Ok(None) => {
+                            return HttpResponse::ok_json(&serde_json::json!({
+                                "ok": true,
+                                "synced": false,
+                                "reason": "avatar_setting_0x63E83FFF_not_yet_saved",
+                                "gpdPath": gp.to_string_lossy().to_string(),
+                                "runtimeAssets": runtime_report,
+                            }));
+                        }
+                        Err(e) => return HttpResponse::error(400, "Bad Request", &e),
+                    }
+                };
+
+            // Also register any locally discovered STFS 0x00009000 Avatar Items into inventory
+            for item in &runtime_report.discovered_stfs_items {
+                let _ = phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                    profile_id: profile.id.clone(),
+                    asset_id_hex: item.asset_id_hex.clone(),
+                    title_id_hex: item.title_id_hex.clone(),
+                    category: "prop".to_string(),
+                    subcategory: "stfs_00009000".to_string(),
+                    name: item.display_name.clone(),
+                    source_origin: "local_stfs_9000".to_string(),
+                    stfs_path: Some(item.file_path.clone()),
+                    is_equipped: false,
+                });
+            }
+
+            match phase7_repo.upsert_avatar_manifest(&UpsertAvatarManifestInput {
+                profile_id: profile.id.clone(),
+                xuid: profile.xuid.clone(),
+                manifest_hex,
+                manifest_sha256,
+                body_type_code,
+                source,
+                avatar_asset_pack_sha256: runtime_report.avatar_asset_pack_sha256.clone(),
+                gpd_path: gpd_path_str,
+            }) {
+                Ok(saved) => {
+                    let inst_id = lan_repo
+                        .get_or_init_identity()
+                        .map(|i| i.installation_id)
+                        .unwrap_or_else(|_| "local-hub".to_string());
+                    let _ = phase7_repo.record_beacon_or_activity(&RecordBeaconActivityInput {
+                        id: None,
+                        profile_id: Some(profile.id.clone()),
+                        author_xuid: profile.xuid.clone(),
+                        author_gamertag: profile.gamertag.clone(),
+                        installation_id: inst_id,
+                        kind: "avatar_updated".to_string(),
+                        title_id_hex: Some("584D07D1".to_string()),
+                        title_name: "Avatar Editor 3D".to_string(),
+                        message: format!("{} atualizou seu Avatar 3D Xbox 360", profile.gamertag),
+                    });
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "synced": true,
+                        "manifest": saved,
+                        "runtimeAssets": runtime_report,
+                    }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/avatar/award") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("FFFE07DF")
+                .to_string();
+            let asset_id_hex = payload
+                .get("assetIdHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = payload
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Avatar Award")
+                .to_string();
+            let category = payload
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("award")
+                .to_string();
+            let source_origin = payload
+                .get("sourceOrigin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("game_award")
+                .to_string();
+            match phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                profile_id: profile.id,
+                asset_id_hex,
+                title_id_hex,
+                category,
+                subcategory: payload
+                    .get("subcategory")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("general")
+                    .to_string(),
+                name,
+                source_origin,
+                stfs_path: payload
+                    .get("stfsPath")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                is_equipped: payload
+                    .get("isEquipped")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            }) {
+                Ok(item) => HttpResponse::ok_json(&serde_json::json!({ "ok": true, "item": item })),
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/avatar/equip") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let asset_id_hex = payload
+                .get("assetIdHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let equipped = payload
+                .get("equipped")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.equip_avatar_item(&profile.id, asset_id_hex, equipped) {
+                Ok(item) => HttpResponse::ok_json(&serde_json::json!({ "ok": true, "item": item })),
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        // =====================================================================
+        // Phase 7 — Beacons & Activity Feed (Independent replacement for Guide.Beacons.xex)
+        // =====================================================================
+        ("GET", "/api/v1/console/beacons") => {
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let items = phase7_repo
+                .list_beacons_and_activity(40)
+                .unwrap_or_default();
+            let active_beacons: Vec<_> = items
+                .iter()
+                .filter(|i| i.kind == "beacon" && i.is_active)
+                .cloned()
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "beacons": active_beacons,
+                "activityFeed": items,
+                "implementationKind": "independent_universal_live_module",
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("POST", "/api/v1/console/beacons/set") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let inst_id = lan_repo
+                .get_or_init_identity()
+                .map(|i| i.installation_id)
+                .unwrap_or_else(|_| "local-hub".to_string());
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let title_name = payload
+                .get("titleName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Xbox 360")
+                .to_string();
+            let message = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Quero jogar este titulo na LAN!")
+                .to_string();
+            match phase7_repo.record_beacon_or_activity(&RecordBeaconActivityInput {
+                id: None,
+                profile_id: Some(profile.id),
+                author_xuid: profile.xuid,
+                author_gamertag: profile.gamertag,
+                installation_id: inst_id,
+                kind: "beacon".to_string(),
+                title_id_hex,
+                title_name,
+                message,
+            }) {
+                Ok(beacon) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "beacon": beacon }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/beacons/clear") => {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.clear_active_beacons(&profile.xuid) {
+                Ok(cleared) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        // =====================================================================
+        // Phase 7 — Friends Block / Unblock (Parte 10.1)
+        // =====================================================================
+        ("GET", "/api/v1/console/friends/blocked") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::ok_json(&serde_json::json!({ "blocked": [] }));
+            };
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let blocked = phase7_repo
+                .list_blocked_users(&profile.id)
+                .unwrap_or_default();
+            HttpResponse::ok_json(&serde_json::json!({ "xuid": profile.xuid, "blocked": blocked }))
+        }
+
+        ("POST", "/api/v1/console/friends/block") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let target_xuid = payload
+                .get("targetXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let target_gt = payload
+                .get("targetGamertag")
+                .and_then(|v| v.as_str())
+                .unwrap_or(target_xuid);
+            let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.block_user(&profile.id, target_xuid, target_gt, reason) {
+                Ok(rec) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "blocked": rec }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/friends/unblock") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let target_xuid = payload
+                .get("targetXuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.unblock_user(&profile.id, target_xuid) {
+                Ok(unblocked) => HttpResponse::ok_json(
+                    &serde_json::json!({ "ok": true, "unblocked": unblocked }),
+                ),
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        // =====================================================================
+        // Phase 7 — Independent XSession Matchmaking Registry (Parte 18)
+        // =====================================================================
+        ("POST", "/api/v1/console/xsession/create") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let inst = lan_repo.get_or_init_identity().ok();
+            let inst_id = inst
+                .as_ref()
+                .map(|i| i.installation_id.clone())
+                .unwrap_or_else(|| "local-hub".to_string());
+            let sl_port = inst.as_ref().map(|i| i.system_link_port).unwrap_or(3074);
+            let title_id_hex = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .map(str::to_ascii_uppercase);
+            let game_title = payload
+                .get("gameTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Xbox 360 Match")
+                .to_string();
+            let max_players = payload
+                .get("maxPlayers")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(8)
+                .clamp(2, 16);
+            let xnkid_hex = payload
+                .get("xnkidHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let xnkey_hex = payload
+                .get("xnkeyHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let host_ip = payload
+                .get("hostLanIp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            let sid = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let now = now_utc_rfc3339();
+            let join_code = format!("XS{}", &sid.replace('-', "")[..6]).to_ascii_uppercase();
+            match lan_repo.upsert_lan_session(UpsertLanSessionInput {
+                id: sid,
+                host_installation_id: inst_id.clone(),
+                host_xuid: profile.xuid.clone(),
+                host_gamertag: profile.gamertag.clone(),
+                title_id_hex,
+                game_title,
+                session_mode: "system_link_lan".to_string(),
+                status: "open".to_string(),
+                max_players,
+                join_code,
+                host_lan_ip: host_ip,
+                system_link_port: sl_port,
+                xnkid_hex,
+                xnkey_hex,
+                qos_payload_hex: String::new(),
+                participants: vec![crate::domain::xbox_lan::LanSessionParticipant {
+                    installation_id: inst_id,
+                    xuid: profile.xuid,
+                    gamertag: profile.gamertag,
+                    joined_at: now.clone(),
+                }],
+                created_at: now.clone(),
+                updated_at: now,
+            }) {
+                Ok(sess) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "session": sess }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/xsession/state") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let session_id = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let status = match payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("open")
+            {
+                "open" | "in_game" | "closed" => {
+                    payload.get("status").and_then(|v| v.as_str()).unwrap()
+                }
+                _ => "open",
+            };
+            let existing = lan_repo
+                .list_lan_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|s| s.id == session_id);
+            let Some(mut sess) = existing else {
+                return HttpResponse::error(404, "Not Found", "XSession não encontrada");
+            };
+            let now = now_utc_rfc3339();
+            match lan_repo.upsert_lan_session(UpsertLanSessionInput {
+                id: sess.id.clone(),
+                host_installation_id: sess.host_installation_id,
+                host_xuid: sess.host_xuid,
+                host_gamertag: sess.host_gamertag,
+                title_id_hex: sess.title_id_hex,
+                game_title: sess.game_title,
+                session_mode: sess.session_mode,
+                status: status.to_string(),
+                max_players: sess.max_players,
+                join_code: sess.join_code,
+                host_lan_ip: sess.host_lan_ip,
+                system_link_port: sess.system_link_port,
+                xnkid_hex: sess.xnkid_hex,
+                xnkey_hex: sess.xnkey_hex,
+                qos_payload_hex: sess.qos_payload_hex,
+                participants: std::mem::take(&mut sess.participants),
+                created_at: sess.created_at,
+                updated_at: now,
+            }) {
+                Ok(updated) => {
+                    HttpResponse::ok_json(&serde_json::json!({ "ok": true, "session": updated }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/xsession/search") => {
+            let title_filter = req
+                .query_param("titleIdHex")
+                .map(|s| s.to_ascii_uppercase());
+            let sessions: Vec<_> = lan_repo
+                .list_lan_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.status != "closed")
+                .filter(|s| {
+                    title_filter.as_ref().is_none_or(|tf| {
+                        s.title_id_hex
+                            .as_deref()
+                            .is_some_and(|st| st.eq_ignore_ascii_case(tf))
+                    })
+                })
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "count": sessions.len(),
+                "sessions": sessions,
                 "officialMicrosoftLive": false,
             }))
         }
@@ -3410,14 +4486,18 @@ fn dispatch_request(
         }
 
         // Dynamic path routes
-        _ => dispatch_dynamic_route(
-            req,
-            &live_repo,
-            &connected_repo,
-            &lan_repo,
-            server,
-            console_auth_verified,
-        ),
+        _ => {
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            dispatch_dynamic_route(
+                req,
+                &live_repo,
+                &connected_repo,
+                &lan_repo,
+                &phase7_repo,
+                server,
+                console_auth_verified,
+            )
+        }
     }
 }
 
@@ -3426,6 +4506,7 @@ fn dispatch_dynamic_route(
     live_repo: &XboxLiveRepository,
     connected_repo: &XboxConnectedRepository,
     lan_repo: &XboxLanRepository,
+    phase7_repo: &XboxPhase7Repository,
     server: &ServerInner,
     console_auth_verified: bool,
 ) -> HttpResponse {
@@ -3445,6 +4526,7 @@ fn dispatch_dynamic_route(
                 live_repo,
                 connected_repo,
                 lan_repo,
+                phase7_repo,
                 server,
                 console_auth_verified,
                 xuid_q.as_deref(),

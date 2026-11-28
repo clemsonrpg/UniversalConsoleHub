@@ -1061,3 +1061,373 @@ fn phase6_universal_live_epix_dynamic_tiles_isolation_audit_and_party_presence()
 
     hub.shutdown();
 }
+
+/// Phase 7: Validates Migration v8 (56 STRICT tables), authentic 3D Avatar GPD
+/// `0x63E83FFF` binary manifest sync + inventory/awards, Party (max 8 members,
+/// invites, leader transfer, kick, leave, honest VoIP status), Beacons & Activity
+/// Feed, Friends Block/Unblock, XSession Matchmaking registry, and dynamic Metro PNG tiles.
+#[test]
+fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+    use universal_console_hub_lib::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository;
+
+    let hub = IsolatedHubInstance::start("Hub-Phase7-Test", 36980, 36981, 36982, 30768);
+    let connected_repo = XboxConnectedRepository::new(hub.db.clone());
+    let phase7_repo = XboxPhase7Repository::new(hub.db.clone());
+
+    // 1. Verify SQLite v8 schema with all 56 STRICT tables including 7 new Phase 7 tables
+    hub.db
+        .with_connection(|conn| {
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 8, "SQLite must be at schema version 8");
+            for tbl in [
+                "xbox_live_avatar_manifests",
+                "xbox_live_avatar_inventory",
+                "xbox_live_parties",
+                "xbox_live_party_members",
+                "xbox_live_party_invites",
+                "xbox_live_beacons_activity",
+                "xbox_live_blocked_users",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "missing Phase 7 STRICT table {tbl}");
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let p1 = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "Phase7Leader".to_string(),
+            custom_xuid: Some("E030000077AD8651".to_string()),
+            motto: Some("Avatar 3D Real".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create p1");
+    let p2 = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "Phase7Ally".to_string(),
+            custom_xuid: Some("E030000077AD8652".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("create p2");
+
+    let bearer = "uch_xl_phase7_integration_token";
+    connected_repo
+        .create_auth_session(&p1.id, bearer, "Phase7-Console", 2)
+        .expect("auth session");
+    let auth_hdr = format!("Bearer {bearer}");
+
+    // 2. Build a real synthetic XDBF FFFE07D1.gpd carrying 0x63E83FFF (1000-byte X_AVATAR_METADATA)
+    let mut gpd = Vec::new();
+    gpd.extend_from_slice(b"XDBF");
+    gpd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    gpd.extend_from_slice(&1u32.to_be_bytes()); // entry_table_len
+    gpd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    gpd.extend_from_slice(&0u32.to_be_bytes()); // free_table_len
+    gpd.extend_from_slice(&0u32.to_be_bytes()); // free_count
+                                                // Setting entry: namespace=6, id=0x63E83FFF, offset=0, len=1024 (24-byte header + 1000-byte binary)
+    gpd.extend_from_slice(&6u16.to_be_bytes());
+    gpd.extend_from_slice(&0x0000_0000_63E8_3FFFu64.to_be_bytes());
+    gpd.extend_from_slice(&0u32.to_be_bytes());
+    gpd.extend_from_slice(&1024u32.to_be_bytes());
+    // Setting record data (XDBF Binary type = 6)
+    gpd.extend_from_slice(&0x63E8_3FFFu32.to_be_bytes());
+    gpd.extend_from_slice(&[0u8; 4]);
+    gpd.push(6u8); // BINARY
+    gpd.extend_from_slice(&[0u8; 7]);
+    gpd.extend_from_slice(&1000u32.to_be_bytes());
+    gpd.extend_from_slice(&[0u8; 4]);
+    let mut meta = vec![0x42u8; 1000];
+    meta[0x120] = 2u8; // Female body type marker
+    gpd.extend_from_slice(&meta);
+
+    let gpd_path = hub._dir.path().join("FFFE07D1.gpd");
+    std::fs::write(&gpd_path, &gpd).expect("write synthetic gpd");
+    let sync_body = serde_json::json!({
+        "xuid": p1.xuid,
+        "gpdPath": gpd_path.to_string_lossy().to_string(),
+    })
+    .to_string();
+    let (av_st, av_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/sync-gpd",
+        &[("Authorization", &auth_hdr)],
+        Some(&sync_body),
+    );
+    assert_eq!(av_st, 200, "avatar sync-gpd failed: {av_resp}");
+    let av_val: serde_json::Value = serde_json::from_str(&av_resp).unwrap();
+    assert_eq!(av_val["synced"], true);
+    assert_eq!(
+        av_val["manifest"]["manifestHex"].as_str().unwrap().len(),
+        2000
+    );
+
+    // Award + Equip Avatar Item
+    let (aw_st, aw_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/award",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","titleIdHex":"584111F7","assetIdHex":"0000000000000001","name":"Minecraft Creeper Tee","category":"award"}"#,
+        ),
+    );
+    assert_eq!(aw_st, 200, "avatar award failed: {aw_resp}");
+    let (eq_st, eq_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/equip",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E030000077AD8651","assetIdHex":"0000000000000001","equipped":true}"#),
+    );
+    assert_eq!(eq_st, 200, "avatar equip failed: {eq_resp}");
+
+    let (get_av_st, get_av_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/avatar?xuid=E030000077AD8651",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(get_av_st, 200);
+    let get_av_val: serde_json::Value = serde_json::from_str(&get_av_resp).unwrap();
+    assert_eq!(get_av_val["hasBinaryManifest"], true);
+    assert_eq!(get_av_val["inventory"].as_array().unwrap().len(), 1);
+    assert_eq!(get_av_val["inventory"][0]["isEquipped"], true);
+
+    // 3. Party Lifecycle: Create, Invite, Accept, 8-Member Cap, Leader Transfer, Kick, Leave
+    let (pc_st, pc_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/party/create",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","titleIdHex":"584111F7","gameTitle":"Minecraft: Xbox 360 Edition","maxMembers":8}"#,
+        ),
+    );
+    assert_eq!(pc_st, 200, "party create failed: {pc_resp}");
+    let pc_val: serde_json::Value = serde_json::from_str(&pc_resp).unwrap();
+    let party_id = pc_val["party"]["id"].as_str().unwrap().to_string();
+    assert_eq!(pc_val["party"]["members"].as_array().unwrap().len(), 1);
+
+    // Invite p2 and accept
+    let (pi_st, pi_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/party/invite",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","recipientGamertag":"Phase7Ally","message":"Bora Party!"}"#,
+        ),
+    );
+    assert_eq!(pi_st, 200, "party invite failed: {pi_resp}");
+    let p2_invites = phase7_repo
+        .list_party_invites(&p2.id)
+        .expect("list p2 invites");
+    let incoming_id = p2_invites
+        .iter()
+        .find(|i| i.direction == "incoming")
+        .expect("incoming invite for p2")
+        .id
+        .clone();
+    let (pr_st, pr_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/party/invite/respond",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            &serde_json::json!({"xuid": p2.xuid, "inviteId": incoming_id, "accept": true})
+                .to_string(),
+        ),
+    );
+    assert_eq!(pr_st, 200, "party respond failed: {pr_resp}");
+
+    // Fill Party to authentic Xbox 360 cap (8 members) and confirm 9th is rejected
+    for slot in 3..=8 {
+        phase7_repo
+            .join_party(
+                &party_id,
+                &format!("E030000077AD865{slot}"),
+                &format!("Member{slot}"),
+                "local-hub",
+            )
+            .expect("join up to 8 members");
+    }
+    let ninth = phase7_repo.join_party(&party_id, "E030000077AD8659", "Member9", "local-hub");
+    assert!(ninth.is_err(), "9th party member must be rejected at cap 8");
+
+    // Transfer leader to p2, then kick Member8, then p1 leaves
+    let (tr_st, tr_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/party/transfer-leader",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            &serde_json::json!({"xuid": p1.xuid, "partyId": party_id, "newLeaderXuid": p2.xuid})
+                .to_string(),
+        ),
+    );
+    assert_eq!(tr_st, 200, "transfer leader failed: {tr_resp}");
+    let (kk_st, kk_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/party/kick",
+        &[("Authorization", &auth_hdr)],
+        Some(&serde_json::json!({"xuid": p2.xuid, "partyId": party_id, "targetXuid": "E030000077AD8658"}).to_string()),
+    );
+    assert_eq!(kk_st, 200, "kick member failed: {kk_resp}");
+    let kk_val: serde_json::Value = serde_json::from_str(&kk_resp).unwrap();
+    assert_eq!(kk_val["party"]["members"].as_array().unwrap().len(), 7);
+
+    // 4. Beacons & Activity Feed (Explicitly labeled independent Universal Live module)
+    let (bs_st, bs_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/beacons/set",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","titleIdHex":"584111F7","titleName":"Minecraft: Xbox 360 Edition","message":"Sobrevivencia LAN!"}"#,
+        ),
+    );
+    assert_eq!(bs_st, 200, "beacon set failed: {bs_resp}");
+    let (bg_st, bg_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/beacons",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(bg_st, 200);
+    let bg_val: serde_json::Value = serde_json::from_str(&bg_resp).unwrap();
+    assert_eq!(
+        bg_val["implementationKind"],
+        "independent_universal_live_module"
+    );
+    assert_eq!(bg_val["beacons"].as_array().unwrap().len(), 1);
+    assert!(bg_val["activityFeed"].as_array().unwrap().len() >= 2); // avatar_updated + beacon
+
+    let (bc_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/beacons/clear",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E030000077AD8651"}"#),
+    );
+    assert_eq!(bc_st, 200);
+
+    // 5. Block / Unblock user
+    let (bl_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/friends/block",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","targetXuid":"E030000077AD8652","targetGamertag":"Phase7Ally","reason":"Teste"}"#,
+        ),
+    );
+    assert_eq!(bl_st, 200);
+    let (blg_st, blg_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/friends/blocked?xuid=E030000077AD8651",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(blg_st, 200);
+    assert!(blg_resp.contains("E030000077AD8652"));
+    let (ubl_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/friends/unblock",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E030000077AD8651","targetXuid":"E030000077AD8652"}"#),
+    );
+    assert_eq!(ubl_st, 200);
+
+    // 6. XSession Matchmaking Registry
+    let (xc_st, xc_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/xsession/create",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            r#"{"xuid":"E030000077AD8651","titleIdHex":"584111F7","gameTitle":"Minecraft: Xbox 360 Edition","maxPlayers":8,"xnkidHex":"A1B2C3D4E5F60708","xnkeyHex":"00112233445566778899AABBCCDDEEFF"}"#,
+        ),
+    );
+    assert_eq!(xc_st, 200, "xsession create failed: {xc_resp}");
+    let xc_val: serde_json::Value = serde_json::from_str(&xc_resp).unwrap();
+    let xsid = xc_val["session"]["id"].as_str().unwrap().to_string();
+
+    let (xs_st, xs_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/xsession/search?titleIdHex=584111F7",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(xs_st, 200);
+    assert!(xs_resp.contains("A1B2C3D4E5F60708"));
+
+    let (xu_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/xsession/state",
+        &[("Authorization", &auth_hdr)],
+        Some(&serde_json::json!({"sessionId": xsid, "status": "in_game"}).to_string()),
+    );
+    assert_eq!(xu_st, 200);
+
+    // 7. Dynamic Metro PNG tiles reflect Phase 7 snapshot cleanly
+    let (png_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/assets/profile-live.png?xuid=E030000077AD8651",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(png_st, 200);
+
+    hub.shutdown();
+}

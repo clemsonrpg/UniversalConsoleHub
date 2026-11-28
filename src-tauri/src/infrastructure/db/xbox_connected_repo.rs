@@ -67,11 +67,7 @@ const INSTALL_TARGET_KINDS: &[&str] = &[
     "xenia_game_folder",
     "metadata_only",
 ];
-const SOURCE_ORIGINS: &[&str] = &[
-    "hub_catalog",
-    "user_local_source",
-    "authorized_http_source",
-];
+const SOURCE_ORIGINS: &[&str] = &["hub_catalog", "user_local_source", "authorized_http_source"];
 
 #[derive(Debug, Clone)]
 pub struct SaveXboxAvatarInput {
@@ -165,7 +161,10 @@ pub fn build_hub_catalog_payload(slug: &str) -> Option<(String, Vec<u8>)> {
   "license": "Hub Local Original Asset (Zero Microsoft Copyrighted Files)"
 }
 "##;
-            Some(("avatar-visor-nxe.json".to_string(), body.as_bytes().to_vec()))
+            Some((
+                "avatar-visor-nxe.json".to_string(),
+                body.as_bytes().to_vec(),
+            ))
         }
         "avatar-coroa-gold" => {
             let body = r##"{
@@ -178,7 +177,10 @@ pub fn build_hub_catalog_payload(slug: &str) -> Option<(String, Vec<u8>)> {
   "license": "Hub Local Original Asset (Zero Microsoft Copyrighted Files)"
 }
 "##;
-            Some(("avatar-coroa-gold.json".to_string(), body.as_bytes().to_vec()))
+            Some((
+                "avatar-coroa-gold.json".to_string(),
+                body.as_bytes().to_vec(),
+            ))
         }
         "theme-metro-17559" => {
             // Valid `ThemeManifest` accepted directly by `ThemePackageService::import_theme_package`.
@@ -291,7 +293,10 @@ pub fn build_hub_catalog_payload(slug: &str) -> Option<(String, Vec<u8>)> {
   "author": "Universal Console Hub"
 }
 "##;
-            Some(("dlc-local-channel.json".to_string(), body.as_bytes().to_vec()))
+            Some((
+                "dlc-local-channel.json".to_string(),
+                body.as_bytes().to_vec(),
+            ))
         }
         "system-avatar-asset-guide" => {
             let body = r##"{
@@ -565,8 +570,7 @@ impl XboxConnectedRepository {
         let body_type = validate_avatar_choice(&input.body_type, BODY_TYPES, "body_type")?;
         let hair_style = validate_avatar_choice(&input.hair_style, HAIR_STYLES, "hair_style")?;
         let eye_style = validate_avatar_choice(&input.eye_style, EYE_STYLES, "eye_style")?;
-        let facial_hair =
-            validate_avatar_choice(&input.facial_hair, FACIAL_HAIRS, "facial_hair")?;
+        let facial_hair = validate_avatar_choice(&input.facial_hair, FACIAL_HAIRS, "facial_hair")?;
         let outfit_style =
             validate_avatar_choice(&input.outfit_style, OUTFIT_STYLES, "outfit_style")?;
         let bottom_style =
@@ -1882,7 +1886,9 @@ impl XboxConnectedRepository {
             .optional()
             .map_err(|e| DomainError::Database(e.to_string()))?
             .transpose()?
-            .ok_or_else(|| DomainError::NotFound(format!("download '{download_id}' não encontrado")))
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("download '{download_id}' não encontrado"))
+            })
         })
     }
 
@@ -2047,33 +2053,35 @@ impl XboxConnectedRepository {
         let ct_raw: String = row.get(6)?;
         let shots_raw: String = row.get(16)?;
         let screenshots: Vec<String> = serde_json::from_str(&shots_raw).unwrap_or_default();
-        Ok(MarketplaceContentType::parse(&ct_raw).map(|content_type| MarketplaceItemRecord {
-            id: row.get(0).unwrap_or_default(),
-            slug: row.get(1).unwrap_or_default(),
-            title: row.get(2).unwrap_or_default(),
-            subtitle: row.get(3).unwrap_or_default(),
-            description: row.get(4).unwrap_or_default(),
-            publisher: row.get(5).unwrap_or_default(),
-            content_type,
-            category: row.get(7).unwrap_or_default(),
-            title_id_hex: row.get(8).unwrap_or(None),
-            version: row.get(9).unwrap_or_default(),
-            price_label: row.get(10).unwrap_or_default(),
-            is_free: row.get::<_, i64>(11).unwrap_or(1) != 0,
-            file_size_bytes: row.get(12).unwrap_or(0),
-            sha256_expected: row.get(13).unwrap_or_default(),
-            download_url: row.get(14).unwrap_or_default(),
-            cover_path: row.get(15).unwrap_or(None),
-            screenshots,
-            xenia_compatibility_note: row.get(17).unwrap_or_default(),
-            install_target_kind: row.get(18).unwrap_or_default(),
-            source_origin: row.get(19).unwrap_or_default(),
-            payload_metadata_json: row.get(20).unwrap_or_default(),
-            created_at: row.get(21).unwrap_or_default(),
-            updated_at: row.get(22).unwrap_or_default(),
-            owned_by_active_profile: row.get::<_, i64>(23).unwrap_or(0) != 0,
-            installed_version: row.get(24).unwrap_or(None),
-        }))
+        Ok(
+            MarketplaceContentType::parse(&ct_raw).map(|content_type| MarketplaceItemRecord {
+                id: row.get(0).unwrap_or_default(),
+                slug: row.get(1).unwrap_or_default(),
+                title: row.get(2).unwrap_or_default(),
+                subtitle: row.get(3).unwrap_or_default(),
+                description: row.get(4).unwrap_or_default(),
+                publisher: row.get(5).unwrap_or_default(),
+                content_type,
+                category: row.get(7).unwrap_or_default(),
+                title_id_hex: row.get(8).unwrap_or(None),
+                version: row.get(9).unwrap_or_default(),
+                price_label: row.get(10).unwrap_or_default(),
+                is_free: row.get::<_, i64>(11).unwrap_or(1) != 0,
+                file_size_bytes: row.get(12).unwrap_or(0),
+                sha256_expected: row.get(13).unwrap_or_default(),
+                download_url: row.get(14).unwrap_or_default(),
+                cover_path: row.get(15).unwrap_or(None),
+                screenshots,
+                xenia_compatibility_note: row.get(17).unwrap_or_default(),
+                install_target_kind: row.get(18).unwrap_or_default(),
+                source_origin: row.get(19).unwrap_or_default(),
+                payload_metadata_json: row.get(20).unwrap_or_default(),
+                created_at: row.get(21).unwrap_or_default(),
+                updated_at: row.get(22).unwrap_or_default(),
+                owned_by_active_profile: row.get::<_, i64>(23).unwrap_or(0) != 0,
+                installed_version: row.get(24).unwrap_or(None),
+            }),
+        )
     }
 
     fn map_download_row(

@@ -173,23 +173,23 @@ impl XboxLanService {
             ));
         }
 
-        let (target_ip, target_port) = if let Some(pid) = peer_installation_id.filter(|s| !s.is_empty()) {
-            let peer = self
-                .lan_repo
-                .get_peer(pid)?
-                .ok_or_else(|| DomainError::NotFound(format!("peer LAN '{pid}' nao descoberto")))?;
-            (peer.last_ip, peer.lan_http_port)
-        } else {
-            let ip = peer_ip
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DomainError::Validation(
-                        "informe peer_installation_id ou peer_ip para parear".to_string(),
-                    )
+        let (target_ip, target_port) =
+            if let Some(pid) = peer_installation_id.filter(|s| !s.is_empty()) {
+                let peer = self.lan_repo.get_peer(pid)?.ok_or_else(|| {
+                    DomainError::NotFound(format!("peer LAN '{pid}' nao descoberto"))
                 })?;
-            (ip.to_string(), peer_port.unwrap_or(36091))
-        };
+                (peer.last_ip, peer.lan_http_port)
+            } else {
+                let ip = peer_ip
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DomainError::Validation(
+                            "informe peer_installation_id ou peer_ip para parear".to_string(),
+                        )
+                    })?;
+                (ip.to_string(), peer_port.unwrap_or(36091))
+            };
 
         let my_id = self.lan_repo.get_or_init_identity()?;
         let active = self.resolve_active_profile(None)?;
@@ -309,13 +309,8 @@ impl XboxLanService {
             current_game_title: String::new(),
         })?;
 
-        let shared_secret = derive_pair_shared_secret(
-            code,
-            &my_id.installation_id,
-            remote_id,
-            &nonce_a,
-            nonce_b,
-        );
+        let shared_secret =
+            derive_pair_shared_secret(code, &my_id.installation_id, remote_id, &nonce_a, nonce_b);
         self.lan_repo.complete_peer_pairing(
             remote_id,
             &shared_secret,
@@ -395,7 +390,9 @@ impl XboxLanService {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("falha ao enviar pedido LAN");
-            return Err(DomainError::Io(format!("peer retornou HTTP {status}: {err}")));
+            return Err(DomainError::Io(format!(
+                "peer retornou HTTP {status}: {err}"
+            )));
         }
 
         self.lan_repo
@@ -426,11 +423,7 @@ impl XboxLanService {
             "accept" | "accepted" => "accepted",
             "decline" | "declined" => "declined",
             "cancel" | "cancelled" => "cancelled",
-            _ => {
-                return Err(DomainError::Validation(format!(
-                    "acao invalida '{action}'"
-                )))
-            }
+            _ => return Err(DomainError::Validation(format!("acao invalida '{action}'"))),
         };
 
         let updated = self
@@ -550,23 +543,27 @@ impl XboxLanService {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("falha ao entregar mensagem LAN");
-            return Err(DomainError::Io(format!("peer retornou HTTP {status}: {err}")));
+            return Err(DomainError::Io(format!(
+                "peer retornou HTTP {status}: {err}"
+            )));
         }
 
-        let _ = self.lan_repo.record_remote_message(RecordRemoteMessageInput {
-            id: msg_id.clone(),
-            local_profile_id: profile.id.clone(),
-            peer_installation_id: peer_auth.peer.installation_id,
-            direction: "outgoing".to_string(),
-            sender_xuid: profile.xuid,
-            sender_gamertag: profile.gamertag,
-            recipient_xuid: peer_auth.peer.active_profile_xuid,
-            recipient_gamertag: peer_auth.peer.active_gamertag,
-            subject: subj.to_string(),
-            body: trimmed.to_string(),
-            message_type: message_type.to_string(),
-            sent_at,
-        })?;
+        let _ = self
+            .lan_repo
+            .record_remote_message(RecordRemoteMessageInput {
+                id: msg_id.clone(),
+                local_profile_id: profile.id.clone(),
+                peer_installation_id: peer_auth.peer.installation_id,
+                direction: "outgoing".to_string(),
+                sender_xuid: profile.xuid,
+                sender_gamertag: profile.gamertag,
+                recipient_xuid: peer_auth.peer.active_profile_xuid,
+                recipient_gamertag: peer_auth.peer.active_gamertag,
+                subject: subj.to_string(),
+                body: trimmed.to_string(),
+                message_type: message_type.to_string(),
+                sent_at,
+            })?;
 
         self.lan_repo
             .list_remote_messages(&profile.id)?
@@ -807,7 +804,9 @@ impl XboxLanService {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("falha ao enviar convite LAN");
-            return Err(DomainError::Io(format!("peer retornou HTTP {status}: {err}")));
+            return Err(DomainError::Io(format!(
+                "peer retornou HTTP {status}: {err}"
+            )));
         }
 
         self.lan_repo.upsert_session_invite(UpsertLanInviteInput {
@@ -865,16 +864,12 @@ impl XboxLanService {
             .ok_or_else(|| DomainError::NotFound("nenhum perfil Xbox Live ativo".to_string()))?;
         let my_id = self.lan_repo.get_or_init_identity()?;
         let now = now_utc_rfc3339();
-        let existing = self
-            .lan_repo
-            .list_lan_sessions()?
-            .into_iter()
-            .find(|s| {
-                s.host_installation_id == my_id.installation_id
-                    && s.status != "closed"
-                    && ((!xnkid_hex.is_empty() && s.xnkid_hex.eq_ignore_ascii_case(xnkid_hex))
-                        || (xnkid_hex.is_empty() && s.session_mode == "system_link_lan"))
-            });
+        let existing = self.lan_repo.list_lan_sessions()?.into_iter().find(|s| {
+            s.host_installation_id == my_id.installation_id
+                && s.status != "closed"
+                && ((!xnkid_hex.is_empty() && s.xnkid_hex.eq_ignore_ascii_case(xnkid_hex))
+                    || (xnkid_hex.is_empty() && s.session_mode == "system_link_lan"))
+        });
         let (sess_id, join_code, created_at, participants) = if let Some(prev) = existing {
             (prev.id, prev.join_code, prev.created_at, prev.participants)
         } else {
@@ -1081,7 +1076,12 @@ impl XboxLanBridge for XboxLanService {
         peer_installation_id: &str,
         message: &str,
     ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
-        XboxLanService::send_friend_request_to_peer(self, local_profile_id, peer_installation_id, message)
+        XboxLanService::send_friend_request_to_peer(
+            self,
+            local_profile_id,
+            peer_installation_id,
+            message,
+        )
     }
 
     fn respond_remote_friend_request(
@@ -1098,7 +1098,12 @@ impl XboxLanBridge for XboxLanService {
         remote_xuid: &str,
         peer_installation_id: Option<&str>,
     ) -> Result<(), DomainError> {
-        XboxLanService::remove_remote_friend(self, local_profile_id, remote_xuid, peer_installation_id)
+        XboxLanService::remove_remote_friend(
+            self,
+            local_profile_id,
+            remote_xuid,
+            peer_installation_id,
+        )
     }
 
     fn send_message_to_peer(
@@ -1185,7 +1190,12 @@ impl XboxLanBridge for XboxLanService {
         session_id: &str,
         peer_installation_id: &str,
     ) -> Result<LanSessionInviteRecord, DomainError> {
-        XboxLanService::invite_peer_to_session(self, local_profile_id, session_id, peer_installation_id)
+        XboxLanService::invite_peer_to_session(
+            self,
+            local_profile_id,
+            session_id,
+            peer_installation_id,
+        )
     }
 
     fn respond_session_invite(

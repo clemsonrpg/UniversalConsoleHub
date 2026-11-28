@@ -31,9 +31,9 @@ pub fn run() {
                 .map(std::path::PathBuf::from)
                 .map(Ok)
                 .unwrap_or_else(|| {
-                    app.path()
-                        .app_local_data_dir()
-                        .map_err(|e| std::io::Error::other(format!("app_local_data_dir failed: {e}")))
+                    app.path().app_local_data_dir().map_err(|e| {
+                        std::io::Error::other(format!("app_local_data_dir failed: {e}"))
+                    })
                 })?;
             let db_path = app_data_dir.join("universal_console_hub.db");
             let backup_dir = app_data_dir.join("backups");

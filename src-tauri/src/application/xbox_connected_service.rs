@@ -362,8 +362,7 @@ impl XboxConnectedService {
             }
         };
 
-        let xenia_process =
-            Self::evaluate_xenia_process_layer(netplay, live_session, &recent_logs);
+        let xenia_process = Self::evaluate_xenia_process_layer(netplay, live_session, &recent_logs);
         let peer_lan = self.evaluate_peer_lan_layer(netplay);
         let local_api_base_url = self.local_api_base_url();
 
@@ -442,7 +441,8 @@ impl XboxConnectedService {
                 status_label: "Parado".to_string(),
                 endpoint: None,
                 latency_ms: None,
-                detail: "Servidor HTTP loopback do Universal Console Hub não está ativo.".to_string(),
+                detail: "Servidor HTTP loopback do Universal Console Hub não está ativo."
+                    .to_string(),
             };
         };
         let endpoint = format!("http://127.0.0.1:{port}/health");
@@ -874,7 +874,8 @@ impl XboxConnectedService {
                 cover_path: None,
                 screenshots: Vec::new(),
                 xenia_compatibility_note: req.xenia_compatibility_note.unwrap_or_else(|| {
-                    "Conteúdo autorizado fornecido pelo usuário, verificado via SHA-256.".to_string()
+                    "Conteúdo autorizado fornecido pelo usuário, verificado via SHA-256."
+                        .to_string()
                 }),
                 install_target_kind: req.install_target_kind,
                 source_origin,
@@ -927,10 +928,8 @@ impl XboxConnectedService {
 
         let resolved_url = self.resolve_download_url(&item.download_url)?;
         let temp_file_name = format!("{}_{}.part", item.slug, Uuid::new_v4().simple());
-        let temp_path = SecurityManager::ensure_within_base(
-            &self.downloads_dir,
-            Path::new(&temp_file_name),
-        )?;
+        let temp_path =
+            SecurityManager::ensure_within_base(&self.downloads_dir, Path::new(&temp_file_name))?;
 
         let rec = self
             .connected_repo
@@ -968,7 +967,10 @@ impl XboxConnectedService {
 
     pub fn resume_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
         let rec = self.connected_repo.get_download(download_id)?;
-        if matches!(rec.status, DownloadStatus::Completed | DownloadStatus::Installed) {
+        if matches!(
+            rec.status,
+            DownloadStatus::Completed | DownloadStatus::Installed
+        ) {
             return Ok(rec);
         }
         self.execute_download_pass(download_id, None)
@@ -1004,30 +1006,20 @@ impl XboxConnectedService {
             ));
         }
 
-        let verified_path = SecurityManager::validate_existing_file(Path::new(&rec.local_temp_path))?;
+        let verified_path =
+            SecurityManager::validate_existing_file(Path::new(&rec.local_temp_path))?;
         let item = self
             .connected_repo
             .get_marketplace_item(&rec.marketplace_item_id, Some(&rec.profile_id))?;
 
-        let (installed_path, backup_path): (String, Option<String>) = match item
-            .install_target_kind
-            .as_str()
-        {
-            "hub_avatar_item" => {
-                let mut slots: Vec<String> = Vec::new();
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&item.payload_metadata_json)
-                {
-                    if let Some(arr) = val.get("unlockItems").and_then(|v| v.as_array()) {
-                        for x in arr {
-                            if let Some(s) = x.as_str() {
-                                slots.push(s.to_string());
-                            }
-                        }
-                    }
-                }
-                if let Ok(raw) = fs::read_to_string(&verified_path) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let Some(arr) = val.get("unlockSlots").and_then(|v| v.as_array()) {
+        let (installed_path, backup_path): (String, Option<String>) =
+            match item.install_target_kind.as_str() {
+                "hub_avatar_item" => {
+                    let mut slots: Vec<String> = Vec::new();
+                    if let Ok(val) =
+                        serde_json::from_str::<serde_json::Value>(&item.payload_metadata_json)
+                    {
+                        if let Some(arr) = val.get("unlockItems").and_then(|v| v.as_array()) {
                             for x in arr {
                                 if let Some(s) = x.as_str() {
                                     slots.push(s.to_string());
@@ -1035,98 +1027,107 @@ impl XboxConnectedService {
                             }
                         }
                     }
+                    if let Ok(raw) = fs::read_to_string(&verified_path) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(arr) = val.get("unlockSlots").and_then(|v| v.as_array()) {
+                                for x in arr {
+                                    if let Some(s) = x.as_str() {
+                                        slots.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if slots.is_empty() {
+                        slots.push(item.slug.clone());
+                    }
+                    self.connected_repo
+                        .unlock_avatar_items(&rec.profile_id, &slots)?;
+                    (format!("hub://avatar-wardrobe/{}", item.slug), None)
                 }
-                if slots.is_empty() {
-                    slots.push(item.slug.clone());
+                "hub_theme_package" => {
+                    let stage_dir = self
+                        .downloads_dir
+                        .join(format!("theme_stage_{}", Uuid::new_v4().simple()));
+                    fs::create_dir_all(&stage_dir).map_err(|e| {
+                        DomainError::Io(format!("falha ao preparar pasta do tema: {e}"))
+                    })?;
+                    let stage_manifest = stage_dir.join("theme.json");
+                    fs::copy(&verified_path, &stage_manifest)
+                        .map_err(|e| DomainError::Io(format!("falha ao copiar theme.json: {e}")))?;
+                    let imported = self.theme_service.import_theme_package(&stage_dir);
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    let pkg = imported?;
+                    (pkg.installed_dir, None)
                 }
-                self.connected_repo
-                    .unlock_avatar_items(&rec.profile_id, &slots)?;
-                (format!("hub://avatar-wardrobe/{}", item.slug), None)
-            }
-            "hub_theme_package" => {
-                let stage_dir = self
-                    .downloads_dir
-                    .join(format!("theme_stage_{}", Uuid::new_v4().simple()));
-                fs::create_dir_all(&stage_dir).map_err(|e| {
-                    DomainError::Io(format!("falha ao preparar pasta do tema: {e}"))
-                })?;
-                let stage_manifest = stage_dir.join("theme.json");
-                fs::copy(&verified_path, &stage_manifest).map_err(|e| {
-                    DomainError::Io(format!("falha ao copiar theme.json: {e}"))
-                })?;
-                let imported = self.theme_service.import_theme_package(&stage_dir);
-                let _ = fs::remove_dir_all(&stage_dir);
-                let pkg = imported?;
-                (pkg.installed_dir, None)
-            }
-            "xenia_title_update" | "xenia_content_package" | "xenia_game_folder" => {
-                let (xenia_root, _) = self.resolve_configured_xenia();
-                let root = xenia_root.ok_or_else(|| {
-                    DomainError::Validation(
+                "xenia_title_update" | "xenia_content_package" | "xenia_game_folder" => {
+                    let (xenia_root, _) = self.resolve_configured_xenia();
+                    let root = xenia_root.ok_or_else(|| {
+                        DomainError::Validation(
                         "configure o Xenia Canary antes de instalar conteúdo na pasta do emulador"
                             .to_string(),
                     )
-                })?;
-                let layout = XeniaCanaryAdapter::resolve_storage_layout(&root);
-                let tid = item.title_id_hex.as_deref().ok_or_else(|| {
-                    DomainError::Validation(
-                        "Title ID (8 hex) obrigatório para instalar conteúdo na pasta do Xenia"
-                            .to_string(),
-                    )
-                })?;
-                let subdir = match item.install_target_kind.as_str() {
-                    "xenia_title_update" => "000B0000",
-                    "xenia_content_package" => "00000002",
-                    _ => "00007000",
-                };
-                fs::create_dir_all(&layout.content_dir).map_err(|e| {
-                    DomainError::Io(format!(
-                        "falha ao garantir pasta content do Xenia '{}': {e}",
-                        layout.content_dir.display()
-                    ))
-                })?;
-                let safe_name = sanitize_download_filename(&item.slug, &item.version);
-                let rel_target = PathBuf::from("0000000000000000")
-                    .join(tid)
-                    .join(subdir)
-                    .join(&safe_name);
-                let final_target =
-                    SecurityManager::ensure_within_base(&layout.content_dir, &rel_target)?;
-                if let Some(parent) = final_target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
+                    })?;
+                    let layout = XeniaCanaryAdapter::resolve_storage_layout(&root);
+                    let tid = item.title_id_hex.as_deref().ok_or_else(|| {
+                        DomainError::Validation(
+                            "Title ID (8 hex) obrigatório para instalar conteúdo na pasta do Xenia"
+                                .to_string(),
+                        )
+                    })?;
+                    let subdir = match item.install_target_kind.as_str() {
+                        "xenia_title_update" => "000B0000",
+                        "xenia_content_package" => "00000002",
+                        _ => "00007000",
+                    };
+                    fs::create_dir_all(&layout.content_dir).map_err(|e| {
                         DomainError::Io(format!(
-                            "falha ao criar pasta de conteúdo Xenia '{}': {e}",
-                            parent.display()
+                            "falha ao garantir pasta content do Xenia '{}': {e}",
+                            layout.content_dir.display()
                         ))
                     })?;
+                    let safe_name = sanitize_download_filename(&item.slug, &item.version);
+                    let rel_target = PathBuf::from("0000000000000000")
+                        .join(tid)
+                        .join(subdir)
+                        .join(&safe_name);
+                    let final_target =
+                        SecurityManager::ensure_within_base(&layout.content_dir, &rel_target)?;
+                    if let Some(parent) = final_target.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            DomainError::Io(format!(
+                                "falha ao criar pasta de conteúdo Xenia '{}': {e}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                    let backup = if final_target.is_file() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let bak_name = format!("{safe_name}.bak.{ts}");
+                        let bak_path = final_target.with_file_name(bak_name);
+                        fs::copy(&final_target, &bak_path).map_err(|e| {
+                            DomainError::Io(format!(
+                                "falha ao criar backup obrigatório '{}': {e}",
+                                bak_path.display()
+                            ))
+                        })?;
+                        Some(bak_path.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    fs::copy(&verified_path, &final_target).map_err(|e| {
+                        DomainError::Io(format!(
+                            "falha ao instalar conteúdo verificado em '{}': {e}",
+                            final_target.display()
+                        ))
+                    })?;
+                    (final_target.to_string_lossy().to_string(), backup)
                 }
-                let backup = if final_target.is_file() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let bak_name = format!("{safe_name}.bak.{ts}");
-                    let bak_path = final_target.with_file_name(bak_name);
-                    fs::copy(&final_target, &bak_path).map_err(|e| {
-                        DomainError::Io(format!(
-                            "falha ao criar backup obrigatório '{}': {e}",
-                            bak_path.display()
-                        ))
-                    })?;
-                    Some(bak_path.to_string_lossy().to_string())
-                } else {
-                    None
-                };
-                fs::copy(&verified_path, &final_target).map_err(|e| {
-                    DomainError::Io(format!(
-                        "falha ao instalar conteúdo verificado em '{}': {e}",
-                        final_target.display()
-                    ))
-                })?;
-                (final_target.to_string_lossy().to_string(), backup)
-            }
-            _ => (verified_path.to_string_lossy().to_string(), None),
-        };
+                _ => (verified_path.to_string_lossy().to_string(), None),
+            };
 
         self.connected_repo.mark_entitlement_installed(
             &rec.profile_id,
@@ -1134,8 +1135,11 @@ impl XboxConnectedService {
             &item.version,
             &installed_path,
         )?;
-        self.connected_repo
-            .mark_download_installed(download_id, &installed_path, backup_path.as_deref())
+        self.connected_repo.mark_download_installed(
+            download_id,
+            &installed_path,
+            backup_path.as_deref(),
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1280,9 +1284,8 @@ impl XboxConnectedService {
         max_bytes_this_pass: Option<usize>,
     ) -> Result<TransferOutcome, DomainError> {
         let (host_port, req_path) = parse_http_url(url)?;
-        let mut stream = StdTcpStream::connect(&host_port).map_err(|e| {
-            DomainError::Io(format!("falha ao conectar em '{host_port}': {e}"))
-        })?;
+        let mut stream = StdTcpStream::connect(&host_port)
+            .map_err(|e| DomainError::Io(format!("falha ao conectar em '{host_port}': {e}")))?;
         let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
 
@@ -1521,10 +1524,7 @@ impl XboxConnectedService {
             .and_then(|e| e.executable_path)
             .map(PathBuf::from)
             .filter(|p| p.is_file());
-        let root = exe
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
+        let root = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         (root, exe)
     }
 
