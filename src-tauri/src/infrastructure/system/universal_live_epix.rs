@@ -18,6 +18,16 @@
 //!   `dash.xex`'s native Segoe UI render all tile captions with zero overlapping bitmap text.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
+
+/// A real user-owned Xbox 360 title backed by an authorized PNG/JPEG cover inside `CoverCache`.
+#[derive(Debug, Clone)]
+pub struct FeaturedXbox360Game {
+    pub title: String,
+    pub title_id_hex: Option<String>,
+    pub cover_ext: String,
+    pub cover_path: PathBuf,
+}
 
 /// Live snapshot extracted from Universal Console Hub's SQLite database to populate
 /// Retail Metro 17559 EPIX manifests and dynamic tile graphics.
@@ -50,6 +60,7 @@ pub struct UniversalLiveDashboardSnapshot {
     pub active_beacons_count: usize,
     pub featured_catalog_titles: Vec<String>,
     pub online_friend_names: Vec<String>,
+    pub featured_games: Vec<FeaturedXbox360Game>,
 }
 
 fn xml_escape(input: &str) -> String {
@@ -67,6 +78,51 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
+fn fit_metro_caption(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let collected: String = trimmed.chars().take(max_chars).collect();
+    if let Some(space_idx) = collected.rfind(' ') {
+        if space_idx >= max_chars / 2 {
+            return collected[..space_idx].trim_end().to_string();
+        }
+    }
+    collected.trim_end().to_string()
+}
+
+fn render_featured_game_slot_xml(
+    slot_key: &str,
+    game: &FeaturedXbox360Game,
+    base: &str,
+    max_caption_chars: usize,
+) -> String {
+    let caption = xml_escape(&fit_metro_caption(&game.title, max_caption_chars));
+    let ext = if game.cover_ext.eq_ignore_ascii_case("jpg")
+        || game.cover_ext.eq_ignore_ascii_case("jpeg")
+    {
+        "jpg"
+    } else {
+        "png"
+    };
+    format!(
+        r##"            <slotgroup>
+                <slot>
+                    <name>{caption}</name>
+                    <description>{caption}</description>
+                    <shallowimg>{base}/covers/{slot_key}.{ext}</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+    )
+}
+
 /// Builds the live online Metro 17559 `dashhome.xml` manifest consumed natively by
 /// Retail `dash.xex`'s `Epix::HomepageMgr`.
 ///
@@ -77,6 +133,179 @@ fn xml_escape(input: &str) -> String {
 /// (`channel://BuiltIn.Social.Lua.Offline.xzp`).
 pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> String {
     let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
+
+    let home_slot2_xml = snap
+        .featured_games
+        .first()
+        .map(|g| render_featured_game_slot_xml("home-0", g, &base, 34))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Featured Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_controller.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let home_slot7_xml = snap
+        .featured_games
+        .get(1)
+        .map(|g| render_featured_game_slot_xml("home-1", g, &base, 24))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Installed Games</name>
+                    <description>Installed Games</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_installedgame.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let home_slot8_xml = snap
+        .featured_games
+        .get(2)
+        .map(|g| render_featured_game_slot_xml("home-2", g, &base, 24))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>My Video Apps</name>
+                    <description>%EvResStr(IDS_SLOT_VIDEO_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_video.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToVideoLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let games_slot2_xml = snap
+        .featured_games
+        .first()
+        .map(|g| render_featured_game_slot_xml("games-0", g, &base, 28))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Recent Games</name>
+                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let games_slot3_xml = snap
+        .featured_games
+        .get(1)
+        .map(|g| render_featured_game_slot_xml("games-1", g, &base, 28))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Installed Games</name>
+                    <description>Installed Games</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_installedgame.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:PackageType=1;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let games_slot8_xml = snap
+        .featured_games
+        .get(2)
+        .map(|g| render_featured_game_slot_xml("games-2", g, &base, 28))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Game Demos</name>
+                    <description>Game Demos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_gamedemo.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
+
+    let games_slot9_xml = snap
+        .featured_games
+        .get(3)
+        .map(|g| render_featured_game_slot_xml("games-3", g, &base, 28))
+        .unwrap_or_else(|| {
+            r##"            <slotgroup>
+                <slot>
+                    <name>Game Videos</name>
+                    <description>Game Videos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_GameVideos.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToVideoLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+                .to_string()
+        });
 
     let mut xml = String::with_capacity(20 * 1024);
     let _ = write!(
@@ -184,24 +413,8 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 466x264: Large Asymmetric Central Featured Slot -->
-            <slotgroup>
-                <slot>
-                    <name>Featured Games</name>
-                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_96x_controller.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 2 (178,0) 466x264: Large Asymmetric Central Featured Slot (Real Cover or Native Tile) -->
+{home_slot2_xml}
 
             <!-- Slot 3 (648,0) 174x130: Top-Right (Browse Games) -->
             <slotgroup>
@@ -279,42 +492,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 7 (178,268) 231x130: Bottom-Center-Left (Installed Games) -->
-            <slotgroup>
-                <slot>
-                    <name>Installed Games</name>
-                    <description>Installed Games</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_installedgame.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 7 (178,268) 231x130: Bottom-Center-Left (Real Game Cover or Installed Games) -->
+{home_slot7_xml}
 
-            <!-- Slot 8 (412,268) 231x130: Bottom-Center-Right (My Video Apps) -->
-            <slotgroup>
-                <slot>
-                    <name>My Video Apps</name>
-                    <description>%EvResStr(IDS_SLOT_VIDEO_COLLECTION_VUI_DISPLAY)%</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_video.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToVideoLibrary</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 8 (412,268) 231x130: Bottom-Center-Right (Real Game Cover or My Video Apps) -->
+{home_slot8_xml}
 
             <!-- Slot 9 (648,268) 174x130: Bottom-Right (My Music Apps) -->
             <slotgroup>
@@ -374,43 +556,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 2 (178,0) 263x197: Recent -->
-            <slotgroup>
-                <slot>
-                    <name>Recent Games</name>
-                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_clock.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 2 (178,0) 263x197: Featured Game #1 or Recent -->
+{games_slot2_xml}
 
-            <!-- Slot 3 (445,0) 263x197: Installed Games -->
-            <slotgroup>
-                <slot>
-                    <name>Installed Games</name>
-                    <description>Installed Games</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_96x_installedgame.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>gameslibrary:PackageType=1;</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 3 (445,0) 263x197: Featured Game #2 or Installed Games -->
+{games_slot3_xml}
 
             <!-- Slot 4 (712,0) 231x130: Games on Demand -->
             <slotgroup>
@@ -488,42 +638,11 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (178,201) 263x197: Game Demos -->
-            <slotgroup>
-                <slot>
-                    <name>Game Demos</name>
-                    <description>Game Demos</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_96x_gamedemo.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToURI</cmd>
-                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 8 (178,201) 263x197: Featured Game #3 or Game Demos -->
+{games_slot8_xml}
 
-            <!-- Slot 9 (445,201) 263x197: Game Videos -->
-            <slotgroup>
-                <slot>
-                    <name>Game Videos</name>
-                    <description>Game Videos</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_96x_GameVideos.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToVideoLibrary</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
+            <!-- Slot 9 (445,201) 263x197: Featured Game #4 or Game Videos -->
+{games_slot9_xml}
 
             <!-- Slot 10 (712,268) 231x130: My Pins -->
             <slotgroup>
@@ -1609,9 +1728,8 @@ fn render_metro_studio_tile_png(
     let h = height as usize;
     let mut rgb = vec![0u8; w * h * 3];
 
-    // Quantized vertical Metro gradient (8-row bands compress ultra-tightly in LZ77!)
-    // + clean diagonal NXE studio light ribbon + clean dark bottom caption strip (56px)
-    // reserved for dash.xex's native crisp Segoe UI caption.
+    // Clean authentic Xbox 360 Metro green surface (zero diagonal stripes or neon bars)
+    // with reserved bottom caption band for dash.xex's native Segoe UI caption.
     let caption_y = h.saturating_sub(56);
     for y in 0..h {
         let qy = (y / 8) * 8;
@@ -1628,22 +1746,9 @@ fn render_metro_studio_tile_png(
 
         for x in 0..w {
             let idx = (y * w + x) * 3;
-            // Subtle NXE Metro diagonal light beam in top-right quadrant
-            let diag = (x as i32) - ((y as i32) * 3 / 2);
-            if y < 6 {
-                rgb[idx] = accent_rgb[0];
-                rgb[idx + 1] = accent_rgb[1];
-                rgb[idx + 2] = accent_rgb[2];
-            } else if y < caption_y && diag > (w as i32 * 45 / 100) && diag < (w as i32 * 72 / 100)
-            {
-                rgb[idx] = br.saturating_add(14);
-                rgb[idx + 1] = bg.saturating_add(18);
-                rgb[idx + 2] = bb.saturating_add(12);
-            } else {
-                rgb[idx] = br;
-                rgb[idx + 1] = bg;
-                rgb[idx + 2] = bb;
-            }
+            rgb[idx] = br;
+            rgb[idx + 1] = bg;
+            rgb[idx + 2] = bb;
         }
     }
 
@@ -2272,7 +2377,35 @@ mod tests {
             active_beacons_count: 1,
             featured_catalog_titles: vec!["Tema Metro 17559".to_string()],
             online_friend_names: vec!["BetaFriend".to_string()],
+            featured_games: Vec::new(),
         }
+    }
+
+    #[test]
+    fn dashhome_manifest_renders_real_cover_cache_games_on_home_and_games_slots() {
+        let mut snap = sample_snap();
+        snap.featured_games = vec![
+            FeaturedXbox360Game {
+                title: "Minecraft: Xbox 360 Edition".to_string(),
+                title_id_hex: Some("584111F7".to_string()),
+                cover_ext: "png".to_string(),
+                cover_path: PathBuf::from("minecraft.png"),
+            },
+            FeaturedXbox360Game {
+                title: "Halo 3".to_string(),
+                title_id_hex: Some("4D5307E6".to_string()),
+                cover_ext: "jpg".to_string(),
+                cover_path: PathBuf::from("halo3.jpg"),
+            },
+        ];
+        let xml = build_dashhome_manifest_xml(&snap);
+        assert!(xml.contains("http://127.0.0.1:36090/api/v1/universal-live/covers/home-0.png"));
+        assert!(xml.contains("http://127.0.0.1:36090/api/v1/universal-live/covers/home-1.jpg"));
+        assert!(xml.contains("http://127.0.0.1:36090/api/v1/universal-live/covers/games-0.png"));
+        assert!(xml.contains("http://127.0.0.1:36090/api/v1/universal-live/covers/games-1.jpg"));
+        assert!(xml.contains("<description>Minecraft: Xbox 360 Edition</description>"));
+        assert!(xml.contains("<description>Halo 3</description>"));
+        assert!(!xml.contains("Universal Live"));
     }
 
     #[test]

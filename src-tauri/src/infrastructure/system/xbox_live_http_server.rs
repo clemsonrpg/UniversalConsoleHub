@@ -34,13 +34,14 @@ use crate::infrastructure::db::xbox_phase7_repo::{
     CreatePartyInput, RecordBeaconActivityInput, UpsertAvatarItemInput, UpsertAvatarManifestInput,
     XboxPhase7Repository, MAX_XBOX360_PARTY_MEMBERS,
 };
+use crate::infrastructure::system::cover_cache::CoverCache;
 use crate::infrastructure::system::universal_live_avatar::{
     find_profile_dashboard_gpd, inspect_avatar_runtime_assets,
     parse_avatar_manifest_from_gpd_bytes, X_AVATAR_METADATA_SIZE,
 };
 use crate::infrastructure::system::universal_live_epix::{
     build_dashhome_manifest_xml, build_lan_submanifest_xml, build_marketplace_submanifest_xml,
-    render_dynamic_tile_png, UniversalLiveDashboardSnapshot,
+    render_dynamic_tile_png, FeaturedXbox360Game, UniversalLiveDashboardSnapshot,
 };
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
@@ -389,10 +390,14 @@ impl HttpResponse {
     }
 
     fn png(bytes: Vec<u8>, head_only: bool) -> Self {
+        Self::image(bytes, "image/png", head_only)
+    }
+
+    fn image(bytes: Vec<u8>, content_type: &'static str, head_only: bool) -> Self {
         Self {
             status: 200,
             reason: "OK",
-            content_type: "image/png",
+            content_type,
             extra_headers: vec![("X-Universal-Live-Asset".to_string(), "1".to_string())],
             body: bytes,
             head_only,
@@ -861,7 +866,121 @@ fn verify_console_auth(
     }
 }
 
+fn resolve_cover_cache_dir(db: &DatabaseManager) -> Option<std::path::PathBuf> {
+    db.db_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("cache").join("covers"))
+}
+
+fn collect_featured_xbox360_games(
+    db: &DatabaseManager,
+    profile_id_opt: Option<&str>,
+) -> Vec<FeaturedXbox360Game> {
+    const MAX_XBOX360_EPIX_COVER_BYTES: u64 = 512 * 1024;
+    let Some(cache_dir) = resolve_cover_cache_dir(db) else {
+        return Vec::new();
+    };
+    if !cache_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut raw_candidates: Vec<(String, Option<String>, String)> = Vec::new();
+    let _ = db.with_connection(|conn| {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT g.title, g.cover_path
+             FROM games g
+             JOIN consoles c ON c.id = g.console_id
+             WHERE c.slug = 'xbox360'
+               AND g.cover_path IS NOT NULL
+               AND TRIM(g.cover_path) <> ''
+             ORDER BY COALESCE(
+                 (SELECT MAX(s.started_at) FROM game_sessions s WHERE s.game_id = g.id),
+                 g.updated_at
+             ) DESC, g.title ASC
+             LIMIT 12",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for row in rows.flatten() {
+                    raw_candidates.push((row.0, None, row.1));
+                }
+            }
+        }
+        if let Some(pid) = profile_id_opt {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT title_name, title_id_hex, icon_path
+                 FROM xbox_live_profile_titles
+                 WHERE profile_id = ?1
+                   AND icon_path IS NOT NULL
+                   AND TRIM(icon_path) <> ''
+                 ORDER BY COALESCE(last_played_at, '') DESC, title_name ASC
+                 LIMIT 12",
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![pid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        raw_candidates.push(row);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let mut out = Vec::new();
+    let mut seen_titles = std::collections::HashSet::new();
+    for (title, title_id_hex, raw_path) in raw_candidates {
+        if out.len() >= 4 {
+            break;
+        }
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            continue;
+        }
+        let title_key = clean_title.to_ascii_lowercase();
+        if !seen_titles.insert(title_key) {
+            continue;
+        }
+        let Ok(valid_path) =
+            CoverCache::validate_authorized_cover_path(std::path::Path::new(&raw_path), &cache_dir)
+        else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&valid_path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_XBOX360_EPIX_COVER_BYTES {
+            continue;
+        }
+        // Xbox 360 Retail 17559 XUI supports PNG and JPEG natively (not WebP).
+        let ext = valid_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "png" && ext != "jpg" {
+            continue;
+        }
+        out.push(FeaturedXbox360Game {
+            title: clean_title.to_string(),
+            title_id_hex,
+            cover_ext: ext,
+            cover_path: valid_path,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_dashboard_snapshot(
+    db: &DatabaseManager,
     live_repo: &XboxLiveRepository,
     connected_repo: &XboxConnectedRepository,
     lan_repo: &XboxLanRepository,
@@ -1004,6 +1123,8 @@ fn build_dashboard_snapshot(
         .filter(|b| b.kind == "beacon" && b.is_active)
         .count();
 
+    let featured_games = collect_featured_xbox360_games(db, profile_id_opt.as_deref());
+
     UniversalLiveDashboardSnapshot {
         hub_port: server.addr.port(),
         gamertag,
@@ -1038,6 +1159,7 @@ fn build_dashboard_snapshot(
         active_beacons_count,
         featured_catalog_titles,
         online_friend_names,
+        featured_games,
     }
 }
 
@@ -4490,6 +4612,7 @@ fn dispatch_request(
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             dispatch_dynamic_route(
                 req,
+                db,
                 &live_repo,
                 &connected_repo,
                 &lan_repo,
@@ -4501,8 +4624,10 @@ fn dispatch_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_dynamic_route(
     req: &ParsedRequest,
+    db: &DatabaseManager,
     live_repo: &XboxLiveRepository,
     connected_repo: &XboxConnectedRepository,
     lan_repo: &XboxLanRepository,
@@ -4523,6 +4648,7 @@ fn dispatch_dynamic_route(
                 .fetch_add(1, Ordering::Relaxed);
             let xuid_q = req.query_param("xuid");
             let snap = build_dashboard_snapshot(
+                db,
                 live_repo,
                 connected_repo,
                 lan_repo,
@@ -4532,6 +4658,34 @@ fn dispatch_dynamic_route(
                 xuid_q.as_deref(),
             );
             let clean = rest.trim_matches('/');
+            if let Some(cover_req) = clean.strip_prefix("covers/") {
+                let stem = cover_req
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches('/');
+                let idx_opt = stem
+                    .strip_prefix("home-")
+                    .or_else(|| stem.strip_prefix("games-"))
+                    .and_then(|s| s.parse::<usize>().ok());
+                if let (Some(idx), Some(cache_dir)) = (idx_opt, resolve_cover_cache_dir(db)) {
+                    if let Some(game) = snap.featured_games.get(idx) {
+                        if let Ok(valid) =
+                            CoverCache::validate_authorized_cover_path(&game.cover_path, &cache_dir)
+                        {
+                            if let Ok(bytes) = std::fs::read(&valid) {
+                                let ct = if game.cover_ext == "jpg" {
+                                    "image/jpeg"
+                                } else {
+                                    "image/png"
+                                };
+                                return HttpResponse::image(bytes, ct, head_only);
+                            }
+                        }
+                    }
+                }
+                return HttpResponse::error(404, "Not Found", "capa do jogo não encontrada");
+            }
             if let Some(asset_name) = clean.strip_prefix("assets/") {
                 let png = render_dynamic_tile_png(asset_name, &snap);
                 return HttpResponse::png(png, head_only);

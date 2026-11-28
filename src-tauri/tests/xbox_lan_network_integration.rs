@@ -999,6 +999,75 @@ fn phase6_universal_live_epix_dynamic_tiles_isolation_audit_and_party_presence()
     assert!(png_body.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(png_body.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
 
+    // 3b. Real CoverCache game cover on HOME hero & GAMES featured slot (E2)
+    let cover_cache_dir = hub._dir.path().join("cache").join("covers");
+    let cached_cover = universal_console_hub_lib::infrastructure::system::cover_cache::CoverCache::import_image_bytes(
+        png_body,
+        &cover_cache_dir,
+    )
+    .expect("import test cover into CoverCache");
+    let cover_path_str = cached_cover.to_string_lossy().to_string();
+    hub.db
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO games (
+                    id, console_id, canonical_key, title, description, cover_path,
+                    metadata_source, install_state, completion_percent, created_at, updated_at
+                 ) VALUES (
+                    'game-e2-mc', 'console-xbox360', 'minecraft-xbox360-e2',
+                    'Minecraft: Xbox 360 Edition', 'Sandbox', ?1,
+                    'local_scan', 'installed', 0, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'
+                 )",
+                rusqlite::params![cover_path_str],
+            )
+            .map_err(|e| {
+                universal_console_hub_lib::domain::error::DomainError::Database(e.to_string())
+            })?;
+            Ok(())
+        })
+        .expect("insert xbox360 game with real CoverCache cover");
+
+    let (epix2_st, epix2_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/en-US/dashhome.xml?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(epix2_st, 200);
+    assert!(epix2_xml.contains("/api/v1/universal-live/covers/home-0.png"));
+    assert!(epix2_xml.contains("/api/v1/universal-live/covers/games-0.png"));
+    assert!(epix2_xml.contains("<description>Minecraft: Xbox 360 Edition</description>"));
+
+    let mut csock = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+    let creq = format!(
+        "GET /api/v1/universal-live/covers/home-0.png HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+        hub.console_http.port(),
+        auth_hdr
+    );
+    csock.write_all(creq.as_bytes()).unwrap();
+    let mut cover_resp = Vec::new();
+    let _ = csock.read_to_end(&mut cover_resp);
+    let chdr_end = cover_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid cover HTTP response");
+    let chead = String::from_utf8_lossy(&cover_resp[..chdr_end]);
+    assert!(chead.contains("200 OK"), "unexpected cover head: {chead}");
+    assert!(chead.contains("Content-Type: image/png"));
+    assert_eq!(&cover_resp[chdr_end + 4..], png_body);
+
+    let (miss_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/covers/home-9.png",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(miss_st, 404);
+
     // 4. Network isolation audit ingestion & query (Microsoft endpoints blocked!)
     let (aud_st, aud_body) = http_call(
         "127.0.0.1",
