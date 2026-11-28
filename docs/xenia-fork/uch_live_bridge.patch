@@ -248,10 +248,10 @@ index 452ae48..24025c9 100644
  
  if(XENIA_BUILD_TESTS)
 diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
-index 16c4b0b..e5a995d 100644
+index 16c4b0b..cb48981 100644
 --- a/src/xenia/kernel/kernel_flags.cc
 +++ b/src/xenia/kernel/kernel_flags.cc
-@@ -3187,3 +3187,77 @@ DEFINE_bool(kernel_oobe_force, false,
+@@ -3187,3 +3187,84 @@ DEFINE_bool(kernel_oobe_force, false,
              "later guest xconfig write persists the whole block, so point it "
              "at a scratch run folder, never the user's own (phase 1099z165).",
              "Kernel");
@@ -305,6 +305,13 @@ index 16c4b0b..e5a995d 100644
 +            "exports on launched Xbox 360 games for Universal Console Hub.",
 +            "Guide");
 +
++DEFINE_string(uch_console_locale, "",
++              "Optional Xbox 360 console locale override (e.g. 'pt-BR') "
++              "applied in-memory to XConfig user language/country and "
++              "XamProfileGetLiveLegalLocale so Retail 17559 dash.xex/hud.xex "
++              "load their native localized string tables.",
++              "Guide");
++
 +DEFINE_int32(uch_live_poll_interval_seconds, 6,
 +             "Polling interval in seconds for Universal Console Hub console "
 +             "notifications.",
@@ -330,10 +337,10 @@ index 16c4b0b..e5a995d 100644
 +            "telemetry logs and report counters to Universal Console Hub.",
 +            "Guide");
 diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
-index 7f0d4c0..b91caee 100644
+index 7f0d4c0..75171c2 100644
 --- a/src/xenia/kernel/kernel_flags.h
 +++ b/src/xenia/kernel/kernel_flags.h
-@@ -424,5 +424,19 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+@@ -424,5 +424,20 @@ DECLARE_bool(guide_rerun_sysapp_pass);
  DECLARE_bool(guide_watch_write_early);
  DECLARE_bool(kernel_oobe_on_fresh_console);
  DECLARE_bool(kernel_oobe_force);
@@ -347,6 +354,7 @@ index 7f0d4c0..b91caee 100644
 +DECLARE_bool(uch_live_trace_dash);
 +DECLARE_bool(uch_live_hook_games);
 +DECLARE_int32(uch_live_poll_interval_seconds);
++DECLARE_string(uch_console_locale);
 +DECLARE_bool(uch_xnet_lan_enabled);
 +DECLARE_int32(uch_xnet_system_link_port);
 +DECLARE_string(uch_xnet_lan_ip);
@@ -355,10 +363,10 @@ index 7f0d4c0..b91caee 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..966f0a8
+index 0000000..2c30fb4
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,5734 @@
+@@ -0,0 +1,6009 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -468,6 +476,7 @@ index 0000000..966f0a8
 +std::atomic<uint32_t> g_last_title_id{0};
 +
 +struct CachedFriendCard {
++  uint64_t xuid = 0;
 +  std::string gamertag;
 +  std::string presence;
 +  bool is_online = false;
@@ -482,9 +491,12 @@ index 0000000..966f0a8
 +  std::set<std::string> delivered_notification_ids;
 +  std::set<uint64_t> cached_friend_xuids;
 +  std::vector<CachedFriendCard> cached_friend_cards;
++  std::vector<CachedFriendCard> cached_all_friends;
 +  size_t cached_friends_total = 0;
 +  size_t cached_friends_online = 0;
 +};
++
++constexpr uint32_t kUchFriendsEnumHandle = 0x55434846u;  // 'UCHF'
 +
 +BridgeState g_state;
 +std::atomic<bool> g_stop{false};
@@ -1138,6 +1150,7 @@ index 0000000..966f0a8
 +    if (is_on) ++online_count;
 +    if (!gt.empty()) {
 +      CachedFriendCard card;
++      card.xuid = fx;
 +      card.gamertag = gt;
 +      card.is_online = is_on;
 +      if (!act.empty()) {
@@ -1156,12 +1169,17 @@ index 0000000..966f0a8
 +                   [](const CachedFriendCard& a, const CachedFriendCard& b) {
 +                     return a.is_online && !b.is_online;
 +                   });
++  std::vector<CachedFriendCard> all_friends = cards;
++  if (all_friends.size() > 100u) {
++    all_friends.resize(100u);
++  }
 +  if (cards.size() > 3u) {
 +    cards.resize(3u);
 +  }
 +  std::lock_guard<std::mutex> lock(g_state.mu);
 +  g_state.cached_friend_xuids = std::move(xuids);
 +  g_state.cached_friend_cards = std::move(cards);
++  g_state.cached_all_friends = std::move(all_friends);
 +  g_state.cached_friends_total = total_count;
 +  g_state.cached_friends_online = online_count;
 +}
@@ -1318,23 +1336,23 @@ index 0000000..966f0a8
 +bool ShowOfflineNoticeWithReconnect(xe::Emulator* emulator,
 +                                    const std::string& area_name) {
 +  const std::string body = fmt::format(
-+      "MODO OFFLINE — Servidor Local do Universal Console Hub desconectado.\n\n"
++      "Desconectado do servidor local.\n\n"
 +      "Area: {}\n"
-+      "Servidor esperado: {}\n\n"
++      "Endereco: {}\n\n"
 +      "O Xbox 360, o Guide e seus jogos continuam funcionando normalmente.\n"
-+      "Abra o Universal Console Hub e selecione Reconectar quando desejar.",
++      "Selecione Reconectar para restaurar os recursos online locais.",
 +      area_name, NormalizeBaseUrl());
 +  const int btn = ShowNativeMessageBoxBlocking(
-+      emulator, "Universal Xbox Live - Offline", body,
++      emulator, "Xbox Live - Offline", body,
 +      {"Reconectar", "Fechar"});
 +  if (btn == 0) {
 +    if (RefreshBootstrapFromHub()) {
 +      RefreshFriendsCacheFromHub();
-+      QueueNativeToast(emulator, 3u, "Universal Xbox Live reconectado");
++      QueueNativeToast(emulator, 3u, "Conectado ao Xbox Live");
 +      return true;
 +    }
 +    QueueNativeToast(emulator, 12u,
-+                     "Servidor local do Hub ainda indisponivel");
++                     "Servidor local ainda indisponivel");
 +  }
 +  return false;
 +}
@@ -1363,12 +1381,12 @@ index 0000000..966f0a8
 +    activity = g_state.conn.active_title_name;
 +  }
 +  const std::string body = fmt::format(
-+      "Alterar Estado de Presenca no Universal Xbox Live\n\n"
++      "Status Online\n\n"
 +      "Estado atual: {}\nAtividade: {}\n\n"
 +      "Escolha como voce aparece para seus amigos:",
 +      current_pres, activity);
 +  const int btn = ShowNativeMessageBoxBlocking(
-+      emulator, "Universal Live - Presenca", body,
++      emulator, "Status Online", body,
 +      {"Online", "Ausente", "Offline"});
 +  std::string next_state;
 +  if (btn == 0) {
@@ -1452,7 +1470,7 @@ index 0000000..966f0a8
 +                "Jogue pelo Xbox 360 ou sincronize seus .gpd no Hub.";
 +      }
 +      const int btn = ShowNativeMessageBoxBlocking(
-+          emulator, "Universal Live - Jogos Recentes", body,
++          emulator, "Jogos Recentes", body,
 +          {"Ver Conquistas", "Perfil", "Fechar"});
 +      if (btn == 0) {
 +        page = 1;
@@ -1497,7 +1515,7 @@ index 0000000..966f0a8
 +      const bool has_more =
 +          total_achs > static_cast<size_t>(page) * 4u;
 +      const int btn = ShowNativeMessageBoxBlocking(
-+          emulator, "Universal Live - Conquistas", body,
++          emulator, "Conquistas", body,
 +          {has_more ? "Proxima Pagina" : "Jogos Recentes", "Perfil", "Fechar"});
 +      if (btn == 0) {
 +        page = has_more ? (page + 1) : 0;
@@ -1537,7 +1555,6 @@ index 0000000..966f0a8
 +    const std::string zone = JsonString(p, "gamerZone", "recreation");
 +    const std::string pres = JsonString(p, "presenceState", "online");
 +    const std::string act = JsonString(p, "activityText", "Dashboard Xbox 360");
-+    const std::string sync = JsonString(p, "nativeSyncStatus", "hub_only");
 +    const std::string avatar_sum = JsonString(p, "avatarSummary", "padrao");
 +    const bool is_gold = JsonBool(p, "isGold", false);
 +    const bool auth_ok = JsonBool(doc, "authVerified", false);
@@ -1549,22 +1566,21 @@ index 0000000..966f0a8
 +    }
 +
 +    const std::string body = fmt::format(
-+        "PERFIL REAL UNIVERSAL CONSOLE HUB ({})\n"
-+        "Gamertag: {} | XUID: {}\n"
-+        "Conta: {} | Sincronizacao: {}\n"
-+        "Gamerscore: {}G (GPD Real: {}G | Hub Local: {}G)\n"
-+        "Zona: {} | Reputacao Local: {}/5 | Jogos: {}\n"
++        "Gamertag: {} ({})\n"
++        "XUID: {} | Assinatura: {}\n"
++        "Gamerscore: {}G (GPD: {}G | Local: {}G)\n"
++        "Zona: {} | Reputacao: {}/5 | Jogos: {}\n"
 +        "Presenca: {} — {}\n"
 +        "Avatar: {}\n"
 +        "{}",
-+        auth_ok ? "Sessao Autenticada" : "Conectado Local", gt, xuid,
-+        is_gold ? "Gold Virtual" : "Conta Local", sync, gs, native_gs,
-+        local_gs, zone, rep_stars, recent_cnt, pres, act, avatar_sum,
++        gt, auth_ok ? "Online" : "Local", xuid,
++        is_gold ? "Xbox Live Gold" : "Conta Local", gs, native_gs, local_gs,
++        zone, rep_stars, recent_cnt, pres, act, avatar_sum,
 +        motto.empty() ? "" : ("Lema: " + motto));
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Perfil", body,
-+        {"Editar Avatar 3D", "Conquistas & Jogos", "Alterar Presenca"});
++        emulator, "Perfil - " + gt, body,
++        {"Editar Avatar 3D", "Conquistas & Jogos", "Status Online"});
 +    if (btn == 0) {
 +      xe::threading::Sleep(std::chrono::milliseconds(150));
 +      LaunchNativeAvatarEditor(emulator);
@@ -1699,14 +1715,14 @@ index 0000000..966f0a8
 +      const std::string created =
 +          FormatShortTimestamp(JsonString(inc, "createdAt"));
 +      const std::string body = fmt::format(
-+          "SOLICITACAO DE AMIZADE RECEBIDA ({} pendente(s))\n\n"
++          "Solicitacao de amizade recebida ({} pendente(s))\n\n"
 +          "De: {} ({})\n"
 +          "Mensagem: {}\n\n"
-+          "Aceitar adiciona amizade mutua persistente no Hub.",
++          "Aceitar adiciona este jogador a sua lista de amigos.",
 +          doc["incomingRequests"].GetArray().Size(), sender_gt, created,
-+          msg.empty() ? "Quer ser seu amigo no Universal Live" : msg);
++          msg.empty() ? "Quer ser seu amigo" : msg);
 +      const int btn = ShowNativeMessageBoxBlocking(
-+          emulator, "Universal Live - Pedidos", body,
++          emulator, "Solicitacoes de Amizade", body,
 +          {"Aceitar", "Recusar", "Adicionar Amigo"});
 +      if (btn == 0 || btn == 1) {
 +        const std::string action = (btn == 0) ? "accept" : "decline";
@@ -1761,7 +1777,7 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Live - Adicionar Amigo", body,
++        emulator, "Adicionar Amigo", body,
 +        {candidate_gt.empty() ? "Digitar Gamertag"
 +                              : ("Convidar " + candidate_gt.substr(0, 11)),
 +         "Digitar Gamertag", "Voltar"});
@@ -1853,9 +1869,9 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Amigos", body,
++        emulator, "Amigos", body,
 +        {friends_list.empty() ? "Atualizar" : "Gerenciar Amigos",
-+         "Pedidos & Adicionar", "Fechar"});
++         "Pedidos & Adicionar", "Rede Local (LAN)"});
 +    if (btn == 0) {
 +      if (friends_list.empty()) {
 +        continue;
@@ -1865,7 +1881,7 @@ index 0000000..966f0a8
 +      for (int fstep = 0; fstep < 16 && !g_stop.load(); ++fstep) {
 +        const auto& [fid, gt, pres, act, gs, av, fxuid] = friends_list[idx];
 +        const std::string fbody = fmt::format(
-+            "Amigo {} de {} (Modulo Independente Universal Live)\n\n"
++            "Amigo {} de {}\n\n"
 +            "Gamertag: {} ({}G)\n"
 +            "Presenca: {}\n"
 +            "Atividade / Jogo: {}\n"
@@ -1936,6 +1952,9 @@ index 0000000..966f0a8
 +      continue;
 +    } else if (btn == 1) {
 +      RunFriendRequestsBlade(emulator);
++      continue;
++    } else if (btn == 2) {
++      RunLanNetworkBlade(emulator);
 +      continue;
 +    } else {
 +      return;
@@ -2010,7 +2029,7 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Mensagens", body,
++        emulator, "Mensagens", body,
 +        {items.empty() ? "Nova Mensagem" : "Ler / Conversas", "Nova Mensagem",
 +         "Marcar Lidas"});
 +    if (btn == 0 && !items.empty()) {
@@ -2022,7 +2041,10 @@ index 0000000..966f0a8
 +          const std::string rpay = fmt::format(
 +              "{{\"xuid\":{},\"messageId\":{}}}",
 +              EscapeJsonString(ActiveXuidValue()), EscapeJsonString(m.id));
-+          HttpRequestLocalHub("POST", "/api/v1/console/messages/read", rpay);
++          if (HttpRequestLocalHub("POST", "/api/v1/console/messages/read", rpay)
++                  .ok) {
++            RefreshConnectionStateFromHub();
++          }
 +        }
 +        const std::string mbody = fmt::format(
 +            "Mensagem {} de {} | {}\n"
@@ -2057,6 +2079,7 @@ index 0000000..966f0a8
 +      const HttpResult mr = HttpRequestLocalHub(
 +          "POST", "/api/v1/console/messages/read-all", payload);
 +      if (mr.ok) {
++        RefreshConnectionStateFromHub();
 +        QueueNativeToast(emulator, 3u, "Mensagens marcadas como lidas");
 +      }
 +      continue;
@@ -2096,13 +2119,13 @@ index 0000000..966f0a8
 +    const bool acquired = JsonBool(it, "ownedByActiveProfile", false);
 +
 +    const std::string body = fmt::format(
-+        "Item {} de {} — Universal Marketplace (Hub Local)\n\n"
++        "Item {} de {} — Loja Xbox\n\n"
 +        "{}\n{}\nCategoria: {} | Versao: {} | Status: {}\n\n{}",
 +        index + 1, items.Size(), title, subtitle, category, version,
 +        acquired ? "Adquirido" : "Disponivel", note.substr(0, 140));
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Marketplace", body,
++        emulator, "Loja Xbox", body,
 +        {"Baixar e Instalar", "Proximo Item", "Fechar"});
 +    if (btn == 0) {
 +      QueueNativeToast(emulator, 12u, "Baixando " + title + "...");
@@ -2188,15 +2211,14 @@ index 0000000..966f0a8
 +    }
 +
 +    std::string body = fmt::format(
-+        "REDE LAN UNIVERSAL XBOX LIVE (Zero Microsoft)\n"
-+        "Este PC: {} ({}:{} | SL {})\n"
++        "Rede Local (LAN & System Link)\n"
++        "Este Console: {} ({}:{} | SL {})\n"
 +        "PIN de Pareamento: {} | ID: {}\n\n",
 +        my_name, my_ip, my_http_port, my_sl_port, my_pin, my_fp.substr(0, 14));
 +
 +    if (peers.empty()) {
-+      body += "Nenhum outro Hub descoberto na rede local ainda.\n"
-+              "Abra o Universal Console Hub em outro PC na mesma rede "
-+              "ou use Parear via IP.";
++      body += "Nenhum outro console descoberto na rede local ainda.\n"
++              "Conecte outro PC na mesma rede local ou use Parear Peer.";
 +    } else {
 +      size_t shown = 0;
 +      for (const auto& p : peers) {
@@ -2211,7 +2233,7 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Live - Rede LAN", body,
++        emulator, "Rede Local (LAN)", body,
 +        {"Parear Peer", "Novo PIN / Revogar", "Voltar"});
 +    if (btn == 0) {
 +      std::string target_id;
@@ -2357,7 +2379,7 @@ index 0000000..966f0a8
 +
 +    const int64_t open_cnt = JsonInt64(doc, "openCount");
 +    std::string body = fmt::format(
-+        "Sessoes LAN & System Link (Universal Xbox Live)\n"
++        "Sessoes LAN & System Link\n"
 +        "Salas abertas: {}\n\n",
 +        open_cnt);
 +
@@ -2420,7 +2442,7 @@ index 0000000..966f0a8
 +      }
 +    }
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Live - Sessoes LAN", body,
++        emulator, "Sessoes LAN", body,
 +        {"Criar Sessao LAN", list.empty() ? "Convidar Amigo" : "Entrar / Sair",
 +         "Convidar Amigo"});
 +    if (btn == 0) {
@@ -2503,7 +2525,7 @@ index 0000000..966f0a8
 +    const HttpResult r =
 +        HttpRequestLocalHub("GET", "/api/v1/console/party" + ActiveXuidQuery());
 +    if (!r.ok) {
-+      if (ShowOfflineNoticeWithReconnect(emulator, "Party Universal Live")) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Grupo (Party)")) {
 +        continue;
 +      }
 +      return;
@@ -2521,14 +2543,14 @@ index 0000000..966f0a8
 +      const std::string inv_id = JsonString(inv, "id");
 +      const std::string sender = JsonString(inv, "senderGamertag", "Amigo");
 +      const std::string msg =
-+          JsonString(inv, "message", "Convite de Party no Universal Live");
++          JsonString(inv, "message", "Convite para Grupo (Party)");
 +      const int ibtn = ShowNativeMessageBoxBlocking(
-+          emulator, "Convite de Party",
-+          fmt::format("CONVITE DE PARTY ({} pendente(s))\n\n"
++          emulator, "Convite de Grupo",
++          fmt::format("Convite de Grupo ({} pendente(s))\n\n"
 +                      "De: {}\nMensagem: {}\n\n"
-+                      "Aceitar entra automaticamente na Party (max 8 jogadores).",
++                      "Aceitar entra automaticamente no Grupo (max 8 jogadores).",
 +                      doc["incomingInvites"].GetArray().Size(), sender, msg),
-+          {"Aceitar Party", "Recusar", "Ver Party"});
++          {"Aceitar Grupo", "Recusar", "Ver Grupo"});
 +      if (ibtn == 0 || ibtn == 1) {
 +        const std::string payload = fmt::format(
 +            "{{\"xuid\":{},\"inviteId\":{},\"accept\":{}}}",
@@ -2539,8 +2561,8 @@ index 0000000..966f0a8
 +        if (rr.ok) {
 +          RefreshPartyCacheFromHub();
 +          QueueNativeToast(emulator, 2u,
-+                           ibtn == 0 ? ("Entrou na Party de " + sender)
-+                                     : ("Convite de Party recusado"));
++                           ibtn == 0 ? ("Entrou no Grupo de " + sender)
++                                     : ("Convite de Grupo recusado"));
 +        }
 +        continue;
 +      } else if (ibtn != 2) {
@@ -2552,14 +2574,13 @@ index 0000000..966f0a8
 +    if (!has_party) {
 +      g_cached_party_members.store(0);
 +      const std::string body =
-+          "UNIVERSAL LIVE — PARTY (ate 8 jogadores)\n"
-+          "Modulo independente (sem servidores Microsoft)\n\n"
-+          "Voce nao esta em nenhuma Party ativa no momento.\n"
-+          "Crie uma Party para convidar amigos locais ou pareados via LAN.\n\n"
++          "Grupo Xbox Live (ate 8 jogadores)\n\n"
++          "Voce nao esta em nenhum Grupo ativo no momento.\n"
++          "Crie um Grupo para convidar amigos locais ou pareados via LAN.\n\n"
 +          "Chat de Voz (XHV/VoIP): indisponivel no Xenia.";
 +      const int btn = ShowNativeMessageBoxBlocking(
-+          emulator, "Universal Live - Party", body,
-+          {"Criar Party (8 max)", "Sessoes LAN", "Fechar"});
++          emulator, "Grupo (Party)", body,
++          {"Criar Grupo (8 max)", "Sessoes LAN", "Fechar"});
 +      if (btn == 0) {
 +        std::string title_now;
 +        uint32_t tid_now = 0;
@@ -2577,7 +2598,7 @@ index 0000000..966f0a8
 +            HttpRequestLocalHub("POST", "/api/v1/console/party/create", pay);
 +        if (cr.ok) {
 +          RefreshPartyCacheFromHub();
-+          QueueNativeToast(emulator, 3u, "Party Universal Live criada (1/8)");
++          QueueNativeToast(emulator, 3u, "Grupo criado (1/8)");
 +        }
 +        continue;
 +      } else if (btn == 1) {
@@ -2599,7 +2620,7 @@ index 0000000..966f0a8
 +
 +    std::vector<std::pair<std::string, std::string>> members;
 +    std::string body = fmt::format(
-+        "UNIVERSAL LIVE — PARTY ATIVA\n"
++        "Grupo Ativo\n"
 +        "Lider: {} | Atividade: {}\n"
 +        "Voz (XHV/VoIP): indisponivel no Xenia\n\n"
 +        "Membros:\n",
@@ -2618,20 +2639,20 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Live - Party", body,
-+        {"Convidar Amigo", am_leader && members.size() > 1 ? "Gerenciar Party"
-+                                                           : "Sair da Party",
++        emulator, "Grupo (Party)", body,
++        {"Convidar Amigo", am_leader && members.size() > 1 ? "Gerenciar Grupo"
++                                                           : "Sair do Grupo",
 +         "Sessoes LAN"});
 +    if (btn == 0) {
 +      std::string target_gt;
 +      if (ShowNativeKeyboardBlocking(
-+              emulator, "Convidar para Party",
++              emulator, "Convidar para Grupo",
 +              "Digite o Gamertag do amigo (local ou LAN pareado):", "",
 +              &target_gt) &&
 +          !target_gt.empty()) {
 +        const std::string pay = fmt::format(
 +            "{{\"xuid\":{},\"recipientGamertag\":{},"
-+            "\"message\":\"Venha para a minha Party Universal Live!\"}}",
++            "\"message\":\"Venha para o meu Grupo!\"}}",
 +            EscapeJsonString(my_xuid), EscapeJsonString(target_gt));
 +        const HttpResult ir =
 +            HttpRequestLocalHub("POST", "/api/v1/console/party/invite", pay);
@@ -2719,12 +2740,10 @@ index 0000000..966f0a8
 +      return;
 +    }
 +
-+    std::string body =
-+        "UNIVERSAL LIVE — BEACONS & ATIVIDADE\n"
-+        "(Modulo independente — substitui Guide.Beacons.xex ausente no USB 17559)\n\n";
++    std::string body = "Sinalizadores e Feed de Atividades\n\n";
 +    if (doc.HasMember("beacons") && doc["beacons"].IsArray() &&
 +        !doc["beacons"].GetArray().Empty()) {
-+      body += "Beacons Ativos:\n";
++      body += "Sinalizadores Ativos:\n";
 +      size_t shown = 0;
 +      for (const auto& b : doc["beacons"].GetArray()) {
 +        body += fmt::format("- {} quer jogar {}: {}\n",
@@ -2735,12 +2754,12 @@ index 0000000..966f0a8
 +      }
 +      body += "\n";
 +    } else {
-+      body += "Nenhum Beacon ativo no momento.\n\n";
++      body += "Nenhum sinalizador ativo no momento.\n\n";
 +    }
 +
 +    if (doc.HasMember("activityFeed") && doc["activityFeed"].IsArray() &&
 +        !doc["activityFeed"].GetArray().Empty()) {
-+      body += "Feed de Atividade Recente:\n";
++      body += "Feed de Atividades Recente:\n";
 +      size_t shown = 0;
 +      for (const auto& a : doc["activityFeed"].GetArray()) {
 +        body += fmt::format("* {}: {}\n",
@@ -2751,8 +2770,8 @@ index 0000000..966f0a8
 +    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Live - Beacons", body,
-+        {"Ativar Beacon", "Limpar Beacon", "Fechar"});
++        emulator, "Feed de Atividades", body,
++        {"Ativar Sinalizador", "Limpar Sinalizador", "Fechar"});
 +    if (btn == 0) {
 +      std::string title_now;
 +      uint32_t tid_now = 0;
@@ -2804,11 +2823,7 @@ index 0000000..966f0a8
 +    doc.Parse(r.body.c_str(), r.body.size());
 +    std::string gt = "Jogador";
 +    std::string xuid = ActiveXuidValue();
-+    std::string online_xuid;
 +    std::string pres = "online";
-+    std::string social_st = "ready";
-+    std::string sessions_st = "ready";
-+    std::string game_st = "in_dashboard_online";
 +    int64_t gs = 0;
 +    bool is_gold = false;
 +    bool auth_ok = false;
@@ -2848,10 +2863,6 @@ index 0000000..966f0a8
 +        }
 +        SyncAtomicsFromConnLocked();
 +        LogConnectionTransitionLocked("portal-blade");
-+        online_xuid = g_state.conn.online_xuid;
-+        social_st = g_state.conn.social_service_state;
-+        sessions_st = g_state.conn.sessions_service_state;
-+        game_st = g_state.conn.game_connection_state;
 +      }
 +      friends_on = JsonInt64(doc, "friendsOnlineCount");
 +      pending_reqs = JsonInt64(doc, "pendingRequestsCount");
@@ -2864,22 +2875,19 @@ index 0000000..966f0a8
 +    }
 +
 +    const std::string body = fmt::format(
-+        "CONECTADO AO UNIVERSAL XBOX LIVE ({})\n"
-+        "Servidor: {} (Zero servidores Microsoft)\n\n"
++        "Status da Conta e Rede ({})\n\n"
 +        "Perfil: {} ({}) | Presenca: {}\n"
-+        "XUID: {} | Online ID: {} | {}G\n"
-+        "Servicos: Social={} | Sessoes={} | Estado={}\n"
++        "XUID: {} | {}G\n"
 +        "Amigos online: {} | Pedidos: {} | Mensagens: {}\n"
 +        "Rede LAN: {} pareado(s) ({} on) | PIN: {} | SL: {}",
-+        auth_ok ? "Autenticado" : "Rede Local", NormalizeBaseUrl(), gt,
-+        is_gold ? "Gold Virtual" : "Conta Local", pres, xuid,
-+        online_xuid.empty() ? "-" : online_xuid, gs, social_st, sessions_st,
-+        game_st, friends_on, pending_reqs, unread_msgs, lan_paired, lan_online,
++        auth_ok ? "Online" : "Rede Local", gt,
++        is_gold ? "Xbox Live Gold" : "Conta Local", pres, xuid, gs,
++        friends_on, pending_reqs, unread_msgs, lan_paired, lan_online,
 +        lan_pin, sl_port);
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Universal Xbox Live - Conectado", body,
-+        {"Perfil & Conquistas", "Amigos & Pedidos", "Mais Opcoes"});
++        emulator, "Conta e Rede", body,
++        {"Perfil & Conquistas", "Amigos & LAN", "Mais Opcoes"});
 +    if (btn == 0) {
 +      RunProfileBlade(emulator);
 +      return;
@@ -2888,19 +2896,19 @@ index 0000000..966f0a8
 +      return;
 +    } else if (btn == 2) {
 +      const std::string body2 = fmt::format(
-+          "Universal Xbox Live — Servicos & Rede LAN\n\n"
-+          "Mensagens nao lidas: {} | Marketplace: {} itens\n"
++          "Servicos do Console e Rede Local\n\n"
++          "Mensagens nao lidas: {} | Loja Xbox: {} itens\n"
 +          "Peers LAN: {} pareado(s) | PIN: {} | System Link: {}\n"
 +          "Presenca atual: {} ({})",
 +          unread_msgs, mkt_cnt, lan_paired, lan_pin, sl_port, pres, gt);
 +      const int btn2 = ShowNativeMessageBoxBlocking(
-+          emulator, "Universal Xbox Live - Servicos", body2,
-+          {"Party & Beacons", "Mensagens & Mkt", "LAN & Avatar 3D"});
++          emulator, "Servicos e Rede", body2,
++          {"Grupo & Atividade", "Mensagens & Loja", "LAN & Avatar 3D"});
 +      if (btn2 == 0) {
 +        const int pbtn = ShowNativeMessageBoxBlocking(
-+            emulator, "Universal Live - Social",
-+            "Escolha o servico social independente:",
-+            {"Party (ate 8)", "Beacons & Atividade", "Voltar"});
++            emulator, "Social",
++            "Escolha uma opcao social:",
++            {"Grupo (ate 8)", "Sinalizadores & Feed", "Voltar"});
 +        if (pbtn == 0) {
 +          RunPartyBlade(emulator);
 +        } else if (pbtn == 1) {
@@ -2908,10 +2916,10 @@ index 0000000..966f0a8
 +        }
 +      } else if (btn2 == 1) {
 +        const int mbtn = ShowNativeMessageBoxBlocking(
-+            emulator, "Mensagens & Marketplace",
-+            fmt::format("Mensagens nao lidas: {} | Marketplace: {} itens",
++            emulator, "Mensagens e Loja Xbox",
++            fmt::format("Mensagens nao lidas: {} | Loja Xbox: {} itens",
 +                        unread_msgs, mkt_cnt),
-+            {"Mensagens", "Marketplace", "Alterar Presenca"});
++            {"Mensagens", "Loja Xbox", "Status Online"});
 +        if (mbtn == 0) {
 +          RunMessagesBlade(emulator);
 +        } else if (mbtn == 1) {
@@ -2921,11 +2929,11 @@ index 0000000..966f0a8
 +        }
 +      } else if (btn2 == 2) {
 +        const int btn3 = ShowNativeMessageBoxBlocking(
-+            emulator, "Universal Live - LAN & Avatar 3D",
-+            fmt::format("PIN LAN deste PC: {}\nSystem Link UDP: {}\n\n"
-+                        "Abra o Editor 3D original (AvatarEditor.xex) ou LAN:",
++            emulator, "Rede Local e Avatar 3D",
++            fmt::format("PIN LAN deste Console: {}\nSystem Link UDP: {}\n\n"
++                        "Abra o Editor de Avatar 3D ou gerencie a Rede LAN:",
 +                        lan_pin, sl_port),
-+            {"Editar Avatar 3D", "Sessoes & Convites", "Rede LAN & Pareamento"});
++            {"Editar Avatar 3D", "Sessoes LAN", "Rede Local (LAN)"});
 +        if (btn3 == 0) {
 +          xe::threading::Sleep(std::chrono::milliseconds(150));
 +          LaunchNativeAvatarEditor(emulator);
@@ -2995,6 +3003,7 @@ index 0000000..966f0a8
 +  kGetUserFlagsFromXuid,
 +  kGetUsersMissingAvatars,
 +  kGetLiveLegalLocale,
++  kGetLanguageTypefacePatch,
 +  kCheckPrivilege,
 +  kAreUsersFriends,
 +  kIsOnlineEnabled,
@@ -3003,6 +3012,7 @@ index 0000000..966f0a8
 +  kGetIndexFromXuid,
 +  kGetSigninInfo,
 +  kXMsgInProcessCall,
++  kXamEnumerate,
 +  kXNetEthernetLinkStatus,
 +  kXHttpBridgeDispatch,
 +  kQueryLiveHiveW,
@@ -3268,6 +3278,54 @@ index 0000000..966f0a8
 +        ctx->lr = 0xBCBCBCBC;
 +        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
 +        ctx->lr = previous_lr;
++        // Enrich local-XUID reads (e.g. MiniGamerCardScene header at 0x9225ADE4)
++        // with synced Universal Live Gamerscore while preserving real local GPD
++        // fields (Gamerpic key, Avatar metadata, etc.).
++        if (static_cast<uint32_t>(ctx->r[3]) == kXErrorSuccess &&
++            ShouldExposeOnlineForSlot(slot) && xuid_count == 1u &&
++            xuids_ptr != 0u && buffer_ptr != 0u && ovl_ptr == 0u &&
++            ks->memory()) {
++          auto* mem = ks->memory();
++          const uint64_t req_xuid =
++              xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr));
++          const uint64_t lx = GetActiveLocalXuid();
++          int64_t synced_gs = 0;
++          {
++            std::lock_guard<std::mutex> lock(g_state.mu);
++            synced_gs = g_state.conn.gamerscore;
++          }
++          if (lx != 0ull && req_xuid == lx && synced_gs > 0) {
++            auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
++            const uint32_t out_cnt = xe::load_and_swap<uint32_t>(out_buf + 0u);
++            const uint32_t arr_va = xe::load_and_swap<uint32_t>(out_buf + 4u);
++            if (arr_va != 0u && out_cnt > 0u && out_cnt <= 32u) {
++              for (uint32_t i = 0; i < out_cnt; ++i) {
++                uint8_t* ent =
++                    mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
++                if (!ent) break;
++                const uint32_t sid = xe::load_and_swap<uint32_t>(ent + 16u);
++                if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED
++                  const int32_t local_gs =
++                      xe::load_and_swap<int32_t>(ent + 32u);
++                  if (synced_gs > local_gs) {
++                    xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                    ent[24] = 1u;  // INT32
++                    xe::store_and_swap<int32_t>(
++                        ent + 32u, static_cast<int32_t>(synced_gs));
++                    static std::atomic<int> lgs_cnt{0};
++                    if (lgs_cnt.fetch_add(1) < 12) {
++                      XELOGI(
++                          "[UCH-Live] {} (local xuid={:016X}) -> enriched "
++                          "Gamerscore {}G -> {}G for MiniGamercard header",
++                          slot->name, lx, local_gs, synced_gs);
++                    }
++                  }
++                  break;
++                }
++              }
++            }
++          }
++        }
 +      }
 +      return;
 +    }
@@ -3571,7 +3629,13 @@ index 0000000..966f0a8
 +        const uint64_t ox = GetActiveOnlineXuid();
 +        const uint64_t lx = GetActiveLocalXuid();
 +        if (qx == 0ull || qx == ox || qx == lx) {
-+          static constexpr char16_t kLocale[] = u"en-US";
++          const bool use_pt_br =
++              xe::utf8::equal_case(cvars::uch_console_locale, "pt-BR") ||
++              (ks->xconfig() &&
++               ks->xconfig()->ReadSetting<uint32_t>(
++                   XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE) ==
++                   static_cast<uint32_t>(XLanguage::kPortuguese));
++          const char16_t* kLocale = use_pt_br ? u"pt-BR" : u"en-US";
 +          const size_t n = std::min<size_t>(5u, cch_cap - 1u);
 +          auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(buf_ptr);
 +          if (dst) {
@@ -3587,6 +3651,66 @@ index 0000000..966f0a8
 +      }
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kGetLanguageTypefacePatch: {
++      // LPCWSTR XamGetLanguageTypefacePatch(DWORD dwLanguage=r3)
++      // Retail 17559 flash carries supplemental font patches xenonjklatin.xttp
++      // and xenonclatin.xttp (which add newer Xbox 360 glyphs such as U+E00A).
++      // Real LLE xam.xex checks a console flash bit that is unset under Xenia
++      // and returns NULL/empty, causing dash.xex to skip loading .xttp patches.
++      // When LLE returns NULL/empty, supply the authentic Retail 17559 .xttp
++      // URI in guest memory so dash.xex loads the real unmodified .xttp files.
++      const uint32_t lang = static_cast<uint32_t>(ctx->r[3]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      const uint32_t raw_ptr = static_cast<uint32_t>(ctx->r[3]);
++      bool raw_empty = (raw_ptr == 0u);
++      if (!raw_empty && ks && ks->memory()) {
++        auto* p = ks->memory()->TranslateVirtual<uint8_t*>(raw_ptr);
++        raw_empty = (!p || xe::load_and_swap<uint16_t>(p) == 0u);
++      }
++      if (raw_empty && ks && ks->memory() && lang != 17u) {
++        static std::mutex patch_mu;
++        static uint32_t g_jk_patch_va = 0u;
++        static uint32_t g_c_patch_va = 0u;
++        auto ensure_patch_str = [&](uint32_t& slot_va,
++                                    const char16_t* u16) -> uint32_t {
++          if (slot_va != 0u) return slot_va;
++          size_t len = 0;
++          while (u16[len] != 0) ++len;
++          const uint32_t va = ks->memory()->SystemHeapAlloc(
++              static_cast<uint32_t>((len + 1) * 2));
++          if (va) {
++            auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(va);
++            for (size_t i = 0; i <= len; ++i) {
++              xe::store_and_swap<uint16_t>(dst + i * 2,
++                                           static_cast<uint16_t>(u16[i]));
++            }
++            slot_va = va;
++          }
++          return slot_va;
++        };
++        std::lock_guard<std::mutex> lock(patch_mu);
++        const uint32_t va =
++            (lang == 8u)
++                ? ensure_patch_str(g_c_patch_va,
++                                   u"file://media:/XenonCLatin.xttp")
++                : ensure_patch_str(g_jk_patch_va,
++                                   u"file://media:/XenonJKLatin.xttp");
++        if (va != 0u) {
++          XELOGI(
++              "[UCH-Live] XamGetLanguageTypefacePatch(lang={}) raw={:08X} -> "
++              "{} ({:08X})",
++              lang, raw_ptr,
++              (lang == 8u) ? "file://media:/XenonCLatin.xttp"
++                           : "file://media:/XenonJKLatin.xttp",
++              va);
++          ctx->r[3] = va;
++        }
 +      }
 +      return;
 +    }
@@ -3689,30 +3813,18 @@ index 0000000..966f0a8
 +                g_signin_toast_sent.compare_exchange_strong(expected, true)) {
 +              g_last_welcome_toast_ms.store(now_ms);
 +              xe::Emulator* emu = nullptr;
-+              std::string gt;
-+              int64_t gs = 0;
 +              {
 +                std::lock_guard<std::mutex> lock(g_state.mu);
 +                emu = g_state.emulator;
-+                gt = g_state.conn.gamertag;
-+                gs = g_state.conn.gamerscore;
 +              }
 +              if (emu) {
-+                const std::string msg = fmt::format(
-+                    "Universal Xbox Live: {} conectado ({}G)",
-+                    gt.empty() ? "Perfil" : gt, gs);
-+                XELOGI("[UCH-Live] User 0 signed in inside Xbox 360 -> toast '{}'",
-+                       msg);
-+                std::thread([emu, msg]() {
++                XELOGI("[UCH-Live] User 0 signed in inside Xbox 360 -> broadcasting live connection state (no technical toast)");
++                std::thread([emu]() {
 +                  WorkerGuard wg;
 +                  xe::threading::Sleep(std::chrono::milliseconds(600));
 +                  if (!g_stop.load() && cvars::uch_live_dash_online_mode &&
 +                      IsHubOnlineForConsole()) {
 +                    BroadcastLiveConnectionChanged(emu, true);
-+                  }
-+                  xe::threading::Sleep(std::chrono::milliseconds(1200));
-+                  if (!g_stop.load()) {
-+                    QueueNativeToast(emu, 3u, msg);
 +                  }
 +                }).detach();
 +              }
@@ -3956,6 +4068,108 @@ index 0000000..966f0a8
 +          ctx->r[3] = kXErrorSuccess;
 +          return;
 +        }
++        if (msg_id == 0x00058020u && buf_len >= 0x10000u && ks &&
++            ks->memory()) {
++          // XFriendsCreateEnumerator (dash 0x9288D1E8 -> MiniGamerCardScene
++          // online friends counter): buf_len is the packed XLiveParam list
++          // (16-byte slots, count at +0x200):
++          //   [0]=pUserIdx, [1]=pStartIdx, [2]=pReqItems, [3]=pcbBuf, [4]=phEnum
++          auto* mem = ks->memory();
++          const uint32_t pcount =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 0x200u));
++          if (pcount == 5u) {
++            const uint32_t user_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 12u));
++            const uint32_t req_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 44u));
++            const uint32_t cb_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 60u));
++            const uint32_t henum_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 76u));
++            const uint32_t user_idx =
++                user_ptr ? xe::load_and_swap<uint32_t>(
++                               mem->TranslateVirtual(user_ptr))
++                         : 0xFFu;
++            if (user_idx == 0u && cb_ptr && henum_ptr) {
++              uint32_t req_items =
++                  req_ptr ? xe::load_and_swap<uint32_t>(
++                                mem->TranslateVirtual(req_ptr))
++                          : 100u;
++              if (req_items == 0u || req_items > 100u) req_items = 100u;
++              xe::store_and_swap<uint32_t>(mem->TranslateVirtual(cb_ptr),
++                                           req_items * 196u);
++              xe::store_and_swap<uint32_t>(mem->TranslateVirtual(henum_ptr),
++                                           kUchFriendsEnumHandle);
++              static std::atomic<int> fr_cnt{0};
++              if (fr_cnt.fetch_add(1) < 10) {
++                XELOGI(
++                    "[UCH-Live] XMsgInProcessCall(FC, 58020 FriendsEnum) -> "
++                    "handle={:08X} cb={}",
++                    kUchFriendsEnumHandle, req_items * 196u);
++              }
++              ctx->r[3] = kXErrorSuccess;
++              return;
++            }
++          }
++        }
++        if (msg_id == 0x00058024u && buf_len >= 0x10000u && ks &&
++            ks->memory()) {
++          // XMessageGetSummaries (dash 0x9224B730 -> MiniGamerCardScene
++          // unread messages counter): packed 3-slot XLiveParam list at buf_len:
++          //   [0]=pUserIdx, [1]=pCount (in: cap<=125, out: count), [2]=pSummaries[96B]
++          auto* mem = ks->memory();
++          const uint32_t pcount =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 0x200u));
++          if (pcount == 3u) {
++            const uint32_t user_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 12u));
++            const uint32_t cnt_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 28u));
++            const uint32_t arr_ptr =
++                xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_len + 44u));
++            const uint64_t raw_u64 =
++                user_ptr ? xe::load_and_swap<uint64_t>(
++                               mem->TranslateVirtual(user_ptr))
++                         : 0xFFFFFFFFFFFFFFFFull;
++            const uint32_t raw_u32 = static_cast<uint32_t>(raw_u64 >> 32u);
++            const uint64_t ox = GetActiveOnlineXuid();
++            const uint64_t lx = GetActiveLocalXuid();
++            const bool matches_user0 =
++                (raw_u32 == 0u) || (raw_u64 == 0ull) ||
++                (ox != 0ull && raw_u64 == ox) || (lx != 0ull && raw_u64 == lx);
++            if (matches_user0 && cnt_ptr && arr_ptr) {
++              const uint32_t cap = std::min<uint32_t>(
++                  xe::load_and_swap<uint32_t>(mem->TranslateVirtual(cnt_ptr)),
++                  125u);
++              int64_t unread_i64 = 0;
++              {
++                std::lock_guard<std::mutex> lock(g_state.mu);
++                unread_i64 = g_state.conn.unread_messages_count;
++              }
++              const uint32_t unread =
++                  unread_i64 > 0
++                      ? std::min<uint32_t>(static_cast<uint32_t>(unread_i64),
++                                           cap)
++                      : 0u;
++              if (unread > 0u) {
++                // Zero 96-byte summaries: flags at +28 has MSG_FLAG_READ (0x10)
++                // cleared so dash 0x9274B5BC counts each entry as unread.
++                std::memset(mem->TranslateVirtual(arr_ptr), 0, unread * 96u);
++              }
++              xe::store_and_swap<uint32_t>(mem->TranslateVirtual(cnt_ptr),
++                                           unread);
++              static std::atomic<int> msg_cnt{0};
++              if (msg_cnt.fetch_add(1) < 10) {
++                XELOGI(
++                    "[UCH-Live] XMsgInProcessCall(FC, 58024 UnreadMsgs) -> "
++                    "unread={}",
++                    unread);
++              }
++              ctx->r[3] = kXErrorSuccess;
++              return;
++            }
++          }
++        }
 +      }
 +
 +      if (ks && ks->processor() && slot->real_addr) {
@@ -3984,6 +4198,68 @@ index 0000000..966f0a8
 +                 app_id, msg_id, buf_ptr, buf_len,
 +                 static_cast<uint32_t>(ctx->r[3]), lr);
 +        }
++      }
++      return;
++    }
++
++    case HookKind::kXamEnumerate: {
++      // DWORD XamEnumerate(HANDLE hEnum=r3, DWORD dwFlags=r4, PVOID pvBuf=r5,
++      //                    DWORD cbBuf=r6, PDWORD pcItemsReturned=r7,
++      //                    PXOVERLAPPED pOverlapped=r8)
++      const uint32_t henum = static_cast<uint32_t>(ctx->r[3]);
++      if (henum == kUchFriendsEnumHandle && ks && ks->memory()) {
++        const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++        const uint32_t cb_buf = static_cast<uint32_t>(ctx->r[6]);
++        const uint32_t ret_cnt_ptr = static_cast<uint32_t>(ctx->r[7]);
++        const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[8]);
++        std::vector<CachedFriendCard> friends;
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          friends = g_state.cached_all_friends;
++        }
++        auto* mem = ks->memory();
++        const uint32_t max_fit = cb_buf / 196u;
++        const uint32_t count = std::min<uint32_t>(
++            static_cast<uint32_t>(friends.size()), max_fit);
++        if (buf_ptr && count > 0u) {
++          auto* base = mem->TranslateVirtual<uint8_t*>(buf_ptr);
++          std::memset(base, 0, count * 196u);
++          for (uint32_t i = 0; i < count; ++i) {
++            uint8_t* ent = base + i * 196u;
++            const uint64_t fxuid =
++                friends[i].xuid != 0ull
++                    ? friends[i].xuid
++                    : (0x00090000AA000001ull + static_cast<uint64_t>(i));
++            xe::store_and_swap<uint64_t>(ent + 0u, fxuid);
++            const size_t n = std::min<size_t>(friends[i].gamertag.size(), 15u);
++            if (n > 0u) {
++              std::memcpy(ent + 8u, friends[i].gamertag.data(), n);
++            }
++            ent[8u + n] = '\0';
++            // +24 (0x18): dwFriendState (0x1 = ONLINE, upper request bits = 0)
++            xe::store_and_swap<uint32_t>(
++                ent + 24u, friends[i].is_online ? 0x00000001u : 0x00000000u);
++          }
++        }
++        if (ret_cnt_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ret_cnt_ptr),
++                                       count);
++        }
++        static std::atomic<int> enum_cnt{0};
++        if (enum_cnt.fetch_add(1) < 10) {
++          XELOGI("[UCH-Live] XamEnumerate(UCHF Friends) -> returned {} friend(s)",
++                 count);
++        }
++        if (ovl_ptr) {
++          ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++          ctx->r[3] = kXErrorIoPending;
++        } else {
++          ctx->r[3] = kXErrorSuccess;
++        }
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
 +      return;
 +    }
@@ -4579,6 +4855,9 @@ index 0000000..966f0a8
 +  if (is_dash && name == "XamProfileGetLiveLegalLocale") {
 +    return HookKind::kGetLiveLegalLocale;
 +  }
++  if ((is_dash || is_hud) && name == "XamGetLanguageTypefacePatch") {
++    return HookKind::kGetLanguageTypefacePatch;
++  }
 +  if (name == "XamUserCheckPrivilege") {
 +    return HookKind::kCheckPrivilege;
 +  }
@@ -4604,6 +4883,9 @@ index 0000000..966f0a8
 +                                          cvars::uch_live_trace_dash))) &&
 +      name == "XMsgInProcessCall") {
 +    return HookKind::kXMsgInProcessCall;
++  }
++  if ((is_dash || is_hud) && name == "XamEnumerate") {
++    return HookKind::kXamEnumerate;
 +  }
 +  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
 +    return HookKind::kXNetEthernetLinkStatus;
@@ -5971,7 +6253,7 @@ index 0000000..966f0a8
 +            was_ever = g_state.ever_connected;
 +          }
 +          if (was_ever && g_user0_signed_in.load() && !g_dialog_open.load()) {
-+            QueueNativeToast(emulator, 3u, "Universal Xbox Live reconectado");
++            QueueNativeToast(emulator, 3u, "Conectado ao Xbox Live");
 +          }
 +        } else {
 +          ++consecutive_failures;
@@ -6086,6 +6368,7 @@ index 0000000..966f0a8
 +  g_state.last_logged_transition.clear();
 +  g_state.cached_friend_xuids.clear();
 +  g_state.cached_friend_cards.clear();
++  g_state.cached_all_friends.clear();
 +  g_state.cached_friends_total = 0;
 +  g_state.cached_friends_online = 0;
 +}
@@ -11890,6 +12173,46 @@ index 94ca0c2..86e7b92 100644
          result = X_ERROR_NOT_LOGGED_ON;
        } else {
          // No friends!
+diff --git a/src/xenia/kernel/xconfig.cc b/src/xenia/kernel/xconfig.cc
+index 7065017..a7c4629 100644
+--- a/src/xenia/kernel/xconfig.cc
++++ b/src/xenia/kernel/xconfig.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "xenia/base/byte_order.h"
+ #include "xenia/base/string_util.h"
++#include "xenia/base/utf8.h"
+ #include "xenia/xbox.h"
+ 
+ #include <ranges>
+@@ -54,6 +55,12 @@ XConfig::XConfig(const std::filesystem::path& xconfig_path)
+ 
+   if (!file) {
+     SetDefaults();
++    if (xe::utf8::equal_case(cvars::uch_console_locale, "pt-BR")) {
++      xconfig_data_.user.language =
++          static_cast<uint32_t>(XLanguage::kPortuguese);
++      xconfig_data_.user.country =
++          static_cast<uint8_t>(XOnlineCountry::kBrazil);
++    }
+     return;
+   }
+ 
+@@ -63,6 +70,14 @@ XConfig::XConfig(const std::filesystem::path& xconfig_path)
+   fread(&xconfig_data_, 1, sizeof(XConfigData), file);
+   fclose(file);
+ 
++  if (xe::utf8::equal_case(cvars::uch_console_locale, "pt-BR")) {
++    xconfig_data_.user.language =
++        static_cast<uint32_t>(XLanguage::kPortuguese);
++    xconfig_data_.user.country = static_cast<uint8_t>(XOnlineCountry::kBrazil);
++    XELOGI("XConfig: --uch_console_locale=pt-BR -> user.language=9 (pt), "
++           "user.country=13 (BR) in memory");
++  }
++
+   if (FILE* side = xe::filesystem::OpenFile(SideRecordPath(xconfig_path), "rb")) {
+     fread(xnet_parameters_record_.data(), 1, xnet_parameters_record_.size(),
+           side);
 diff --git a/src/xenia/kernel/xsocket.cc b/src/xenia/kernel/xsocket.cc
 index 8dbb6ce..e94305a 100644
 --- a/src/xenia/kernel/xsocket.cc
@@ -11909,3 +12232,118 @@ index 8dbb6ce..e94305a 100644
    }
  
    return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+diff --git a/src/xenia/vfs/virtual_file_system.cc b/src/xenia/vfs/virtual_file_system.cc
+index 63b1b8b..22176d5 100644
+--- a/src/xenia/vfs/virtual_file_system.cc
++++ b/src/xenia/vfs/virtual_file_system.cc
+@@ -184,9 +184,24 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
+   // logged by name, so a missing font is indistinguishable from silence -
+   // which has already caused two wrong conclusions in this work. Log the
+   // result explicitly, hit or miss.
+-  bool is_font =
+-      xe::utf8::find_first_of(normalized_path, ".xtt") != std::string::npos ||
+-      xe::utf8::find_first_of(normalized_path, ".XTT") != std::string::npos;
++  auto is_xtt_font_name = [](std::string_view p) {
++    return xe::utf8::find_first_of_case(p, ".xtt") != std::string_view::npos;
++  };
++  auto strip_xttp_suffix = [](const std::string& leaf) -> std::string {
++    // Retail XamGetLanguageTypefacePatch can request *.xttp1 / *.xttp2 while
++    // extracted System Update 17559 flash roots store *.xttp.
++    if (leaf.size() >= 6) {
++      std::string tail = leaf.substr(leaf.size() - 6);
++      std::transform(tail.begin(), tail.end(), tail.begin(),
++                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++      if (tail == ".xttp1" || tail == ".xttp2") {
++        return leaf.substr(0, leaf.size() - 1);
++      }
++    }
++    return {};
++  };
++
++  bool is_font = is_xtt_font_name(normalized_path);
+   if (is_font && !resolved) {
+     // xam asks for "file://media:/XenonJKLatin.xtt" - media: is the TITLE's
+     // device. That happens to work when the title is the dashboard folder,
+@@ -197,14 +212,28 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
+     auto slash = normalized_path.find_last_of('\\');
+     auto leaf = slash == std::string::npos ? normalized_path
+                                            : normalized_path.substr(slash + 1);
+-    auto sys_it = std::ranges::find_if(std::as_const(devices_), [&](auto& d) {
+-      return d->mount_path() == "\\SYS";
+-    });
+-    if (sys_it != devices_.cend()) {
+-      resolved = (*sys_it)->ResolvePath("\\" + leaf);
++    auto alt_leaf = strip_xttp_suffix(leaf);
++    if (!alt_leaf.empty()) {
++      auto alt_rel =
++          relative_path.substr(0, relative_path.size() - leaf.size()) + alt_leaf;
++      resolved = device->ResolvePath(alt_rel);
+       if (resolved) {
+-        XELOGI("VFS: font \"{}\" not on the title device; served from SYS:",
+-               leaf);
++        XELOGI("VFS: font patch \"{}\" mapped to \"{}\"", leaf, alt_leaf);
++      }
++    }
++    if (!resolved) {
++      auto sys_it = std::ranges::find_if(std::as_const(devices_), [&](auto& d) {
++        return d->mount_path() == "\\SYS";
++      });
++      if (sys_it != devices_.cend()) {
++        resolved = (*sys_it)->ResolvePath("\\" + leaf);
++        if (!resolved && !alt_leaf.empty()) {
++          resolved = (*sys_it)->ResolvePath("\\" + alt_leaf);
++        }
++        if (resolved) {
++          XELOGI("VFS: font \"{}\" not on the title device; served from SYS:",
++                 leaf);
++        }
+       }
+     }
+   }
+@@ -333,6 +362,46 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
+ 
+     auto file_name = xe::utf8::find_name_from_guest_path(path);
+     entry = parent_entry->GetChild(file_name);
++    if (xe::utf8::find_first_of_case(file_name, ".xtt") !=
++        std::string_view::npos) {
++      if (!entry) {
++        std::string leaf(file_name);
++        std::string alt_leaf;
++        if (leaf.size() >= 6) {
++          std::string tail = leaf.substr(leaf.size() - 6);
++          std::transform(
++              tail.begin(), tail.end(), tail.begin(),
++              [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++          if (tail == ".xttp1" || tail == ".xttp2") {
++            alt_leaf = leaf.substr(0, leaf.size() - 1);
++          }
++        }
++        if (!alt_leaf.empty()) {
++          entry = parent_entry->GetChild(alt_leaf);
++          if (entry) {
++            XELOGI("VFS: font open patch \"{}\" mapped to \"{}\"", leaf,
++                   alt_leaf);
++          }
++        }
++        if (!entry) {
++          auto global_lock = global_critical_region_.Acquire();
++          auto sys_it =
++              std::ranges::find_if(std::as_const(devices_), [&](auto& d) {
++                return d->mount_path() == "\\SYS";
++              });
++          if (sys_it != devices_.cend()) {
++            entry = (*sys_it)->ResolvePath("\\" + leaf);
++            if (!entry && !alt_leaf.empty()) {
++              entry = (*sys_it)->ResolvePath("\\" + alt_leaf);
++            }
++            if (entry) {
++              XELOGI("VFS: font open \"{}\" served from SYS:", leaf);
++            }
++          }
++        }
++      }
++      XELOGI("VFS: font open \"{}\" -> {}", path, entry ? "FOUND" : "NOT FOUND");
++    }
+   } else {
+     entry = !root_entry ? ResolvePath(path) : root_entry->GetChild(path);
+   }
