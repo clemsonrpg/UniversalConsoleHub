@@ -42,10 +42,23 @@ Durante a auditoria da Fase 7 (`docs/xbox360-original-assets/ADDITIONAL_ASSETS.m
 
 ---
 
-## 4. Componentes Presentes vs. Ausentes no Pacote USB 17559
+## 4. Inventário de Recursos Embutidos no `dash.xex` Retail 17559 e Restauração das 8 Abas Metro NXE
+
+A inspeção direta das seções XUIZ embutidas em `dash.xex` (`2.0.17559.0`, `SHA-256: 3AD8F38D...`, preservado **100% intacto em disco**) confirmou que as abas do Metro Dashboard **não são executáveis independentes**, mas sim layouts XUR e módulos Lua 5.1.4 big-endian carregados diretamente pelo `dash.xex`:
+
+| Seção / Binário Retail 17559 | Conteúdo Original Identificado | Utilização no Universal Live |
+|---|---|---|
+| `dash.xex` → `epix` (`0x92BBC580`) | Templates oficiais `Template1HD.xur` (9 slots, `home`), `Template3HD.xur` (10 slots, `games`), `Template4HD.xur` (7 slots, `bing`), `Template6HD.xur` (8 slots, `settings`), `Template8HD.xur` (8 slots, `tv & movies`, `music`, `apps`) | Alimentados pelo manifesto EPIX local `http://127.0.0.1:<port>/api/v1/universal-live/epix/$locale/dashhome.xml` com todas as **8 abas Metro NXE** (`bing`, `home`, `social`, `games`, `tv & movies`, `music`, `apps`, `settings`) e tiles PNG Metro Studio RFC 1951 |
+| `dash.xex` → `socxzp` (`0x92AC2380`) + `soclua` (`0x92ADE280`) | Cena 3D `HubChannelLayout.xur`, `MeSlotScene.xur/.lub`, `ButtonSlotScene.xur/.lub`, `HubChannel.lub` (bytecode Lua 5.1.4 big-endian) | Canal `social` (`channel://BuiltIn.Social.Lua.Offline.xzp`) com **upgrade cirúrgico apenas em RAM convidada** (`20.096 → 17.756 B`, 5 protos em `HubChannel.lub`, `dash.xex` intocado em disco) + hook `XamUserReadProfileSettings[Ex]` (`ExecuteRaw`, ABI PPC 10 args `sp+0x5C`) desbloqueando `MeSlotScene` (Avatar 3D, Gamertag, Gamerscore, grade 3×3), badge dinâmico `Friends` (`UchSocialFriendCount`) via corrotina `self:Start`, remoção do card offline e ações funcionais (`Friends → RunFriendsBlade`, `Activity Feed → RunBeaconsBlade`, `Avatar Store → AvatarEditor.xex`) |
+| `dash.xex` → `luaxbox` (`0x92A81080`), `hubui`, `dashlua` | Bindings Lua `Xbox.User.GetProfileInfo`, `Xbox.System.GetLiveHiveValue`, `Social.*` | Unificados ao backend SQLite local do Hub sem tráfego Microsoft |
+| `Dash.Search.xex`, `gamerprofile.xex`, `AvatarEditor.xex`, `hud.xex`, `huduiskin.xex`, `xam.xex` | Busca local, Perfil Retail, Editor de Avatar 3D (`584D07D1`), Xbox Guide e núcleo XAM LLE | Executados nativamente com integridade binária preservada (hashes SHA-256 intactos) |
+
+## 5. Componentes Presentes vs. Ausentes no Pacote USB 17559
 
 Inventário detalhado completo em [`SYSTEMUPDATE_INVENTORY.md`](file:///c:/Users/loure/OneDrive/Área%20de%20Trabalho/univesalconsolehub/docs/xbox360-original-assets/SYSTEMUPDATE_INVENTORY.md) e [`SOCIAL_MODULES.md`](file:///c:/Users/loure/OneDrive/Área%20de%20Trabalho/univesalconsolehub/docs/xbox360-original-assets/SOCIAL_MODULES.md):
 
-- **Presentes e utilizados nativamente:** `dash.xex`, `hud.xex`, `huduiskin.xex`, `xam.xex`, `gamerprofile.xex`, `AvatarEditor.xex` (`584D07D1`), `Guide.AvatarMiniCreator.xex`, `AvatarAssetPack.toc`, `Xam.Community.xex`, `vk.xex`, `signin.xex`, `createprofile.xex`, `bootanim.xex`.
-- **Ausentes como executáveis `.xex` no `SystemUpdate_17559_USB.zip`:** `Guide.Friends.xex`, `Guide.Beacons.xex`, `Guide.ChatAndMessenger.xex` e `Xam.LiveMessenger.xex` (o pacote USB contém apenas recursos de localização delta `BDES v1`: `L.Guide.Friends.xex.friends.xzp`, `L.Guide.Beacons.xex.media.xzp`, `L.Guide.ChatAndMessenger.xex.media.xzp`).
+- **Presentes e utilizados nativamente:** `dash.xex` (com `epix`, `socxzp`, `soclua`, `luaxbox`, `hubui`, `dashlua`), `Dash.Search.xex`, `hud.xex`, `huduiskin.xex`, `xam.xex`, `gamerprofile.xex`, `AvatarEditor.xex` (`584D07D1`), `Guide.AvatarMiniCreator.xex`, `AvatarAssetPack.toc`, `Xam.Community.xex`, `vk.xex`, `signin.xex`, `createprofile.xex`, `bootanim.xex`.
+- **Ausentes no `SystemUpdate_17559_USB.zip`:**
+  1. `Dash.Social.lex` (pacote Lua baixado dinamicamente da Xbox Live na era 360: `ActivitySlotScene.lub`, `FriendsButton.lub`, `FriendsScene.lub`, responsável pelos avatares 3D adicionais de amigos em `AvatarSlotScene.xur`). **Alternativa técnica aplicada:** upgrade em memória de `HubChannel.lub` embutido em `soclua` + integração ao SQLite do Universal Live (preservando 100% do layout Retail de `social`, Avatar 3D próprio, Gamertag, Gamerscore, grade 3×3, contador real `Friends` e abertura nativa de `RunFriendsBlade` / `RunBeaconsBlade` / `AvatarEditor.xex`).
+  2. Executáveis `Guide.Friends.xex`, `Guide.Beacons.xex`, `Guide.ChatAndMessenger.xex` e `Xam.LiveMessenger.xex` (o pacote USB contém apenas recursos de localização delta `BDES v1`: `L.Guide.Friends.xex.friends.xzp`, `L.Guide.Beacons.xex.media.xzp`, `L.Guide.ChatAndMessenger.xex.media.xzp`).
 - **Transparência obrigatória:** Os módulos sociais substitutos (`Amigos`, `Pedidos`, `Mensagens`, `Party até 8`, `Beacons & Atividade`, `Sessões LAN`) são renderizados usando a interface nativa do `xam.xex` (`XamShowMessageBoxUI`, `XamShowKeyboardUI`, `XNotifyQueueUI`) e **explicitamente identificados como módulos independentes do Universal Live**, jamais disfarçados como executáveis originais da Microsoft.

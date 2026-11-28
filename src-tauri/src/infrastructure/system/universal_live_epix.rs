@@ -1,14 +1,21 @@
-//! Universal Live EPIX Manifest & Dynamic Metro 17559 Tile Generator.
+//! Universal Live EPIX Manifest & Authentic Retail Metro 17559 Tile Generator.
 //!
 //! Serves authentic Retail Metro 17559 `dash.xex` EPIX XML manifests (`dashhome.xml`
-//! and sub-manifests) plus dynamically generated 100% original RGB PNG tiles over
-//! local loopback `127.0.0.1:<port>`.
+//! and sub-manifests) using `dash.xex`'s own built-in Metro layouts:
+//! - `bing`        -> `epix://Template4HD.xur` (local Search via Retail `Dash.Search.xex` + Hub)
+//! - `home`        -> `epix://Template1HD.xur` (exact 9-slot asymmetric Metro Home: Disc, My Pins, Recent, 466x264 Hero, Kinect Central, Recommended)
+//! - `social`      -> `channel://BuiltIn.Social.Lua.Offline.xzp` (authentic Retail `socxzp` 3D Avatar stage: Friends, Avatar Store, Sign In or Out, real 3D Avatars + Gamertag + Gamerscore + 3x3 Achievements)
+//! - `games`       -> `epix://Template3HD.xur` (exact 10-slot Metro Games: My Games / Browse Games / Search Games left column peeking into Social + asymmetric feature tiles)
+//! - `tv & movies` -> `epix://Template8HD.xur` (local video library, players & sources)
+//! - `music`       -> `epix://Template8HD.xur` (local music library, playback & audio sources)
+//! - `apps`        -> `epix://Template8HD.xur` (installed apps, Avatar Editor & Hub tools)
+//! - `settings`    -> `epix://template6hd.xur` (100% authentic Retail 17559 Settings 8-tile grid)
 //!
 //! Guardrails:
 //! - Zero proprietary or copyrighted Microsoft artwork/assets.
 //! - Zero official Microsoft servers or URLs.
-//! - Every tile reflects live SQLite state (active profile, Gamerscore, friends,
-//!   messages, paired LAN peers, sessions, legal Hub catalog, and isolation telemetry).
+//! - Clean Xbox 360 Metro studio-lit geometric artwork PNGs (< 28 KB) letting
+//!   `dash.xex`'s native Segoe UI render all tile captions with zero overlapping bitmap text.
 
 use std::fmt::Write as _;
 
@@ -63,9 +70,11 @@ fn xml_escape(input: &str) -> String {
 /// Builds the live online Metro 17559 `dashhome.xml` manifest consumed natively by
 /// Retail `dash.xex`'s `Epix::HomepageMgr`.
 ///
-/// Uses authentic built-in `dash.xex` templates (`Template4HD.xur`, `Template20HD.xur`,
-/// `template6hd.xur`) and eliminates the offline `"Connect your Xbox 360 to the Internet..."`
-/// fallback across Home, Games, Movies & TV, and Apps while keeping Settings and Social intact.
+/// Restores all 8 authentic Xbox 360 Metro NXE categories (`bing`, `home`, `social`,
+/// `games`, `tv & movies`, `music`, `apps`, `settings`) using Retail `dash.xex`'s
+/// built-in asymmetric templates (`Template1HD.xur`, `Template3HD.xur`, `Template8HD.xur`,
+/// `Template4HD.xur`, `template6hd.xur`) and native Social 3D channel
+/// (`channel://BuiltIn.Social.Lua.Offline.xzp`).
 pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> String {
     let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
     let gt = xml_escape(if snap.gamertag.trim().is_empty() {
@@ -74,52 +83,93 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
         snap.gamertag.trim()
     });
     let gamerscore = snap.gamerscore;
-    let friends_online = snap.friends_online;
-    let unread_messages = snap.unread_messages;
     let home_hero_desc = format!("Universal Live - {} ({}G)", gt, snap.gamerscore);
-    let friends_desc = format!("Social &amp; Amigos ({} online)", snap.friends_online);
-    let lan_desc = format!("Rede LAN &amp; Sessoes ({} peers)", snap.lan_peers_paired);
+    let party_beacons_desc = if snap.party_member_count > 0 || snap.active_beacons_count > 0 {
+        format!(
+            "Party ({}/8) &amp; Beacons ({})",
+            snap.party_member_count, snap.active_beacons_count
+        )
+    } else {
+        format!("Social &amp; Amigos ({} online)", snap.friends_online)
+    };
+    let lan_desc = if snap.open_sessions > 0 {
+        format!(
+            "System Link ({} sessoes | {} peers)",
+            snap.open_sessions, snap.lan_peers_paired
+        )
+    } else {
+        format!("Rede LAN ({} peers)", snap.lan_peers_paired)
+    };
     let mkt_desc = format!(
         "Universal Marketplace ({} itens)",
         snap.marketplace_items_count
     );
-    let profile_desc = format!("Perfil &amp; Conquistas ({}G)", snap.gamerscore);
+    let profile_desc = format!("Conquistas &amp; Perfil ({}G)", snap.gamerscore);
 
-    let mut xml = String::with_capacity(14 * 1024);
+    let mut xml = String::with_capacity(22 * 1024);
     let _ = write!(
         xml,
         r##"<manifest>
     <id>nuihub</id>
     <defaultchannelid>HOME</defaultchannelid>
 
-    <!-- HOME HUB (Universal Live Online - 7 Authentic HD Metro Slots via Template4HD.xur) -->
+    <!-- 1. BING / LOCAL SEARCH HUB (Authentic Retail Search Tab to the Left of Home) -->
     <channel>
-        <id>HOME</id>
+        <id>BING</id>
         <channeldef layouttemplate="epix://Template4HD.xur">
-            <description>%EvResStr(IDS_CHANNEL_HOME_VUI_DISPLAY)%</description>
+            <description>bing</description>
+            <searchcontext>all</searchcontext>
 
-            <!-- SLOT 1: Native Disc / Active Game Tray -->
+            <!-- Slot 1 (0,0) 174x130: Native Retail Dash.Search.xex -->
             <slotgroup>
                 <slot>
-                    <definitionpath>slot://DiscInTray</definitionpath>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 2: Universal Live Connected Hero -->
-            <slotgroup>
-                <slot>
-                    <name>Universal Live Portal</name>
-                    <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-hero.png</shallowimg>
+                    <name>Search</name>
+                    <description>Buscar no Console</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_search.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <!-- SLOT 3: My Games (Native Xbox 360 Library) -->
+            <!-- Slot 2 (178,0) 263x197: Transparent Local Search Banner -->
+            <slotgroup>
+                <slot>
+                    <name>Local Search</name>
+                    <description>Busca Local Universal Live (Zero Bing Cloud)</description>
+                    <shallowimg>{base}/assets/bing-search.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 3 (445,0) 263x197: Browse Legal Hub Catalog -->
+            <slotgroup>
+                <slot>
+                    <name>Catalog</name>
+                    <description>{mkt_desc}</description>
+                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 4 (0,134) 174x130: My Games -->
             <slotgroup>
                 <slot>
                     <name>My Games</name>
@@ -138,7 +188,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- SLOT 4: Recent Games (Native Quickplay) -->
+            <!-- Slot 5 (0,268) 174x130: Recent -->
             <slotgroup>
                 <slot>
                     <name>Recent</name>
@@ -157,12 +207,12 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- SLOT 5: Friends and Messages (Universal Live Social) -->
+            <!-- Slot 6 (178,201) 263x197: Universal Live Hub -->
             <slotgroup>
                 <slot>
-                    <name>Universal Social</name>
-                    <description>{friends_desc}</description>
-                    <shallowimg>{base}/assets/social-live.png</shallowimg>
+                    <name>Universal Live</name>
+                    <description>{home_hero_desc}</description>
+                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -171,22 +221,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
-            <!-- SLOT 6: Universal Marketplace (Legal Hub Catalog) -->
-            <slotgroup>
-                <slot>
-                    <name>Universal Marketplace</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 7: LAN Network and System Link Sessions -->
+            <!-- Slot 7 (445,201) 263x197: LAN and System Link -->
             <slotgroup>
                 <slot>
                     <name>LAN Network</name>
@@ -203,113 +238,24 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
         </channeldef>
     </channel>
 
-    <!-- SOCIAL HUB (Universal Live Connected - Zero Offline Banner) -->
+    <!-- 2. HOME HUB (Exact Retail 17559 Asymmetric 9-Slot Layout via Template1HD.xur) -->
     <channel>
-        <id>social</id>
-        <channeldef layouttemplate="epix://Template4HD.xur">
-            <description>social</description>
+        <id>HOME</id>
+        <channeldef layouttemplate="epix://Template1HD.xur">
+            <description>%EvResStr(IDS_CHANNEL_HOME_VUI_DISPLAY)%</description>
+            <searchcontext>all</searchcontext>
 
-            <!-- SLOT 1: Gamer Card and Active Profile -->
+            <!-- Slot 1 (0,0) 174x130: Native Disc / Active Game Tray -->
             <slotgroup>
                 <slot>
-                    <name>Profile</name>
-                    <description>{gt} ({gamerscore}G)</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_pic.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
-                    </onclick>
+                    <definitionpath>slot://DiscInTray</definitionpath>
                 </slot>
             </slotgroup>
 
-            <!-- SLOT 2: Universal Social Live Card -->
+            <!-- Slot 2 (178,0) 466x264: Large Asymmetric Central Featured Hero -->
             <slotgroup>
                 <slot>
-                    <name>Universal Social</name>
-                    <description>{friends_desc}</description>
-                    <shallowimg>{base}/assets/social-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 3: Friends and Presence Portal -->
-            <slotgroup>
-                <slot>
-                    <name>Friends Portal</name>
-                    <description>Amigos ({friends_online} online)</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_SignIn.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 4: Messages and Invites -->
-            <slotgroup>
-                <slot>
-                    <name>Messages</name>
-                    <description>Mensagens ({unread_messages} nao lidas)</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_addEditText.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 5: Profile and Achievements -->
-            <slotgroup>
-                <slot>
-                    <name>Achievements</name>
-                    <description>{profile_desc}</description>
-                    <shallowimg>{base}/assets/profile-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 6: LAN Peers and System Link -->
-            <slotgroup>
-                <slot>
-                    <name>LAN Peers</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <!-- SLOT 7: Universal Live Status -->
-            <slotgroup>
-                <slot>
-                    <name>Universal Live</name>
+                    <name>Universal Live Portal</name>
                     <description>{home_hero_desc}</description>
                     <shallowimg>{base}/assets/home-hero.png</shallowimg>
                     <onclick>
@@ -319,24 +265,78 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     </onclick>
                 </slot>
             </slotgroup>
-        </channeldef>
-    </channel>
 
-    <!-- GAMES HUB (Universal Live Connected - Clean 7-Tile Metro Grid) -->
-    <channel>
-        <id>GAMES</id>
-        <metadata>
-            <property>
-                <name>VuiContext</name>
-                <value>game</value>
-            </property>
-        </metadata>
-        <channeldef layouttemplate="epix://Template4HD.xur">
-            <description>%EvResStr(IDS_CHANNEL_GAMES_VUI_DISPLAY)%</description>
-
+            <!-- Slot 3 (648,0) 174x130: Top-Right Featured (Kinect Central / Hub Local) -->
             <slotgroup>
                 <slot>
-                    <name>Collection</name>
+                    <name>Kinect Central</name>
+                    <description>Kinect Central (Hub Local)</description>
+                    <shallowimg>{base}/assets/kinect-central.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcConnectToLive</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 4 (0,134) 174x130: My Pins (Authentic Green Metro LiveTile) -->
+            <slotgroup>
+                <slot>
+                    <name>My Pins</name>
+                    <description>%EvResStr(IDS_SLOT_PINS_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 5 (648,134) 174x130: Mid-Right Highlight (Universal Marketplace) -->
+            <slotgroup>
+                <slot>
+                    <name>Universal Marketplace</name>
+                    <description>{mkt_desc}</description>
+                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 6 (0,268) 174x130: Recent / Quickplay (Authentic Green Metro LiveTile) -->
+            <slotgroup>
+                <slot>
+                    <name>Recent</name>
+                    <description>%EvResStr(IDS_SLOT_QUICKPLAY_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 7 (178,268) 231x130: Bottom-Center-Left (My Games) -->
+            <slotgroup>
+                <slot>
+                    <name>My Games</name>
                     <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
@@ -352,20 +352,76 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 8 (412,268) 231x130: Bottom-Center-Right (Party and Beacons / Social) -->
             <slotgroup>
                 <slot>
-                    <name>Universal Games Catalog</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>Social &amp; Party</name>
+                    <description>{party_beacons_desc}</description>
+                    <shallowimg>{base}/assets/social-live.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <cmd>EcConnectToLive</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 9 (648,268) 174x130: Bottom-Right Recommended (Rede LAN and System Link) -->
+            <slotgroup>
+                <slot>
+                    <name>LAN Network</name>
+                    <description>{lan_desc}</description>
+                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/lan.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+        </channeldef>
+    </channel>
+
+    <!-- 3. SOCIAL HUB (100% Authentic Retail 17559 Social 3D Avatar Channel: Friends, Avatar Store, Sign In or Out + Real 3D Avatars!) -->
+    <channel>
+        <id>social</id>
+        <definitionpath>channel://BuiltIn.Social.Lua.Offline.xzp</definitionpath>
+    </channel>
+
+    <!-- 4. GAMES HUB (Exact Retail 17559 10-Slot Layout via Template3HD.xur — Left Column My Games / Browse / Search peeks into Social!) -->
+    <channel>
+        <id>GAMES</id>
+        <metadata>
+            <property>
+                <name>VuiContext</name>
+                <value>game</value>
+            </property>
+        </metadata>
+        <channeldef layouttemplate="epix://Template3HD.xur">
+            <description>%EvResStr(IDS_CHANNEL_GAMES_VUI_DISPLAY)%</description>
+            <searchcontext>games</searchcontext>
+
+            <!-- Slot 1 (0,0) 174x130: My Games (Peeks on right of Social!) -->
+            <slotgroup>
+                <slot>
+                    <name>My Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_controller.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:_RootTitle=%slot_description%;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 2 (178,0) 263x197: Recent Games -->
             <slotgroup>
                 <slot>
                     <name>Recent Games</name>
@@ -384,9 +440,44 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 3 (445,0) 263x197: Installed Games -->
             <slotgroup>
                 <slot>
-                    <name>Browse Hub Catalog</name>
+                    <name>Installed Games</name>
+                    <description>Jogos Instalados (HDD)</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_installedgame.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>gameslibrary:PackageType=1;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 4 (712,0) 231x130: Game Demos and Discovery -->
+            <slotgroup>
+                <slot>
+                    <name>Game Discovery</name>
+                    <description>{mkt_desc}</description>
+                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 5 (0,134) 174x130: Browse Games (Peeks on right of Social!) -->
+            <slotgroup>
+                <slot>
+                    <name>Browse Games</name>
                     <description>%EvResStr(IDS_SLOT_GAMES_MARKETPLACE_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
@@ -396,11 +487,51 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 6 (712,134) 231x130: Game Add-ons -->
+            <slotgroup>
+                <slot>
+                    <name>Game Add-ons</name>
+                    <description>Complementos &amp; DLC Local</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gameaddon.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 7 (0,268) 174x130: Search Games (Peeks on right of Social!) -->
+            <slotgroup>
+                <slot>
+                    <name>Search Games</name>
+                    <description>%EvResStr(IDS_SLOT_GAMES_SEARCH_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_search.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 8 (178,201) 263x197: System Link and LAN Sessions -->
             <slotgroup>
                 <slot>
                     <name>System Link Sessions</name>
@@ -415,6 +546,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 9 (445,201) 263x197: Achievements and Gamerscore -->
             <slotgroup>
                 <slot>
                     <name>Profile Achievements</name>
@@ -428,11 +560,12 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 10 (712,268) 231x130: Universal Live Portal -->
             <slotgroup>
                 <slot>
                     <name>Universal Live Portal</name>
                     <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-hero.png</shallowimg>
+                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -443,12 +576,20 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
         </channeldef>
     </channel>
 
-    <!-- MOVIES AND TV HUB (Local Media + Honest Independent Network Status) -->
+    <!-- 5. TV AND MOVIES HUB (8-Slot Asymmetric Layout via Template8HD.xur - Local Video and Media Sources) -->
     <channel>
         <id>VIDEO</id>
-        <channeldef layouttemplate="epix://Template4HD.xur">
-            <description>%EvResStr(IDS_CHANNEL_VIDEO_VUI_DISPLAY)%</description>
+        <metadata>
+            <property>
+                <name>VuiContext</name>
+                <value>video</value>
+            </property>
+        </metadata>
+        <channeldef layouttemplate="epix://Template8HD.xur">
+            <description>tv &amp; movies</description>
+            <searchcontext>video</searchcontext>
 
+            <!-- Slot 1 (0,0) 174x130: My Video Apps -->
             <slotgroup>
                 <slot>
                     <name>My Video Apps</name>
@@ -456,7 +597,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_apps.png</param>
+                        <param>common://ico_64x_video.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -466,36 +607,21 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 2 (178,0) 263x197: Local Video Library -->
             <slotgroup>
                 <slot>
-                    <name>Universal Live Network</name>
-                    <description>Universal Live - Isolamento Ativo</description>
-                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
+                    <name>Video Library</name>
+                    <description>Biblioteca de Videos Local</description>
+                    <shallowimg>{base}/assets/video-live.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToVideoLibrary</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
-            <slotgroup>
-                <slot>
-                    <name>Music Library</name>
-                    <description>Biblioteca de Musica</description>
-                    <deepasset>
-                        <format>EpixScene</format>
-                        <path>EsLiveTile</path>
-                        <param>common://ico_64x_overlay_bookmark.png</param>
-                    </deepasset>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcNavToMusicLibrary</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
+            <!-- Slot 3 (445,0) 231x130: Picture Library -->
             <slotgroup>
                 <slot>
                     <name>Picture Library</name>
@@ -513,25 +639,87 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 4 (0,134) 174x130: Browse Videos -->
             <slotgroup>
                 <slot>
-                    <name>Universal Marketplace</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>Browse Videos</name>
+                    <description>%EvResStr(IDS_SLOT_VIDEO_MARKETPLACE_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_movie.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <cmd>EcNavToURI</cmd>
+                        <param>applibrary:Category=4;_LibraryType=video;</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 5 (445,134) 231x130: Local Players -->
             <slotgroup>
                 <slot>
-                    <name>Social Hub</name>
-                    <description>{friends_desc}</description>
-                    <shallowimg>{base}/assets/social-live.png</shallowimg>
+                    <name>Video Players</name>
+                    <description>Players &amp; Fontes Locais</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_apps.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>applibrary:Category=4;_LibraryType=video;</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 6 (0,268) 174x130: Search Videos -->
+            <slotgroup>
+                <slot>
+                    <name>Search Videos</name>
+                    <description>%EvResStr(IDS_SLOT_VIDEO_SEARCH_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_search.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 7 (178,201) 263x197: Media Center / Local Sources -->
+            <slotgroup>
+                <slot>
+                    <name>Media Sources</name>
+                    <description>Windows Media Center / Fontes</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_tv.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToMediaCenter</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 8 (445,268) 231x130: Network Isolation -->
+            <slotgroup>
+                <slot>
+                    <name>Universal Live Network</name>
+                    <description>Universal Live - Isolamento Ativo</description>
+                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -539,29 +727,171 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     </onclick>
                 </slot>
             </slotgroup>
+        </channeldef>
+    </channel>
 
+    <!-- 6. MUSIC HUB (8-Slot Asymmetric Layout via Template8HD.xur — Authentic Retail Music Category) -->
+    <channel>
+        <id>MUSIC</id>
+        <metadata>
+            <property>
+                <name>VuiContext</name>
+                <value>music</value>
+            </property>
+        </metadata>
+        <channeldef layouttemplate="epix://Template8HD.xur">
+            <description>%EvResStr(IDS_CHANNEL_MUSIC_VUI_DISPLAY)%</description>
+            <searchcontext>music</searchcontext>
+
+            <!-- Slot 1 (0,0) 174x130: My Music Apps -->
             <slotgroup>
                 <slot>
-                    <name>LAN Network</name>
-                    <description>{lan_desc}</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <name>My Music</name>
+                    <description>%EvResStr(IDS_SLOT_MUSIC_COLLECTION_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_SongFile.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/lan.xml</param>
+                        <cmd>EcNavToMusicLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 2 (178,0) 263x197: Local Music Library -->
+            <slotgroup>
+                <slot>
+                    <name>Music Library</name>
+                    <description>Biblioteca Musical Local</description>
+                    <shallowimg>{base}/assets/music-live.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToMusicLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 3 (445,0) 231x130: Recent Media -->
+            <slotgroup>
+                <slot>
+                    <name>Recent</name>
+                    <description>Historico de Reproducao</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>contentlibrary:_SlotCount=10;SortOrder=2;_Launch=true;_Quickplay</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 4 (0,134) 174x130: Browse Music -->
+            <slotgroup>
+                <slot>
+                    <name>Browse Music</name>
+                    <description>%EvResStr(IDS_SLOT_MUSIC_MARKETPLACE_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_groove.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToMusicLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 5 (445,134) 231x130: Picture Library -->
+            <slotgroup>
+                <slot>
+                    <name>Picture Library</name>
+                    <description>Biblioteca de Imagens</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_pic.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToPictureLibrary</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 6 (0,268) 174x130: Search Music -->
+            <slotgroup>
+                <slot>
+                    <name>Search Music</name>
+                    <description>%EvResStr(IDS_SLOT_MUSIC_SEARCH_VUI_DISPLAY)%</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_search.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 7 (178,201) 263x197: Audio CD / Local Playback -->
+            <slotgroup>
+                <slot>
+                    <name>Audio Playback</name>
+                    <description>Reproducao Local &amp; Audio CD</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_96x_OpticalMedia.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToURI</cmd>
+                        <param>musiclibrary:LaunchCD</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 8 (445,268) 231x130: Universal Live Hub -->
+            <slotgroup>
+                <slot>
+                    <name>Universal Live</name>
+                    <description>{home_hero_desc}</description>
+                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcConnectToLive</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- APPS HUB (Universal Live Ecosystem and Local Apps) -->
+    <!-- 7. APPS HUB (8-Slot Asymmetric Layout via Template8HD.xur - Installed Apps and Hub Tools) -->
     <channel>
         <id>APPS</id>
-        <channeldef layouttemplate="epix://Template4HD.xur">
+        <channeldef layouttemplate="epix://Template8HD.xur">
             <description>%EvResStr(IDS_CHANNEL_APPS_VUI_DISPLAY)%</description>
+            <searchcontext>apps</searchcontext>
 
+            <!-- Slot 1 (0,0) 174x130: My Apps -->
             <slotgroup>
                 <slot>
                     <name>My Apps</name>
@@ -575,16 +905,17 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToURI</cmd>
-                        <param>appslibrary:_RootTitle=%slot_description%;</param>
+                        <param>applibrary:_LibraryType=apps;</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 2 (178,0) 263x197: Universal Live Hub Tools -->
             <slotgroup>
                 <slot>
                     <name>Universal Live Hub</name>
                     <description>{home_hero_desc}</description>
-                    <shallowimg>{base}/assets/home-hero.png</shallowimg>
+                    <shallowimg>{base}/assets/home-promo.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -593,6 +924,25 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 3 (445,0) 231x130: Profile and Avatar -->
+            <slotgroup>
+                <slot>
+                    <name>Avatar &amp; Profile</name>
+                    <description>{gt} ({gamerscore}G)</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_CustomAvatar.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcShowGamerCard</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 4 (0,134) 174x130: Browse Apps -->
             <slotgroup>
                 <slot>
                     <name>Browse Apps</name>
@@ -605,46 +955,55 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 5 (445,134) 231x130: Party and Beacons -->
+            <slotgroup>
+                <slot>
+                    <name>Party &amp; Beacons</name>
+                    <description>{party_beacons_desc}</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_ActivityFeed.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
                         <cmd>EcConnectToLive</cmd>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 6 (0,268) 174x130: Search Apps -->
             <slotgroup>
                 <slot>
-                    <name>Profile Card</name>
-                    <description>{gt} ({gamerscore}G)</description>
+                    <name>Search Apps</name>
+                    <description>%EvResStr(IDS_SLOT_APPS_SEARCH_VUI_DISPLAY)%</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_pic.png</param>
+                        <param>common://ico_64x_search.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
+                        <cmd>EcNavToURI</cmd>
+                        <param>search:</param>
                     </onclick>
                 </slot>
             </slotgroup>
 
+            <!-- Slot 7 (178,201) 263x197: Rede LAN and System Link -->
             <slotgroup>
                 <slot>
-                    <name>Profile &amp; Achievements</name>
-                    <description>{profile_desc}</description>
-                    <shallowimg>{base}/assets/profile-live.png</shallowimg>
-                    <onclick>
-                        <button>A</button>
-                        <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
-                    </onclick>
-                </slot>
-            </slotgroup>
-
-            <slotgroup>
-                <slot>
-                    <name>Network Isolation</name>
-                    <description>Rede LAN &amp; Isolamento</description>
-                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
+                    <name>LAN Network</name>
+                    <description>{lan_desc}</description>
+                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -654,23 +1013,24 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                 </slot>
             </slotgroup>
 
+            <!-- Slot 8 (445,268) 231x130: Isolation Audit -->
             <slotgroup>
                 <slot>
-                    <name>Universal Marketplace</name>
-                    <description>{mkt_desc}</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>Network Isolation</name>
+                    <description>Isolamento Microsoft (Zero MS)</description>
+                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <param>{base}/epix/lan.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
         </channeldef>
     </channel>
 
-    <!-- SETTINGS HUB (100% Authentic Retail 17559 Settings Layout Preserved) -->
+    <!-- 8. SETTINGS HUB (100% Authentic Retail 17559 Settings Layout Preserved via template6hd.xur) -->
     <channel>
         <id>SETTINGS</id>
         <channeldef layouttemplate="epix://template6hd.xur">
@@ -979,7 +1339,24 @@ pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Strin
     )
 }
 
-/// Renders a crisp, 100% original Metro-style RGB PNG tile reflecting live SQLite data.
+#[derive(Clone, Copy)]
+enum MetroEmblem {
+    XboxOrb,
+    StoreBag,
+    LanNodes,
+    SocialPeople,
+    TrophyOrb,
+    KinectBar,
+    SearchLens,
+    MusicBars,
+    VideoPlay,
+    ShieldCheck,
+}
+
+/// Renders a crisp, 100% original Xbox 360 Metro-style RGB PNG tile (< 28 KB)
+/// with clean geometric studio lighting and iconic vector emblems — zero pixelated
+/// bitmap text, leaving the bottom caption band cleanly reserved for `dash.xex`'s
+/// own native Segoe UI tile captions.
 pub fn render_dynamic_tile_png(tile_name: &str, snap: &UniversalLiveDashboardSnapshot) -> Vec<u8> {
     let clean = tile_name
         .trim_matches('/')
@@ -987,299 +1364,640 @@ pub fn render_dynamic_tile_png(tile_name: &str, snap: &UniversalLiveDashboardSna
         .trim_end_matches(".jpg")
         .trim_end_matches(".jpeg");
 
-    let gt_upper = if snap.gamertag.trim().is_empty() {
-        "PERFIL LOCAL".to_string()
-    } else {
-        snap.gamertag.trim().to_ascii_uppercase()
-    };
-    let tier = if snap.is_gold {
-        "GOLD VIRTUAL"
-    } else {
-        "CONTA LOCAL"
-    };
-    let auth_tag = if snap.auth_verified {
-        "AUTENTICADO"
-    } else {
-        "CONECTADO"
-    };
-
-    let (bg, accent, header, line1, line2, line3) = match clean {
+    // Match native Template1HD hero (466x264) vs standard featured tiles (360x220)
+    // while staying compact (< 28 KB) for Xbox 360 EPIX DDQ buffer acceptance.
+    let (w, h, top_rgb, bot_rgb, accent_rgb, emblem) = match clean {
         "home-hero" => (
-            [16u8, 124, 16], // Xbox Live Green
-            [82u8, 176, 67], // Light Metro Green
-            "UNIVERSAL LIVE".to_string(),
-            format!("{}  {}G", gt_upper, snap.gamerscore),
-            format!("{} | {}", auth_tag, tier),
-            format!(
-                "AMIGOS: {}  MSGS: {}  LAN: {}",
-                snap.friends_online, snap.unread_messages, snap.lan_peers_paired
-            ),
-        ),
-        "social-live" => {
-            let line3 = if let Some(n) = snap.online_friend_names.first() {
-                format!(
-                    "ONLINE: {} | PARTY {}/8",
-                    n.to_ascii_uppercase(),
-                    snap.party_member_count
-                )
-            } else if snap.party_member_count > 0 || snap.active_beacons_count > 0 {
-                format!(
-                    "PARTY: {}/8 | BEACONS: {}",
-                    snap.party_member_count, snap.active_beacons_count
-                )
+            466u32,
+            264u32,
+            if snap.is_gold {
+                [24u8, 134, 24] // Authentic Xbox Live Metro Green
             } else {
-                "PORTAL SOCIAL UCH".to_string()
-            };
-            (
-                [19u8, 86, 138], // Metro Social Blue
-                [58u8, 150, 221],
-                "SOCIAL LIVE".to_string(),
-                format!("{} AMIGOS ON / {}", snap.friends_online, snap.friends_total),
-                format!(
-                    "PEDIDOS: {}  |  MSGS: {}",
-                    snap.pending_requests, snap.unread_messages
-                ),
-                line3,
-            )
-        }
-        "marketplace-live" => {
-            let feat = snap
-                .featured_catalog_titles
-                .first()
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| "CATALOGO LOCAL HUB".to_string());
-            (
-                [36u8, 79, 44], // Deep Marketplace Green
-                [122u8, 201, 67],
-                "MARKETPLACE".to_string(),
-                format!("{} ITENS LEGAIS", snap.marketplace_items_count),
-                feat,
-                "SHA-256 | 127.0.0.1".to_string(),
-            )
-        }
+                [18u8, 114, 24]
+            },
+            [11u8, 68, 14],
+            [132u8, 214, 72],
+            MetroEmblem::XboxOrb,
+        ),
+        "home-promo" => (
+            360u32,
+            220u32,
+            [20u8, 128, 22],
+            [10u8, 66, 14],
+            [118u8, 206, 66],
+            MetroEmblem::XboxOrb,
+        ),
+        "kinect-central" => (
+            348u32,
+            260u32,
+            [74u8, 42, 118], // Classic Kinect Central Metro Violet-Green studio tone
+            [36u8, 20, 64],
+            [144u8, 216, 78],
+            MetroEmblem::KinectBar,
+        ),
+        "social-live" => (
+            360u32,
+            210u32,
+            [24u8, 132, 34],
+            [12u8, 72, 22],
+            [134u8, 222, 86],
+            MetroEmblem::SocialPeople,
+        ),
+        "marketplace-live" => (
+            360u32,
+            220u32,
+            [32u8, 138, 28],
+            [14u8, 74, 16],
+            [156u8, 226, 84],
+            MetroEmblem::StoreBag,
+        ),
         "lan-live" => (
-            [26u8, 54, 76], // Deep LAN Steel Blue
-            [79u8, 195, 247],
-            "REDE LAN".to_string(),
-            format!(
-                "PEERS: {} ({} ON)",
-                snap.lan_peers_paired, snap.lan_peers_online
-            ),
-            format!(
-                "SESSOES: {} | UDP {}",
-                snap.open_sessions, snap.lan_system_link_port
-            ),
-            format!("PIN LAN: {} | HMAC", snap.lan_pairing_code),
+            360u32,
+            220u32,
+            [20u8, 108, 72], // Deep Emerald-Teal LAN Metro block
+            [10u8, 56, 40],
+            [104u8, 218, 152],
+            MetroEmblem::LanNodes,
         ),
         "profile-live" => (
-            [52u8, 42, 92], // Metro Profile Indigo
-            [156u8, 136, 255],
-            "PERFIL LIVE".to_string(),
-            gt_upper,
-            format!(
-                "{}G | AVATAR 3D: {}",
-                snap.gamerscore,
-                if snap.avatar_manifest_synced {
-                    "GPD REAL"
-                } else {
-                    "PRONTO"
-                }
-            ),
-            format!(
-                "CONQUISTAS: {} | JOGOS: {}",
-                snap.achievements_unlocked, snap.recent_titles_count
-            ),
+            360u32,
+            220u32,
+            [28u8, 124, 38],
+            [14u8, 64, 22],
+            [228u8, 202, 78], // Gamerscore gold accent
+            MetroEmblem::TrophyOrb,
+        ),
+        "bing-search" => (
+            360u32,
+            220u32,
+            [26u8, 126, 42],
+            [14u8, 70, 24],
+            [140u8, 224, 96],
+            MetroEmblem::SearchLens,
+        ),
+        "music-live" => (
+            360u32,
+            220u32,
+            [26u8, 128, 36],
+            [12u8, 66, 20],
+            [152u8, 226, 88],
+            MetroEmblem::MusicBars,
+        ),
+        "video-live" => (
+            360u32,
+            220u32,
+            [24u8, 118, 46],
+            [12u8, 60, 26],
+            [138u8, 218, 92],
+            MetroEmblem::VideoPlay,
         ),
         _ => (
-            [29u8, 39, 51], // Metro Dark Slate (isolation-live / fallback)
-            [82u8, 176, 67],
-            "ISOLAMENTO".to_string(),
-            "ZERO MICROSOFT".to_string(),
-            format!(
-                "LOCAL: {} | BLOQ MS: {}",
-                snap.redirected_count, snap.external_blocked_count
-            ),
-            format!("HUB 127.0.0.1:{}", snap.hub_port),
+            360u32,
+            220u32,
+            [26u8, 96, 42], // Isolation / fallback Metro green-slate
+            [14u8, 50, 24],
+            [118u8, 212, 84],
+            MetroEmblem::ShieldCheck,
         ),
     };
 
-    render_metro_card_png(420, 252, bg, accent, &header, &line1, &line2, &line3)
+    render_metro_studio_tile_png(w, h, top_rgb, bot_rgb, accent_rgb, emblem)
+}
+
+fn blend_pixel(rgb: &mut [u8], w: usize, h: usize, x: i32, y: i32, color: [u8; 3], alpha: f32) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || alpha <= 0.0 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let idx = (y as usize * w + x as usize) * 3;
+    rgb[idx] = (rgb[idx] as f32 * (1.0 - a) + color[0] as f32 * a) as u8;
+    rgb[idx + 1] = (rgb[idx + 1] as f32 * (1.0 - a) + color[1] as f32 * a) as u8;
+    rgb[idx + 2] = (rgb[idx + 2] as f32 * (1.0 - a) + color[2] as f32 * a) as u8;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_metro_card_png(
+fn draw_filled_circle(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let x0 = (cx - r - 1.0).floor() as i32;
+    let x1 = (cx + r + 1.0).ceil() as i32;
+    let y0 = (cy - r - 1.0).floor() as i32;
+    let y1 = (cy + r + 1.0).ceil() as i32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r - 0.5 {
+                blend_pixel(rgb, w, h, x, y, color, alpha);
+            } else if dist < r + 0.5 {
+                let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                blend_pixel(rgb, w, h, x, y, color, alpha * cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ring(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    r_outer: f32,
+    r_inner: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let x0 = (cx - r_outer - 1.0).floor() as i32;
+    let x1 = (cx + r_outer + 1.0).ceil() as i32;
+    let y0 = (cy - r_outer - 1.0).floor() as i32;
+    let y1 = (cy + r_outer + 1.0).ceil() as i32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= r_inner && dist <= r_outer {
+                blend_pixel(rgb, w, h, x, y, color, alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_alpha(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    rw: i32,
+    rh: i32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    for y in y0.max(0)..(y0 + rh).min(h as i32) {
+        for x in x0.max(0)..(x0 + rw).min(w as i32) {
+            blend_pixel(rgb, w, h, x, y, color, alpha);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thick_line(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let steps = ((x1 - x0).hypot(y1 - y0).ceil() as usize).max(1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        draw_filled_circle(
+            rgb,
+            w,
+            h,
+            x0 + (x1 - x0) * t,
+            y0 + (y1 - y0) * t,
+            radius,
+            color,
+            alpha,
+        );
+    }
+}
+
+fn render_metro_studio_tile_png(
     width: u32,
     height: u32,
-    bg: [u8; 3],
-    accent: [u8; 3],
-    header: &str,
-    line1: &str,
-    line2: &str,
-    line3: &str,
+    top_rgb: [u8; 3],
+    bot_rgb: [u8; 3],
+    accent_rgb: [u8; 3],
+    emblem: MetroEmblem,
 ) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let mut rgb = vec![0u8; w * h * 3];
 
-    // Subtle vertical gradient + crisp Metro accent bar at top;
-    // keep the bottom 68px clear for dash.xex's native Segoe UI tile caption bar!
+    // Quantized vertical Metro gradient (8-row bands compress ultra-tightly in LZ77!)
+    // + clean diagonal NXE studio light ribbon + clean dark bottom caption strip (56px)
+    // reserved for dash.xex's native crisp Segoe UI caption.
+    let caption_y = h.saturating_sub(56);
     for y in 0..h {
-        let factor = 1.0 - (y as f32 / h as f32) * 0.28;
-        let r = ((bg[0] as f32) * factor).clamp(0.0, 255.0) as u8;
-        let g = ((bg[1] as f32) * factor).clamp(0.0, 255.0) as u8;
-        let b = ((bg[2] as f32) * factor).clamp(0.0, 255.0) as u8;
-        let is_top_bar = y < 10;
-        let is_caption_zone = y >= h - 68;
+        let qy = (y / 8) * 8;
+        let t = (qy as f32 / h as f32).clamp(0.0, 1.0);
+        let mut br = (top_rgb[0] as f32 * (1.0 - t) + bot_rgb[0] as f32 * t) as u8;
+        let mut bg = (top_rgb[1] as f32 * (1.0 - t) + bot_rgb[1] as f32 * t) as u8;
+        let mut bb = (top_rgb[2] as f32 * (1.0 - t) + bot_rgb[2] as f32 * t) as u8;
+
+        if y >= caption_y {
+            br = (br as u16 * 5 / 9) as u8;
+            bg = (bg as u16 * 5 / 9) as u8;
+            bb = (bb as u16 * 5 / 9) as u8;
+        }
+
         for x in 0..w {
             let idx = (y * w + x) * 3;
-            if is_top_bar {
-                rgb[idx] = accent[0];
-                rgb[idx + 1] = accent[1];
-                rgb[idx + 2] = accent[2];
-            } else if is_caption_zone {
-                rgb[idx] = (r as u16 * 2 / 3) as u8;
-                rgb[idx + 1] = (g as u16 * 2 / 3) as u8;
-                rgb[idx + 2] = (b as u16 * 2 / 3) as u8;
+            // Subtle NXE Metro diagonal light beam in top-right quadrant
+            let diag = (x as i32) - ((y as i32) * 3 / 2);
+            if y < 6 {
+                rgb[idx] = accent_rgb[0];
+                rgb[idx + 1] = accent_rgb[1];
+                rgb[idx + 2] = accent_rgb[2];
+            } else if y < caption_y && diag > (w as i32 * 45 / 100) && diag < (w as i32 * 72 / 100)
+            {
+                rgb[idx] = br.saturating_add(14);
+                rgb[idx + 1] = bg.saturating_add(18);
+                rgb[idx + 2] = bb.saturating_add(12);
             } else {
-                // Subtle diagonal geometric corner accent on top-right
-                let corner = x > w - 82 && y < 68 && (x + y) > (w + 18);
-                if corner {
-                    rgb[idx] = ((r as u16 + accent[0] as u16) / 2) as u8;
-                    rgb[idx + 1] = ((g as u16 + accent[1] as u16) / 2) as u8;
-                    rgb[idx + 2] = ((b as u16 + accent[2] as u16) / 2) as u8;
-                } else {
-                    rgb[idx] = r;
-                    rgb[idx + 1] = g;
-                    rgb[idx + 2] = b;
-                }
+                rgb[idx] = br;
+                rgb[idx + 1] = bg;
+                rgb[idx + 2] = bb;
             }
         }
     }
 
-    // Small status indicator square (connected green beacon)
-    fill_rect(&mut rgb, w, h, 20, 28, 14, 14, [127, 227, 109]);
+    // Center of emblem lies above the native Segoe UI bottom caption strip
+    let cx = w as f32 * 0.50;
+    let cy = (caption_y as f32) * 0.50;
+    let unit = (caption_y as f32).min(w as f32) * 0.24;
+    let white = [248u8, 252, 248];
+    let soft = [220u8, 244, 220];
 
-    draw_text_5x7(&mut rgb, w, h, 44, 24, 3, [255, 255, 255], header);
-    draw_text_5x7(&mut rgb, w, h, 20, 72, 3, [255, 255, 255], line1);
-    draw_text_5x7(&mut rgb, w, h, 20, 114, 2, [232, 244, 236], line2);
-    draw_text_5x7(&mut rgb, w, h, 20, 146, 2, [206, 228, 218], line3);
+    match emblem {
+        MetroEmblem::XboxOrb => {
+            // Clean Xbox-inspired geometric sphere + crisp crossing X arcs
+            draw_filled_circle(&mut rgb, w, h, cx, cy, unit * 1.48, accent_rgb, 0.22);
+            draw_ring(
+                &mut rgb,
+                w,
+                h,
+                cx,
+                cy,
+                unit * 1.12,
+                unit * 0.92,
+                white,
+                0.95,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx - unit * 0.62,
+                cy - unit * 0.62,
+                cx + unit * 0.62,
+                cy + unit * 0.62,
+                unit * 0.14,
+                white,
+                0.96,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx + unit * 0.62,
+                cy - unit * 0.62,
+                cx - unit * 0.62,
+                cy + unit * 0.62,
+                unit * 0.14,
+                white,
+                0.96,
+            );
+        }
+        MetroEmblem::StoreBag => {
+            let bw = (unit * 1.65) as i32;
+            let bh = (unit * 1.45) as i32;
+            let bx = cx as i32 - bw / 2;
+            let by = cy as i32 - bh / 2 + (unit * 0.22) as i32;
+            draw_rect_alpha(&mut rgb, w, h, bx, by, bw, bh, white, 0.94);
+            draw_ring(
+                &mut rgb,
+                w,
+                h,
+                cx,
+                by as f32,
+                unit * 0.52,
+                unit * 0.36,
+                white,
+                0.94,
+            );
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                bx + bw / 4,
+                by + bh / 3,
+                bw / 2,
+                bh / 5,
+                top_rgb,
+                0.85,
+            );
+        }
+        MetroEmblem::LanNodes => {
+            let r = unit * 0.28;
+            let dx = unit * 0.95;
+            let dy = unit * 0.55;
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx - dx,
+                cy + dy,
+                cx,
+                cy - dy,
+                3.0,
+                soft,
+                0.9,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx + dx,
+                cy + dy,
+                cx,
+                cy - dy,
+                3.0,
+                soft,
+                0.9,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx - dx,
+                cy + dy,
+                cx + dx,
+                cy + dy,
+                3.0,
+                soft,
+                0.9,
+            );
+            draw_filled_circle(&mut rgb, w, h, cx, cy - dy, r * 1.15, white, 0.98);
+            draw_filled_circle(&mut rgb, w, h, cx - dx, cy + dy, r, white, 0.95);
+            draw_filled_circle(&mut rgb, w, h, cx + dx, cy + dy, r, white, 0.95);
+        }
+        MetroEmblem::SocialPeople => {
+            // Center avatar silhouette + 2 side friend silhouettes
+            draw_filled_circle(
+                &mut rgb,
+                w,
+                h,
+                cx,
+                cy - unit * 0.45,
+                unit * 0.36,
+                white,
+                0.96,
+            );
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                (cx - unit * 0.52) as i32,
+                (cy + unit * 0.02) as i32,
+                (unit * 1.04) as i32,
+                (unit * 0.82) as i32,
+                white,
+                0.96,
+            );
+            for sign in [-1.0f32, 1.0f32] {
+                let fx = cx + sign * unit * 1.18;
+                draw_filled_circle(
+                    &mut rgb,
+                    w,
+                    h,
+                    fx,
+                    cy - unit * 0.30,
+                    unit * 0.27,
+                    soft,
+                    0.82,
+                );
+                draw_rect_alpha(
+                    &mut rgb,
+                    w,
+                    h,
+                    (fx - unit * 0.38) as i32,
+                    (cy + unit * 0.08) as i32,
+                    (unit * 0.76) as i32,
+                    (unit * 0.68) as i32,
+                    soft,
+                    0.82,
+                );
+            }
+        }
+        MetroEmblem::TrophyOrb => {
+            draw_filled_circle(&mut rgb, w, h, cx, cy, unit * 1.15, accent_rgb, 0.28);
+            draw_ring(
+                &mut rgb,
+                w,
+                h,
+                cx,
+                cy,
+                unit * 0.95,
+                unit * 0.74,
+                white,
+                0.96,
+            );
+            // Clean G-bar inside the Gamerscore orb
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                cx as i32,
+                (cy - unit * 0.12) as i32,
+                (unit * 0.85) as i32,
+                (unit * 0.24) as i32,
+                white,
+                0.96,
+            );
+        }
+        MetroEmblem::KinectBar => {
+            // Sleek horizontal sensor bar + 3 sensor lenses + pedestal
+            let bw = (unit * 2.5) as i32;
+            let bh = (unit * 0.52) as i32;
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                cx as i32 - bw / 2,
+                cy as i32 - bh / 2 - 4,
+                bw,
+                bh,
+                white,
+                0.96,
+            );
+            draw_filled_circle(
+                &mut rgb,
+                w,
+                h,
+                cx - unit * 0.65,
+                cy - 4.0,
+                unit * 0.15,
+                top_rgb,
+                0.95,
+            );
+            draw_filled_circle(&mut rgb, w, h, cx, cy - 4.0, unit * 0.18, accent_rgb, 0.98);
+            draw_filled_circle(
+                &mut rgb,
+                w,
+                h,
+                cx + unit * 0.65,
+                cy - 4.0,
+                unit * 0.15,
+                top_rgb,
+                0.95,
+            );
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                cx as i32 - (unit * 0.45) as i32,
+                cy as i32 + bh / 2,
+                (unit * 0.90) as i32,
+                (unit * 0.22) as i32,
+                soft,
+                0.85,
+            );
+        }
+        MetroEmblem::SearchLens => {
+            draw_ring(
+                &mut rgb,
+                w,
+                h,
+                cx - unit * 0.25,
+                cy - unit * 0.22,
+                unit * 0.86,
+                unit * 0.64,
+                white,
+                0.96,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx + unit * 0.32,
+                cy + unit * 0.32,
+                cx + unit * 1.05,
+                cy + unit * 1.02,
+                unit * 0.14,
+                white,
+                0.96,
+            );
+        }
+        MetroEmblem::MusicBars => {
+            let heights = [0.65f32, 1.25, 1.65, 0.95, 1.40];
+            let bar_w = (unit * 0.34) as i32;
+            let gap = (unit * 0.18) as i32;
+            let total_w = 5 * bar_w + 4 * gap;
+            let x_start = cx as i32 - total_w / 2;
+            let base_y = (cy + unit * 0.85) as i32;
+            for (i, &hf) in heights.iter().enumerate() {
+                let bh = (unit * hf) as i32;
+                draw_rect_alpha(
+                    &mut rgb,
+                    w,
+                    h,
+                    x_start + i as i32 * (bar_w + gap),
+                    base_y - bh,
+                    bar_w,
+                    bh,
+                    if i == 2 { accent_rgb } else { white },
+                    0.95,
+                );
+            }
+        }
+        MetroEmblem::VideoPlay => {
+            draw_ring(
+                &mut rgb,
+                w,
+                h,
+                cx,
+                cy,
+                unit * 1.08,
+                unit * 0.90,
+                white,
+                0.95,
+            );
+            // Crisp play triangle built from horizontal scanlines
+            let tri_h = (unit * 1.04) as i32;
+            let tri_x0 = (cx - unit * 0.32) as i32;
+            for dy in -tri_h / 2..=tri_h / 2 {
+                let frac = 1.0 - (dy.abs() as f32 / (tri_h as f32 * 0.5)).clamp(0.0, 1.0);
+                let rw = ((unit * 0.92) * frac) as i32;
+                draw_rect_alpha(
+                    &mut rgb,
+                    w,
+                    h,
+                    tri_x0,
+                    cy as i32 + dy,
+                    rw.max(1),
+                    1,
+                    white,
+                    0.96,
+                );
+            }
+        }
+        MetroEmblem::ShieldCheck => {
+            let sw = (unit * 1.50) as i32;
+            let sh = (unit * 1.60) as i32;
+            draw_rect_alpha(
+                &mut rgb,
+                w,
+                h,
+                cx as i32 - sw / 2,
+                cy as i32 - sh / 2,
+                sw,
+                sh * 2 / 3,
+                white,
+                0.92,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx - unit * 0.38,
+                cy - unit * 0.02,
+                cx - unit * 0.08,
+                cy + unit * 0.28,
+                unit * 0.11,
+                top_rgb,
+                0.96,
+            );
+            draw_thick_line(
+                &mut rgb,
+                w,
+                h,
+                cx - unit * 0.08,
+                cy + unit * 0.28,
+                cx + unit * 0.44,
+                cy - unit * 0.30,
+                unit * 0.11,
+                top_rgb,
+                0.96,
+            );
+        }
+    }
 
     encode_rgb_png(width, height, &rgb)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_rect(
-    rgb: &mut [u8],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    rw: usize,
-    rh: usize,
-    color: [u8; 3],
-) {
-    for y in y0..(y0 + rh).min(h) {
-        for x in x0..(x0 + rw).min(w) {
-            let idx = (y * w + x) * 3;
-            rgb[idx] = color[0];
-            rgb[idx + 1] = color[1];
-            rgb[idx + 2] = color[2];
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_text_5x7(
-    rgb: &mut [u8],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    scale: usize,
-    color: [u8; 3],
-    text: &str,
-) {
-    let mut cx = x0;
-    let adv = 6 * scale;
-    for ch in text.chars() {
-        if cx + 5 * scale >= w.saturating_sub(12) {
-            break;
-        }
-        let glyph = glyph_5x7(ch.to_ascii_uppercase());
-        for (row_idx, &row_bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if (row_bits & (1 << (4 - col))) != 0 {
-                    fill_rect(
-                        rgb,
-                        w,
-                        h,
-                        cx + col * scale,
-                        y0 + row_idx * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
-                }
-            }
-        }
-        cx += adv;
-    }
-}
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    }
-}
-
 /// Pure-Rust spec-compliant RGB PNG encoder using RFC 1951 fixed-Huffman LZ77
 /// compression (dist=1 / dist=3 pixel-run back-references) + Adler-32 + CRC-32.
-/// Compresses 420x252 Metro tiles from ~318 KB down to ~6-12 KB so Xbox 360's
+/// Compresses HD Metro tiles from ~350 KB down to ~8-22 KB so Xbox 360's
 /// EPIX shallow-image DDQ buffer always accepts them without external crates.
 pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let w = width as usize;
@@ -1542,10 +2260,38 @@ mod tests {
     }
 
     #[test]
-    fn dashhome_manifest_replaces_offline_cards_and_never_contacts_microsoft() {
+    fn dashhome_manifest_restores_all_8_retail_metro_tabs_and_never_contacts_microsoft() {
         let xml = build_dashhome_manifest_xml(&sample_snap());
-        assert!(xml.contains("<id>HOME</id>"));
-        assert!(xml.contains("epix://Template4HD.xur"));
+        assert!(xml.starts_with("<manifest>"));
+        assert!(xml.contains("<defaultchannelid>HOME</defaultchannelid>"));
+
+        // Verify exact 8-tab Metro NXE order: bing, home, social, games, tv & movies, music, apps, settings
+        let p_bing = xml.find("<id>BING</id>").expect("BING channel missing");
+        let p_home = xml.find("<id>HOME</id>").expect("HOME channel missing");
+        let p_social = xml.find("<id>social</id>").expect("social channel missing");
+        let p_games = xml.find("<id>GAMES</id>").expect("GAMES channel missing");
+        let p_video = xml.find("<id>VIDEO</id>").expect("VIDEO channel missing");
+        let p_music = xml.find("<id>MUSIC</id>").expect("MUSIC channel missing");
+        let p_apps = xml.find("<id>APPS</id>").expect("APPS channel missing");
+        let p_settings = xml
+            .find("<id>SETTINGS</id>")
+            .expect("SETTINGS channel missing");
+        assert!(
+            p_bing < p_home
+                && p_home < p_social
+                && p_social < p_games
+                && p_games < p_video
+                && p_video < p_music
+                && p_music < p_apps
+                && p_apps < p_settings
+        );
+
+        // Authentic Retail 17559 templates & native Social 3D channel
+        assert!(xml.contains("epix://Template1HD.xur"));
+        assert!(xml.contains("channel://BuiltIn.Social.Lua.Offline.xzp"));
+        assert!(xml.contains("epix://Template3HD.xur"));
+        assert!(xml.contains("epix://Template8HD.xur"));
+        assert!(xml.contains("epix://template6hd.xur"));
         assert!(xml.contains("slot://DiscInTray"));
         assert!(xml.contains("Universal Live - AlphaLive360 (1250G)"));
         assert!(xml.contains(
@@ -1553,26 +2299,41 @@ mod tests {
         ));
         assert!(!xml.contains(".png?"));
         assert!(!xml.contains(" & "));
-        assert!(xml.starts_with("<manifest>"));
         assert!(!xml.contains("Offline_Slot_Home.jpg"));
         assert!(!xml.contains("TemplateOffline1HD.xur"));
         assert!(!xml.contains("xboxlive.com"));
         assert!(!xml.contains("microsoft.com"));
-        assert!(xml.contains("<id>SETTINGS</id>"));
-        assert!(xml.contains("epix://template6hd.xur"));
     }
 
     #[test]
-    fn dynamic_metro_tile_png_has_valid_signature_and_chunks() {
-        let png = render_dynamic_tile_png("home-hero.png", &sample_snap());
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(png.windows(4).any(|w| w == b"IHDR"));
-        assert!(png.windows(4).any(|w| w == b"IDAT"));
-        assert!(png.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
-        assert!(
-            png.len() < 32_768,
-            "expected compact HD Metro PNG (<32 KB) for Xbox 360 EPIX buffer, got {} bytes",
-            png.len()
-        );
+    fn dynamic_metro_tile_pngs_are_valid_and_compact_for_epix_buffer() {
+        let snap = sample_snap();
+        for asset in [
+            "home-hero.png",
+            "home-promo.png",
+            "kinect-central.png",
+            "social-live.png",
+            "marketplace-live.png",
+            "lan-live.png",
+            "profile-live.png",
+            "bing-search.png",
+            "music-live.png",
+            "video-live.png",
+            "isolation-live.png",
+        ] {
+            let png = render_dynamic_tile_png(asset, &snap);
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{asset} bad PNG sig");
+            assert!(png.windows(4).any(|w| w == b"IHDR"), "{asset} missing IHDR");
+            assert!(png.windows(4).any(|w| w == b"IDAT"), "{asset} missing IDAT");
+            assert!(
+                png.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"),
+                "{asset} bad IEND"
+            );
+            assert!(
+                png.len() < 32_768,
+                "{asset} exceeded 32 KB EPIX DDQ budget: {} bytes",
+                png.len()
+            );
+        }
     }
 }

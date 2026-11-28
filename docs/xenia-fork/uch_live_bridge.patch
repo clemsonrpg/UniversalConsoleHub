@@ -355,10 +355,10 @@ index 7f0d4c0..b91caee 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..5f65709
+index 0000000..966f0a8
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,4936 @@
+@@ -0,0 +1,5734 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -408,6 +408,7 @@ index 0000000..5f65709
 +
 +#include "xenia/base/byte_order.h"
 +#include "xenia/base/logging.h"
++#include "xenia/base/memory.h"
 +#include "xenia/base/platform.h"
 +#include "xenia/base/string.h"
 +#include "xenia/base/threading.h"
@@ -466,6 +467,12 @@ index 0000000..5f65709
 +std::atomic<size_t> g_cached_party_members{0};
 +std::atomic<uint32_t> g_last_title_id{0};
 +
++struct CachedFriendCard {
++  std::string gamertag;
++  std::string presence;
++  bool is_online = false;
++};
++
 +struct BridgeState {
 +  std::mutex mu;
 +  xe::Emulator* emulator = nullptr;
@@ -474,6 +481,9 @@ index 0000000..5f65709
 +  std::string last_logged_transition;
 +  std::set<std::string> delivered_notification_ids;
 +  std::set<uint64_t> cached_friend_xuids;
++  std::vector<CachedFriendCard> cached_friend_cards;
++  size_t cached_friends_total = 0;
++  size_t cached_friends_online = 0;
 +};
 +
 +BridgeState g_state;
@@ -1113,12 +1123,47 @@ index 0000000..5f65709
 +    return;
 +  }
 +  std::set<uint64_t> xuids;
++  std::vector<CachedFriendCard> cards;
++  size_t total_count = 0;
++  size_t online_count = 0;
 +  for (const auto& f : doc["friends"].GetArray()) {
++    ++total_count;
 +    const uint64_t fx = ParseHexXuid(JsonString(f, "xuid"));
 +    if (fx != 0) xuids.insert(fx);
++    const std::string gt = JsonString(f, "gamertag");
++    const std::string ps = JsonString(f, "presenceState");
++    const std::string act = JsonString(f, "currentActivity");
++    const bool is_on =
++        (ps == "online" || ps == "playing" || ps == "in_dashboard");
++    if (is_on) ++online_count;
++    if (!gt.empty()) {
++      CachedFriendCard card;
++      card.gamertag = gt;
++      card.is_online = is_on;
++      if (!act.empty()) {
++        card.presence = act;
++      } else if (ps == "in_dashboard") {
++        card.presence = "Xbox Home";
++      } else if (is_on) {
++        card.presence = "Online";
++      } else {
++        card.presence = "Offline";
++      }
++      cards.push_back(std::move(card));
++    }
++  }
++  std::stable_sort(cards.begin(), cards.end(),
++                   [](const CachedFriendCard& a, const CachedFriendCard& b) {
++                     return a.is_online && !b.is_online;
++                   });
++  if (cards.size() > 3u) {
++    cards.resize(3u);
 +  }
 +  std::lock_guard<std::mutex> lock(g_state.mu);
 +  g_state.cached_friend_xuids = std::move(xuids);
++  g_state.cached_friend_cards = std::move(cards);
++  g_state.cached_friends_total = total_count;
++  g_state.cached_friends_online = online_count;
 +}
 +
 +void RefreshPartyCacheFromHub() {
@@ -2938,6 +2983,8 @@ index 0000000..5f65709
 +  kShowGamerCardUI,
 +  kShowAchievementsUI,
 +  kShowLivePortalUI,
++  kLaunchAvatarEditor,
++  kReadProfileSettings,
 +  kSetPresetPresenceState,
 +  kHudUserLogon,
 +  kDashUserLogon,
@@ -3037,12 +3084,193 @@ index 0000000..5f65709
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
-+    case HookKind::kShowPartyUI:
-+      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Party (8 max)",
-+             slot->name);
-+      SpawnConsoleBlade(&RunPartyBlade, slot->is_hud_module);
++    case HookKind::kShowPartyUI: {
++      if (slot->is_dash_module && slot->name == "XamShowPartyInviteUI") {
++        XELOGI("[UCH-Live] Retail Social tab -> Friends tile -> RunFriendsBlade");
++        SpawnConsoleBlade(&RunFriendsBlade, false);
++      } else if (slot->is_dash_module && slot->name == "XamShowPartyUI") {
++        XELOGI("[UCH-Live] Retail Social tab -> Activity Feed tile -> RunBeaconsBlade");
++        SpawnConsoleBlade(&RunBeaconsBlade, false);
++      } else {
++        XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Party (8 max)",
++               slot->name);
++        SpawnConsoleBlade(&RunPartyBlade, slot->is_hud_module);
++      }
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
++    }
++
++    case HookKind::kLaunchAvatarEditor: {
++      XELOGI("[UCH-Live] Retail Social tab -> Avatar Store tile -> launching authentic Retail AvatarEditor.xex");
++      xe::Emulator* emu = nullptr;
++      {
++        std::lock_guard<std::mutex> lock(g_state.mu);
++        emu = g_state.emulator;
++      }
++      if (emu) {
++        std::thread([emu]() {
++          WorkerGuard wg;
++          LaunchNativeAvatarEditor(emu);
++        }).detach();
++      }
++      ctx->r[3] = kXErrorSuccess;
++      return;
++    }
++
++    case HookKind::kReadProfileSettings: {
++      // XamUserReadProfileSettings (9 args) / XamUserReadProfileSettingsEx (10 args):
++      //   r3=title_id, r4=user_index, r5=xuid_count, r6=xuids_ptr,
++      //   r7=setting_count, r8=setting_ids_ptr,
++      //   Non-Ex: r9=buf_size_ptr, r10=buffer_ptr, [sp+0x54]=ovl_ptr
++      //   Ex:     r9=buf_size_ptr_or_0, r10=alt_buf_size_ptr,
++      //           [sp+0x54]=buffer_ptr, [sp+0x5C]=ovl_ptr (8-byte PPC stack slots!)
++      // NOTE: Pass-through MUST use ExecuteRaw (preserving r1 + stack args and
++      // saving/restoring lr=0xBCBCBCBC), because Processor::Execute subtracts
++      // 176 bytes from r1 and corrupts stack arguments 9 & 10!
++      // Retail 17559 MeSlotScene.lua calls Xbox.User.GetProfileInfo(0,
++      // online_xuid, {"GamercardCred"}). Real LLE xam.xex does not recognize
++      // Universal Live's independent online XUID (0009...) locally and stalls
++      // trying to contact Microsoft Xbox Live — blocking 3D Avatar, Gamertag,
++      // Gamerscore, and 3x3 Achievement rendering on the Social stage!
++      const uint32_t xuid_count = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t xuids_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t setting_count = static_cast<uint32_t>(ctx->r[7]);
++      const uint32_t setting_ids_ptr = static_cast<uint32_t>(ctx->r[8]);
++      const bool is_ex = (slot->name == "XamUserReadProfileSettingsEx");
++      const uint32_t r9_val = static_cast<uint32_t>(ctx->r[9]);
++      const uint32_t r10_val = static_cast<uint32_t>(ctx->r[10]);
++      const uint32_t buf_size_ptr =
++          (is_ex && r9_val == 0u) ? r10_val : r9_val;
++      const uint32_t sp = static_cast<uint32_t>(ctx->r[1]);
++      uint32_t buffer_ptr = 0u;
++      uint32_t ovl_ptr = 0u;
++      if (ks && ks->memory()) {
++        auto* mem = ks->memory();
++        if (is_ex) {
++          buffer_ptr =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x54u));
++          ovl_ptr =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x5Cu));
++        } else {
++          buffer_ptr = r10_val;
++          ovl_ptr =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x54u));
++        }
++        const uint64_t ox = GetActiveOnlineXuid();
++        if (ShouldExposeOnlineForSlot(slot) && xuid_count == 1u &&
++            xuids_ptr != 0u && setting_count >= 1u && setting_count <= 32u &&
++            setting_ids_ptr != 0u && buf_size_ptr != 0u && ox != 0ull) {
++          const uint64_t req_xuid =
++              xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr));
++          if (req_xuid == ox) {
++            uint32_t ext_needed = 0u;
++            std::vector<uint32_t> sids(setting_count);
++            for (uint32_t i = 0; i < setting_count; ++i) {
++              sids[i] = xe::load_and_swap<uint32_t>(
++                  mem->TranslateVirtual(setting_ids_ptr + i * 4u));
++              const uint32_t dtype = (sids[i] >> 28u) & 0xFu;
++              const uint32_t dsize = (sids[i] >> 16u) & 0xFFFu;
++              if (dtype == 4u || dtype == 6u) {
++                ext_needed += dsize;
++              }
++            }
++            const uint32_t needed_size =
++                8u + setting_count * 40u + ext_needed;
++            const uint32_t avail_size = xe::load_and_swap<uint32_t>(
++                mem->TranslateVirtual(buf_size_ptr));
++            if (buffer_ptr == 0u || avail_size < needed_size) {
++              xe::store_and_swap<uint32_t>(
++                  mem->TranslateVirtual(buf_size_ptr), needed_size);
++              ctx->r[3] = 0x0000007Au;  // ERROR_INSUFFICIENT_BUFFER
++              return;
++            }
++            int32_t gs = 0;
++            std::string gt;
++            {
++              std::lock_guard<std::mutex> lock(g_state.mu);
++              gs = static_cast<int32_t>(g_state.conn.gamerscore);
++              gt = g_state.conn.gamertag;
++            }
++            auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
++            std::memset(out_buf, 0, needed_size);
++            xe::store_and_swap<uint32_t>(out_buf + 0u, setting_count);
++            xe::store_and_swap<uint32_t>(out_buf + 4u, buffer_ptr + 8u);
++            uint32_t ext_va = buffer_ptr + 8u + setting_count * 40u;
++            for (uint32_t i = 0; i < setting_count; ++i) {
++              uint8_t* ent = out_buf + 8u + i * 40u;
++              const uint32_t sid = sids[i];
++              xe::store_and_swap<uint64_t>(ent + 8u, ox);
++              xe::store_and_swap<uint32_t>(ent + 16u, sid);
++              if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED (Gamerscore)
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);  // TITLE/DEFAULT
++                ent[24] = 1u;  // X_USER_DATA_TYPE::INT32
++                xe::store_and_swap<int32_t>(ent + 32u, gs);
++              } else if (sid == 0x10040004u) {  // XPROFILE_GAMERCARD_ZONE
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 1u;
++                xe::store_and_swap<int32_t>(ent + 32u, 2);  // Pro
++              } else if (sid == 0x10040013u || sid == 0x10040012u) {
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 1u;
++                xe::store_and_swap<int32_t>(ent + 32u, 0);
++              } else if (sid == 0x50040003u || sid == 0x50040002u) {
++                // Float rep (5.0f)
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 5u;  // FLOAT
++                uint32_t fbits = 0x40A00000u;  // 5.0f
++                xe::store_and_swap<uint32_t>(ent + 32u, fbits);
++              } else if (((sid >> 28u) & 0xFu) == 4u) {
++                // WSTRING profile field (motto/name/bio/location)
++                const uint32_t max_bytes = (sid >> 16u) & 0xFFFu;
++                const std::string text =
++                    (sid == 0x40640014u && !gt.empty()) ? gt : "Universal Live";
++                const std::u16string u16 = xe::to_utf16(text);
++                const size_t max_chars =
++                    max_bytes >= 2u ? (max_bytes / 2u) - 1u : 0u;
++                const size_t nch = std::min<size_t>(u16.size(), max_chars);
++                uint8_t* dst = mem->TranslateVirtual<uint8_t*>(ext_va);
++                for (size_t c = 0; c < nch; ++c) {
++                  xe::store_and_swap<uint16_t>(
++                      dst + c * 2u, static_cast<uint16_t>(u16[c]));
++                }
++                if (max_bytes >= 2u) {
++                  xe::store_and_swap<uint16_t>(dst + nch * 2u, 0u);
++                }
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 4u;  // WSTRING
++                xe::store_and_swap<uint32_t>(
++                    ent + 32u, static_cast<uint32_t>((nch + 1u) * 2u));
++                xe::store_and_swap<uint32_t>(ent + 36u, ext_va);
++                ext_va += max_bytes;
++              } else {
++                xe::store_and_swap<uint32_t>(ent + 0u, 0u);  // NO_VALUE
++              }
++            }
++            static std::atomic<int> rps_cnt{0};
++            if (rps_cnt.fetch_add(1) < 20) {
++              XELOGI(
++                  "[UCH-Live] {} (xuid={:016X}, count={}, sid0={:08X}) -> "
++                  "Universal Live profile (gs={}G)",
++                  slot->name, ox, setting_count, sids[0], gs);
++            }
++            if (ovl_ptr) {
++              ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++              ctx->r[3] = kXErrorIoPending;
++            } else {
++              ctx->r[3] = kXErrorSuccess;
++            }
++            return;
++          }
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      return;
++    }
 +
 +    case HookKind::kShowBeaconsUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Beacons & Activity",
@@ -3940,19 +4168,14 @@ index 0000000..5f65709
 +      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
 +          val_ptr && cb_cap > 0 && ks && ks->memory()) {
 +        std::string val;
-+        bool matched = true;
-+        if (key == "DisplayCurrencyBalanceOnDash") {
-+          val = "0";
-+        } else if (key == "SearchUnavailableLocales") {
-+          val = "";
-+        } else {
-+          matched = false;
-+        }
++        const bool matched = ResolveLiveHiveValue(key, &val);
 +        if (matched) {
 +          const size_t n = std::min<size_t>(val.size(), cb_cap - 1u);
 +          auto* dst = ks->memory()->TranslateVirtual<char*>(val_ptr);
 +          if (n > 0) std::memcpy(dst, val.data(), n);
 +          dst[n] = '\0';
++          XELOGI("[UCH-Live] LiveHiveA('{}') -> '{}' (Universal Live)", key,
++                 val);
 +          if (ovl_ptr) {
 +            ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
 +            ctx->r[3] = kXErrorIoPending;
@@ -4306,6 +4529,13 @@ index 0000000..5f65709
 +  }
 +  if (name == "XamShowPartyUI" || name == "XamShowPartyInviteUI") {
 +    return HookKind::kShowPartyUI;
++  }
++  if (is_dash && name == "XamLaunchAvatarEditor") {
++    return HookKind::kLaunchAvatarEditor;
++  }
++  if (is_dash && (name == "XamUserReadProfileSettings" ||
++                  name == "XamUserReadProfileSettingsEx")) {
++    return HookKind::kReadProfileSettings;
 +  }
 +  if (name == "XamShowBeaconsUI") {
 +    return HookKind::kShowBeaconsUI;
@@ -4719,6 +4949,87 @@ index 0000000..5f65709
 +    *out_value = "";
 +    return true;
 +  }
++  if (key == "IncludeBeaconsOpps") {
++    *out_value = "1";
++    return true;
++  }
++  if (key == "UchSocialOnline") {
++    *out_value = (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole())
++                     ? "1"
++                     : "0";
++    return true;
++  }
++  if (key == "UchSocialFriendCount") {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    const size_t n = g_state.cached_friends_online > 0
++                         ? g_state.cached_friends_online
++                         : g_state.cached_friends_total;
++    *out_value = std::to_string(n);
++    return true;
++  }
++  if (key == "UchSocialFriends") {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    auto sanitize = [](const std::string& in) {
++      std::string out;
++      out.reserve(in.size());
++      for (char ch : in) {
++        if (ch == '|' || ch == ';' || ch == '\r' || ch == '\n') {
++          out.push_back(' ');
++        } else {
++          out.push_back(ch);
++        }
++      }
++      return out;
++    };
++    std::string serialized;
++    for (const auto& c : g_state.cached_friend_cards) {
++      if (!serialized.empty()) serialized.push_back(';');
++      serialized += sanitize(c.gamertag);
++      serialized.push_back('|');
++      serialized += sanitize(c.presence);
++      serialized.push_back('|');
++      serialized.push_back(c.is_online ? '1' : '0');
++    }
++    *out_value = serialized;
++    return true;
++  }
++  if (key == "UchAction:Friends") {
++    XELOGI("[UCH-Live] Retail Social tab -> Friends tile pressed -> RunFriendsBlade");
++    SpawnConsoleBlade(&RunFriendsBlade, false);
++    *out_value = "1";
++    return true;
++  }
++  if (key == "UchAction:AvatarStore") {
++    XELOGI("[UCH-Live] Retail Social tab -> Avatar Store tile pressed -> AvatarEditor.xex");
++    xe::Emulator* emu = nullptr;
++    {
++      std::lock_guard<std::mutex> lock(g_state.mu);
++      emu = g_state.emulator;
++    }
++    if (emu) {
++      LaunchNativeAvatarEditor(emu);
++    }
++    *out_value = "1";
++    return true;
++  }
++  if (key == "UchAction:Beacons") {
++    XELOGI("[UCH-Live] Retail Social tab -> Activity Feed pressed -> RunBeaconsBlade");
++    SpawnConsoleBlade(&RunBeaconsBlade, false);
++    *out_value = "1";
++    return true;
++  }
++  if (key == "UchAction:Party") {
++    XELOGI("[UCH-Live] Retail Social tab -> Party pressed -> RunPartyBlade");
++    SpawnConsoleBlade(&RunPartyBlade, false);
++    *out_value = "1";
++    return true;
++  }
++  if (key == "UchAction:Messages") {
++    XELOGI("[UCH-Live] Retail Social tab -> Messages pressed -> RunMessagesBlade");
++    SpawnConsoleBlade(&RunMessagesBlade, false);
++    *out_value = "1";
++    return true;
++  }
 +  return false;
 +}
 +
@@ -5072,6 +5383,490 @@ index 0000000..5f65709
 +  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on {} module '{}': [{}]",
 +         installed, is_game ? "game" : (is_hud ? "guide/hud" : "system"),
 +         mod_name, armed_names);
++
++  // Phase 7 Metro Authenticity: Surgically upgrade Retail 17559 dash.xex's
++  // embedded BuiltIn.Social.Lua.Offline.xzp (HubChannel.lub) strictly in guest
++  // RAM using genuine big-endian Lua 5.1.4 bytecode (NEVER modifying dash.xex
++  // on disk and NEVER embedding proprietary Retail bytecode in our source!).
++  // Upgrades strictly 5 small closures inside Retail 17559 HubChannel.lub:
++  //   1. GetUpsellSlotMode (lines 1194-1249): hides offline upsell banner when
++  //      Universal Live is online (UchSocialOnline == "1"); preserves authentic
++  //      offline upsell when Hub is offline or user is signed out.
++  //   2. Friends PressAction (lines 420-420): triggers UchAction:Friends
++  //      (native RunFriendsBlade) instead of Microsoft ConnectToLive.
++  //   3. Avatar Store PressAction (lines 494-494): triggers UchAction:AvatarStore
++  //      (launches authentic Retail AvatarEditor.xex).
++  //   4. Activity Feed PressAction (lines 637-637): triggers UchAction:Beacons
++  //      (native RunBeaconsBlade).
++  //   5. SetActive (lines 743-782): preserves MeSlotScene:ChannelSetActive AND
++  //      updates the Friends tile count badge dynamically from SQLite
++  //      (UchSocialFriendCount; hidden when 0).
++  if (is_dash && cvars::uch_live_dash_online_mode) {
++    static constexpr uint32_t kSocluaXuizVa = 0x92ADE280u;
++    uint8_t* xuiz = mem->TranslateVirtual<uint8_t*>(kSocluaXuizVa);
++    if (xuiz && std::memcmp(xuiz, "XUIZ", 4) == 0) {
++      const uint16_t num_files = xe::load_and_swap<uint16_t>(xuiz + 20u);
++      uint32_t pos = 22u;
++      uint32_t hub_size_pos = 0u;
++      uint32_t hub_orig_size = 0u;
++      uint32_t hub_offset = 0u;
++      bool found_hub = false;
++      for (uint16_t i = 0; i < num_files && pos + 9u < 4096u; ++i) {
++        const uint32_t fsz = xe::load_and_swap<uint32_t>(xuiz + pos);
++        const uint32_t foff = xe::load_and_swap<uint32_t>(xuiz + pos + 4u);
++        const uint8_t nlen = xuiz[pos + 8u];
++        const char* fname = reinterpret_cast<const char*>(xuiz + pos + 9u);
++        if (nlen == 14u && std::memcmp(fname, "HubChannel.lub", 14) == 0) {
++          hub_size_pos = pos;
++          hub_orig_size = fsz;
++          hub_offset = foff;
++          found_hub = true;
++        }
++        pos += 9u + static_cast<uint32_t>(nlen);
++      }
++      const uint32_t data_start = pos;
++      if (found_hub && hub_orig_size >= 64u) {
++        const uint8_t* orig_ptr = xuiz + data_start + hub_offset;
++        struct LuaConst {
++          uint8_t type = 0;
++          uint8_t bval = 0;
++          double nval = 0.0;
++          std::string sval;
++          bool has_sval = false;
++        };
++        struct LuaLocVar {
++          std::string name;
++          bool has_name = false;
++          uint32_t startpc = 0;
++          uint32_t endpc = 0;
++        };
++        struct LuaProto {
++          std::string src;
++          bool has_src = false;
++          uint32_t l1 = 0;
++          uint32_t l2 = 0;
++          uint8_t nups = 0;
++          uint8_t nparams = 0;
++          uint8_t isvar = 0;
++          uint8_t maxstack = 0;
++          std::vector<uint32_t> code;
++          std::vector<LuaConst> ks;
++          std::vector<LuaProto> protos;
++          std::vector<uint32_t> lineinfo;
++          std::vector<LuaLocVar> locvars;
++          std::vector<std::pair<bool, std::string>> upnames;
++        };
++
++        auto parse_lub = [](const uint8_t* buf, size_t len,
++                            LuaProto* out_root) -> bool {
++          if (len < 12u || std::memcmp(buf, "\x1bLuaQ\x00\x00\x04\x04\x04\x08\x00",
++                                       12) != 0) {
++            return false;
++          }
++          size_t off = 12u;
++          auto r_u32 = [&](uint32_t* v) -> bool {
++            if (off + 4u > len) return false;
++            *v = xe::load_and_swap<uint32_t>(buf + off);
++            off += 4u;
++            return true;
++          };
++          auto r_str = [&](bool* has, std::string* s) -> bool {
++            uint32_t n = 0;
++            if (!r_u32(&n)) return false;
++            if (n == 0u) {
++              *has = false;
++              s->clear();
++              return true;
++            }
++            if (off + n > len) return false;
++            *has = true;
++            s->assign(reinterpret_cast<const char*>(buf + off),
++                      n > 0u ? n - 1u : 0u);
++            off += n;
++            return true;
++          };
++          auto r_fn = [&](auto&& self, LuaProto* f) -> bool {
++            if (!r_str(&f->has_src, &f->src) || !r_u32(&f->l1) ||
++                !r_u32(&f->l2)) {
++              return false;
++            }
++            if (off + 4u > len) return false;
++            f->nups = buf[off++];
++            f->nparams = buf[off++];
++            f->isvar = buf[off++];
++            f->maxstack = buf[off++];
++            uint32_t nc = 0;
++            if (!r_u32(&nc) || off + static_cast<size_t>(nc) * 4u > len) {
++              return false;
++            }
++            f->code.resize(nc);
++            for (uint32_t i = 0; i < nc; ++i) {
++              r_u32(&f->code[i]);
++            }
++            uint32_t nk = 0;
++            if (!r_u32(&nk)) return false;
++            f->ks.resize(nk);
++            for (uint32_t i = 0; i < nk; ++i) {
++              if (off >= len) return false;
++              f->ks[i].type = buf[off++];
++              if (f->ks[i].type == 0u) {
++              } else if (f->ks[i].type == 1u) {
++                if (off >= len) return false;
++                f->ks[i].bval = buf[off++];
++              } else if (f->ks[i].type == 3u) {
++                if (off + 8u > len) return false;
++                const uint64_t raw = xe::load_and_swap<uint64_t>(buf + off);
++                std::memcpy(&f->ks[i].nval, &raw, 8u);
++                off += 8u;
++              } else if (f->ks[i].type == 4u) {
++                if (!r_str(&f->ks[i].has_sval, &f->ks[i].sval)) return false;
++              } else {
++                return false;
++              }
++            }
++            uint32_t np = 0;
++            if (!r_u32(&np)) return false;
++            f->protos.resize(np);
++            for (uint32_t i = 0; i < np; ++i) {
++              if (!self(self, &f->protos[i])) return false;
++            }
++            uint32_t nli = 0;
++            if (!r_u32(&nli) || off + static_cast<size_t>(nli) * 4u > len) {
++              return false;
++            }
++            f->lineinfo.resize(nli);
++            for (uint32_t i = 0; i < nli; ++i) r_u32(&f->lineinfo[i]);
++            uint32_t nloc = 0;
++            if (!r_u32(&nloc)) return false;
++            f->locvars.resize(nloc);
++            for (uint32_t i = 0; i < nloc; ++i) {
++              if (!r_str(&f->locvars[i].has_name, &f->locvars[i].name) ||
++                  !r_u32(&f->locvars[i].startpc) ||
++                  !r_u32(&f->locvars[i].endpc)) {
++                return false;
++              }
++            }
++            uint32_t nup = 0;
++            if (!r_u32(&nup)) return false;
++            f->upnames.resize(nup);
++            for (uint32_t i = 0; i < nup; ++i) {
++              if (!r_str(&f->upnames[i].first, &f->upnames[i].second)) {
++                return false;
++              }
++            }
++            return true;
++          };
++          return r_fn(r_fn, out_root) && off == len;
++        };
++
++        auto serialize_lub = [](const uint8_t* hdr12,
++                                const LuaProto& root) -> std::vector<uint8_t> {
++          std::vector<uint8_t> out(hdr12, hdr12 + 12u);
++          auto w32 = [&](uint32_t v) {
++            uint32_t be = xe::byte_swap(v);
++            const auto* p = reinterpret_cast<const uint8_t*>(&be);
++            out.insert(out.end(), p, p + 4u);
++          };
++          auto wstr = [&](bool has, const std::string& s) {
++            if (!has) {
++              w32(0u);
++            } else {
++              w32(static_cast<uint32_t>(s.size() + 1u));
++              out.insert(out.end(), s.begin(), s.end());
++              out.push_back(0u);
++            }
++          };
++          auto wfn = [&](auto&& self, const LuaProto& f) -> void {
++            wstr(f.has_src, f.src);
++            w32(f.l1);
++            w32(f.l2);
++            out.push_back(f.nups);
++            out.push_back(f.nparams);
++            out.push_back(f.isvar);
++            out.push_back(f.maxstack);
++            w32(static_cast<uint32_t>(f.code.size()));
++            for (uint32_t ins : f.code) w32(ins);
++            w32(static_cast<uint32_t>(f.ks.size()));
++            for (const auto& k : f.ks) {
++              out.push_back(k.type);
++              if (k.type == 1u) {
++                out.push_back(k.bval);
++              } else if (k.type == 3u) {
++                uint64_t raw = 0;
++                std::memcpy(&raw, &k.nval, 8u);
++                uint64_t be = xe::byte_swap(raw);
++                const auto* p = reinterpret_cast<const uint8_t*>(&be);
++                out.insert(out.end(), p, p + 8u);
++              } else if (k.type == 4u) {
++                wstr(k.has_sval, k.sval);
++              }
++            }
++            w32(static_cast<uint32_t>(f.protos.size()));
++            for (const auto& pr : f.protos) self(self, pr);
++            w32(static_cast<uint32_t>(f.lineinfo.size()));
++            for (uint32_t li : f.lineinfo) w32(li);
++            w32(static_cast<uint32_t>(f.locvars.size()));
++            for (const auto& lv : f.locvars) {
++              wstr(lv.has_name, lv.name);
++              w32(lv.startpc);
++              w32(lv.endpc);
++            }
++            w32(static_cast<uint32_t>(f.upnames.size()));
++            for (const auto& un : f.upnames) wstr(un.first, un.second);
++          };
++          wfn(wfn, root);
++          return out;
++        };
++
++        auto abc = [](uint32_t op, uint32_t a, uint32_t b, uint32_t c) {
++          return (op & 0x3Fu) | ((a & 0xFFu) << 6u) | ((c & 0x1FFu) << 14u) |
++                 ((b & 0x1FFu) << 23u);
++        };
++        auto abx = [](uint32_t op, uint32_t a, uint32_t bx) {
++          return (op & 0x3Fu) | ((a & 0xFFu) << 6u) | ((bx & 0x3FFFFu) << 14u);
++        };
++        auto asbx = [&](uint32_t op, uint32_t a, int32_t sbx) {
++          return abx(op, a, static_cast<uint32_t>(sbx + 131071));
++        };
++        auto kstr = [](const char* s) -> LuaConst {
++          LuaConst k;
++          k.type = 4u;
++          k.has_sval = true;
++          k.sval = s;
++          return k;
++        };
++        auto knum = [](double d) -> LuaConst {
++          LuaConst k;
++          k.type = 3u;
++          k.nval = d;
++          return k;
++        };
++        static constexpr uint32_t kOpMove = 0, kOpLoadK = 1, kOpLoadBool = 2,
++                                  kOpLoadNil = 3, kOpGetUpval = 4,
++                                  kOpGetGlobal = 5, kOpGetTable = 6,
++                                  kOpSetTable = 9, kOpSelf = 11, kOpJmp = 22,
++                                  kOpLt = 24, kOpTest = 26, kOpCall = 28,
++                                  kOpReturn = 30, kOpClosure = 36;
++
++        auto make_social_int_proto = [&](const LuaProto& orig_p,
++                                         const char* mod_name,
++                                         const char* fn_name, double arg_val) {
++          LuaProto p;
++          p.has_src = orig_p.has_src;
++          p.src = orig_p.src;
++          p.l1 = orig_p.l1;
++          p.l2 = orig_p.l2;
++          p.maxstack = 4u;
++          p.code = {
++              abx(kOpGetGlobal, 0, 0),
++              abc(kOpGetTable, 0, 0, 257),
++              abx(kOpLoadK, 1, 2),
++              abc(kOpCall, 0, 2, 1),
++              abc(kOpReturn, 0, 1, 0),
++          };
++          p.ks = {kstr(mod_name), kstr(fn_name), knum(arg_val)};
++          p.lineinfo.assign(p.code.size(), p.l1);
++          return p;
++        };
++
++        auto make_upsell_proto = [&](const LuaProto& orig_p) {
++          // Synchronous GetUpsellSlotMode: returns (nil, true) when signed in
++          // under Universal Live online mode (hiding the offline upsell card),
++          // and ("disconnected_signedout", true) when signed out.
++          LuaProto p;
++          p.has_src = orig_p.has_src;
++          p.src = orig_p.src;
++          p.l1 = orig_p.l1;
++          p.l2 = orig_p.l2;
++          p.nparams = 1u;
++          p.maxstack = 4u;
++          p.code = {
++              abx(kOpGetGlobal, 1, 0),       // 0: Driver
++              abc(kOpGetTable, 1, 1, 257),   // 1: .IsDashOwnerSignedIn
++              abc(kOpCall, 1, 1, 2),         // 2: ()
++              abc(kOpTest, 1, 0, 0),         // 3: if signed out -> 7
++              asbx(kOpJmp, 0, 2),            // 4: -> 7
++              abc(kOpLoadNil, 1, 1, 0),      // 5: R1 = nil (hide upsell!)
++              asbx(kOpJmp, 0, 1),            // 6: -> 8
++              abx(kOpLoadK, 1, 2),           // 7: "disconnected_signedout"
++              abc(kOpLoadBool, 2, 1, 0),     // 8: R2 = true
++              abc(kOpReturn, 1, 3, 0),       // 9: return R1, R2
++          };
++          p.ks = {kstr("Driver"), kstr("IsDashOwnerSignedIn"),
++                  kstr("disconnected_signedout")};
++          p.lineinfo.assign(p.code.size(), p.l1);
++          return p;
++        };
++
++        auto make_setactive_proto = [&](const LuaProto& orig_p) {
++          // Inner coroutine: legally calls async Xbox.System.GetLiveHiveValue
++          // inside self:Start(fn) to update the Friends tile count badge from
++          // live SQLite (hidden when 0).
++          LuaProto coro;
++          coro.has_src = orig_p.has_src;
++          coro.src = orig_p.src;
++          coro.l1 = orig_p.l1;
++          coro.l2 = orig_p.l2;
++          coro.nups = 1u;  // upval 0 = self
++          coro.nparams = 0u;
++          coro.maxstack = 8u;
++          coro.code = {
++              abx(kOpGetGlobal, 0, 0),       // 0: tonumber
++              abx(kOpGetGlobal, 1, 1),       // 1: Xbox
++              abc(kOpGetTable, 1, 1, 258),   // 2: .System
++              abc(kOpGetTable, 1, 1, 259),   // 3: .GetLiveHiveValue
++              abx(kOpLoadK, 2, 4),           // 4: "UchSocialFriendCount"
++              abc(kOpCall, 1, 2, 2),         // 5: GetLiveHiveValue(...)
++              abc(kOpCall, 0, 2, 2),         // 6: R0 = tonumber(...)
++              abc(kOpGetUpval, 1, 0, 0),     // 7: R1 = self
++              abc(kOpGetTable, 1, 1, 261),   // 8: R1 = self.friendsSlotScene
++              abc(kOpTest, 1, 0, 0),         // 9: if nil -> 25
++              asbx(kOpJmp, 0, 14),           // 10: -> 25
++              abc(kOpGetTable, 2, 1, 262),   // 11: R2 = R1._slotObject
++              abc(kOpTest, 2, 0, 0),         // 12: if nil -> 25
++              asbx(kOpJmp, 0, 11),           // 13: -> 25
++              abc(kOpTest, 0, 0, 0),         // 14: if nil -> 22
++              asbx(kOpJmp, 0, 6),            // 15: -> 22
++              abc(kOpLt, 0, 263, 0),         // 16: if not (0 < n) -> 22
++              asbx(kOpJmp, 0, 4),            // 17: -> 22
++              abc(kOpSelf, 2, 1, 264),       // 18: R1:SetButtonNumber
++              abc(kOpMove, 4, 0, 0),         // 19: n
++              abc(kOpCall, 2, 3, 1),         // 20: call
++              asbx(kOpJmp, 0, 3),            // 21: -> 25
++              abc(kOpSelf, 2, 1, 264),       // 22: R1:SetButtonNumber
++              abc(kOpLoadBool, 4, 0, 0),     // 23: false (hide badge)
++              abc(kOpCall, 2, 3, 1),         // 24: call
++              abc(kOpReturn, 0, 1, 0),       // 25: return
++          };
++          coro.ks = {kstr("tonumber"),
++                     kstr("Xbox"),
++                     kstr("System"),
++                     kstr("GetLiveHiveValue"),
++                     kstr("UchSocialFriendCount"),
++                     kstr("friendsSlotScene"),
++                     kstr("_slotObject"),
++                     knum(0.0),
++                     kstr("SetButtonNumber")};
++          coro.lineinfo.assign(coro.code.size(), coro.l1);
++          coro.upnames.push_back({true, "self"});
++
++          LuaProto p;
++          p.has_src = orig_p.has_src;
++          p.src = orig_p.src;
++          p.l1 = orig_p.l1;
++          p.l2 = orig_p.l2;
++          p.nparams = 2u;
++          p.maxstack = 6u;
++          p.code = {
++              abc(kOpSetTable, 0, 256, 1),   // 0: self._channelActive = active
++              abc(kOpGetTable, 2, 0, 257),   // 1: R2 = self.meSlotScene
++              abc(kOpTest, 2, 0, 0),         // 2: if nil -> 10
++              asbx(kOpJmp, 0, 6),            // 3: -> 10
++              abc(kOpGetTable, 2, 2, 258),   // 4: R2 = R2._slotObject
++              abc(kOpTest, 2, 0, 0),         // 5: if nil -> 10
++              asbx(kOpJmp, 0, 3),            // 6: -> 10
++              abc(kOpSelf, 2, 2, 259),       // 7: R2:ChannelSetActive
++              abc(kOpMove, 4, 1, 0),         // 8: active
++              abc(kOpCall, 2, 3, 1),         // 9: call
++              abc(kOpTest, 1, 0, 0),         // 10: if not active -> 19
++              asbx(kOpJmp, 0, 7),            // 11: -> 19
++              abc(kOpGetTable, 2, 0, 260),   // 12: R2 = self.friendsSlotScene
++              abc(kOpTest, 2, 0, 0),         // 13: if nil -> 19
++              asbx(kOpJmp, 0, 4),            // 14: -> 19
++              abc(kOpSelf, 2, 0, 261),       // 15: R3=self; R2=self.Start
++              abx(kOpClosure, 4, 0),         // 16: R4 = coro
++              abc(kOpMove, 0, 0, 0),         // 17: upval 0 = local R0 (self)
++              abc(kOpCall, 2, 3, 1),         // 18: self:Start(coro)
++              abc(kOpReturn, 0, 1, 0),       // 19: return
++          };
++          p.ks = {kstr("_channelActive"),   kstr("meSlotScene"),
++                  kstr("_slotObject"),      kstr("ChannelSetActive"),
++                  kstr("friendsSlotScene"), kstr("Start")};
++          p.protos.push_back(std::move(coro));
++          p.lineinfo.assign(p.code.size(), p.l1);
++          return p;
++        };
++
++        auto strip_locvars = [](auto&& self, LuaProto* f) -> void {
++          f->locvars.clear();
++          for (auto& pr : f->protos) self(self, &pr);
++        };
++
++        LuaProto root;
++        int patched_protos = 0;
++        if (parse_lub(orig_ptr, hub_orig_size, &root)) {
++          for (auto& pr : root.protos) {
++            if (pr.l1 == 353u && pr.protos.size() == 4u) {
++              pr.protos[0] = make_social_int_proto(
++                  pr.protos[0], "Social", "ShowPartyInviteUI", 0.0);
++              pr.protos[1] = make_social_int_proto(
++                  pr.protos[1], "Social", "LaunchAvatarEditor", 0.0);
++              pr.protos[3] = make_social_int_proto(
++                  pr.protos[3], "Social", "ShowPartyUI", 0.0);
++              patched_protos += 3;
++            } else if (pr.l1 == 743u) {
++              pr = make_setactive_proto(pr);
++              ++patched_protos;
++            } else if (pr.l1 == 1194u) {
++              pr = make_upsell_proto(pr);
++              ++patched_protos;
++            }
++          }
++          strip_locvars(strip_locvars, &root);
++          const std::vector<uint8_t> patched = serialize_lub(orig_ptr, root);
++          if (patched_protos == 5 && patched.size() <= hub_orig_size) {
++            auto write_ro_span = [](uint8_t* dst, const void* src,
++                                    size_t n) -> bool {
++              const uintptr_t base =
++                  reinterpret_cast<uintptr_t>(dst) & ~uintptr_t(0xFFFull);
++              const uintptr_t end =
++                  (reinterpret_cast<uintptr_t>(dst) + n + 0xFFFull) &
++                  ~uintptr_t(0xFFFull);
++              const size_t span = static_cast<size_t>(end - base);
++              xe::memory::PageAccess old_access =
++                  xe::memory::PageAccess::kReadOnly;
++              if (!xe::memory::Protect(reinterpret_cast<void*>(base), span,
++                                       xe::memory::PageAccess::kReadWrite,
++                                       &old_access)) {
++                return false;
++              }
++              std::memcpy(dst, src, n);
++              xe::memory::Protect(reinterpret_cast<void*>(base), span,
++                                  old_access, nullptr);
++              return true;
++            };
++            uint32_t new_len_be =
++                xe::byte_swap(static_cast<uint32_t>(patched.size()));
++            const bool ok_sz = write_ro_span(xuiz + hub_size_pos, &new_len_be,
++                                             sizeof(new_len_be));
++            const bool ok_body =
++                ok_sz && write_ro_span(xuiz + data_start + hub_offset,
++                                       patched.data(), patched.size());
++            if (ok_body) {
++              XELOGI(
++                  "[UCH-Live] Upgraded Retail 17559 Social channel "
++                  "(HubChannel.lub Lua 5.1.4 bytecode in guest RAM only: {} -> "
++                  "{} bytes, {} protos upgraded, dash.xex untouched on disk)",
++                  hub_orig_size, patched.size(), patched_protos);
++            } else {
++              XELOGW(
++                  "[UCH-Live] Failed to unprotect RODATA for Social RAM "
++                  "upgrade (ok_sz={}, ok_body={})",
++                  ok_sz, ok_body);
++            }
++          } else {
++            XELOGW(
++                "[UCH-Live] Skipping Social RAM upgrade (patched_protos={}, "
++                "patched_size={}, orig_size={})",
++                patched_protos, patched.size(), hub_orig_size);
++          }
++        } else {
++          XELOGW("[UCH-Live] Skipping Social RAM upgrade (HubChannel.lub parse "
++                 "failed)");
++        }
++      }
++    }
++  }
 +}
 +
 +void StartBackgroundBridge(xe::Emulator* emulator) {
@@ -5290,6 +6085,9 @@ index 0000000..5f65709
 +  g_state.conn = UchConnectionState{};
 +  g_state.last_logged_transition.clear();
 +  g_state.cached_friend_xuids.clear();
++  g_state.cached_friend_cards.clear();
++  g_state.cached_friends_total = 0;
++  g_state.cached_friends_online = 0;
 +}
 +
 +}  // namespace uch

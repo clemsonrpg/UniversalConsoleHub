@@ -926,8 +926,20 @@ fn phase6_universal_live_epix_dynamic_tiles_isolation_audit_and_party_presence()
         None,
     );
     assert_eq!(epix_st, 200, "EPIX dashhome.xml failed: {epix_xml}");
+    assert!(epix_xml.contains("<id>BING</id>"));
     assert!(epix_xml.contains("<id>HOME</id>"));
+    assert!(epix_xml.contains("<id>social</id>"));
+    assert!(epix_xml.contains("channel://BuiltIn.Social.Lua.Offline.xzp"));
+    assert!(epix_xml.contains("<id>GAMES</id>"));
+    assert!(epix_xml.contains("<id>VIDEO</id>"));
+    assert!(epix_xml.contains("<id>MUSIC</id>"));
+    assert!(epix_xml.contains("<id>APPS</id>"));
+    assert!(epix_xml.contains("<id>SETTINGS</id>"));
+    assert!(epix_xml.contains("epix://Template1HD.xur"));
+    assert!(epix_xml.contains("epix://Template3HD.xur"));
     assert!(epix_xml.contains("epix://Template4HD.xur"));
+    assert!(epix_xml.contains("epix://Template8HD.xur"));
+    assert!(epix_xml.contains("epix://template6hd.xur"));
     assert!(epix_xml.contains("Phase6Hero360"));
     assert!(epix_xml.contains("/api/v1/universal-live/assets/home-hero.png"));
     assert!(!epix_xml.contains("Offline_Slot_Home.jpg"));
