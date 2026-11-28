@@ -9,9 +9,7 @@ use tokio::sync::oneshot;
 
 use crate::domain::error::DomainError;
 use crate::domain::player::now_utc_rfc3339;
-use crate::domain::xbox_connected::{
-    DownloadStatus, MarketplaceContentType, NetworkLayerKind, XboxAvatarProfileRecord,
-};
+use crate::domain::xbox_connected::{DownloadStatus, NetworkLayerKind, XboxAvatarProfileRecord};
 use crate::domain::xbox_lan::{
     derive_independent_online_xuid, derive_system_link_identity, LanInstallationIdentity,
     LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord,
@@ -3093,23 +3091,18 @@ fn dispatch_request(
                 }));
             }
 
-            // 3. Online friends
+            // 3. Online friends (authentic Xbox 360 XNOTIFYUI_TYPE_FRIENDONLINE = 0)
             let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
             for f in friends
                 .iter()
                 .filter(|f| f.presence_state.as_str() != "offline")
                 .take(2)
             {
-                let act = if f.current_activity.trim().is_empty() {
-                    "Online no Universal Live".to_string()
-                } else {
-                    f.current_activity.clone()
-                };
                 notifications.push(serde_json::json!({
                     "id": format!("friend_online:{}:{}", f.friend_xuid, f.presence_state.as_str()),
                     "category": "friend_online",
-                    "notifyType": 1,
-                    "text": format!("{} esta online - {}", f.friend_gamertag, act),
+                    "notifyType": 0,
+                    "text": format!("{} está online", f.friend_gamertag),
                 }));
             }
 
@@ -3126,11 +3119,11 @@ fn dispatch_request(
                     "id": format!("ach:{}", ach.id),
                     "category": "achievement",
                     "notifyType": 27,
-                    "text": format!("Conquista: {} ({}G)", ach.name, ach.gamerscore),
+                    "text": format!("Conquista desbloqueada: {} ({}G)", ach.name, ach.gamerscore),
                 }));
             }
 
-            // 5. Completed/installed Marketplace downloads
+            // 5. Completed/installed downloads
             let downloads = connected_repo
                 .list_downloads(Some(&profile.id))
                 .unwrap_or_default();
@@ -3148,26 +3141,7 @@ fn dispatch_request(
                     "id": format!("dl:{}:{}", dl.id, dl.status.as_str()),
                     "category": "download",
                     "notifyType": 3,
-                    "text": format!("Download concluido: {}", dl.title),
-                }));
-            }
-
-            // 6. Available catalog updates (unacquired TitleUpdate / SystemContent)
-            let catalog = connected_repo
-                .list_marketplace_items(Some(&profile.id), None, None)
-                .unwrap_or_default();
-            if let Some(upd) = catalog.iter().find(|it| {
-                !it.owned_by_active_profile
-                    && matches!(
-                        it.content_type,
-                        MarketplaceContentType::TitleUpdate | MarketplaceContentType::SystemContent
-                    )
-            }) {
-                notifications.push(serde_json::json!({
-                    "id": format!("upd:{}:{}", upd.slug, upd.version),
-                    "category": "update",
-                    "notifyType": 3,
-                    "text": format!("Atualizacao disponivel: {} v{}", upd.title, upd.version),
+                    "text": format!("Download concluído: {}", dl.title),
                 }));
             }
 

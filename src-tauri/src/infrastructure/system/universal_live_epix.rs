@@ -167,7 +167,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             r##"            <slotgroup>
                 <slot>
                     <name>Installed Games</name>
-                    <description>Installed Games</description>
+                    <description>Jogos Instalados</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -241,7 +241,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             r##"            <slotgroup>
                 <slot>
                     <name>Installed Games</name>
-                    <description>Installed Games</description>
+                    <description>Jogos Instalados</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -266,7 +266,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             r##"            <slotgroup>
                 <slot>
                     <name>Game Demos</name>
-                    <description>Game Demos</description>
+                    <description>Demos de Jogos</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -291,7 +291,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             r##"            <slotgroup>
                 <slot>
                     <name>Game Videos</name>
-                    <description>Game Videos</description>
+                    <description>Vídeos de Jogos</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -382,7 +382,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Search Movies</name>
-                    <description>%EvResStr(IDS_SLOT_VIDEO_SEARCH_VUI_DISPLAY)%</description>
+                    <description>Buscar Filmes e TV</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -502,7 +502,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>My Music Apps</name>
-                    <description>%EvResStr(IDS_SLOT_MUSIC_COLLECTION_VUI_DISPLAY)%</description>
+                    <description>Meus Apps de Música</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -566,7 +566,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Games on Demand</name>
-                    <description>Games on Demand</description>
+                    <description>Jogos sob Demanda</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -604,7 +604,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Game Add-ons</name>
-                    <description>Game Add-ons</description>
+                    <description>Complementos</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -675,14 +675,14 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             </property>
         </metadata>
         <channeldef layouttemplate="epix://Template8HD.xur">
-            <description>%EvResStr(IDS_CHANNEL_VIDEO_VUI_DISPLAY)%</description>
+            <description>filmes e tv</description>
             <searchcontext>video</searchcontext>
 
             <!-- Slot 1 (0,0) 174x130: My Video Apps -->
             <slotgroup>
                 <slot>
                     <name>My Video Apps</name>
-                    <description>%EvResStr(IDS_SLOT_VIDEO_COLLECTION_VUI_DISPLAY)%</description>
+                    <description>Meus Apps de Vídeo</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -700,7 +700,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>System Video Player</name>
-                    <description>System Video Player</description>
+                    <description>Player de Vídeo</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -718,7 +718,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Picture Viewer</name>
-                    <description>Picture Viewer</description>
+                    <description>Visualizador de Fotos</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -736,7 +736,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Browse Videos</name>
-                    <description>%EvResStr(IDS_SLOT_VIDEO_MARKETPLACE_VUI_DISPLAY)%</description>
+                    <description>Filmes e TV</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -773,7 +773,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Search Videos</name>
-                    <description>%EvResStr(IDS_SLOT_VIDEO_SEARCH_VUI_DISPLAY)%</description>
+                    <description>Buscar Filmes e TV</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -844,7 +844,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>My Music</name>
-                    <description>%EvResStr(IDS_SLOT_MUSIC_COLLECTION_VUI_DISPLAY)%</description>
+                    <description>Meus Apps de Música</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -862,7 +862,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>System Music Player</name>
-                    <description>System Music Player</description>
+                    <description>Player de Música</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -917,7 +917,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>USB Devices</name>
-                    <description>Portable Devices</description>
+                    <description>Dispositivos Portáteis</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -954,7 +954,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Audio CD</name>
-                    <description>Audio CD</description>
+                    <description>CD de Áudio</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -993,7 +993,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     <channel>
         <id>APPS</id>
         <channeldef layouttemplate="epix://Template19HD.xur">
-            <description>%EvResStr(IDS_CHANNEL_APPS_VUI_DISPLAY)%</description>
+            <description>apps</description>
             <searchcontext>apps</searchcontext>
 
             <!-- Slot 1 (0,0) 174x130: My Apps -->
@@ -1019,7 +1019,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>System Video Player</name>
-                    <description>System Video Player</description>
+                    <description>Player de Vídeo</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1037,7 +1037,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>System Music Player</name>
-                    <description>System Music Player</description>
+                    <description>Player de Música</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1093,7 +1093,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
             <slotgroup>
                 <slot>
                     <name>Picture Viewer</name>
-                    <description>Picture Viewer</description>
+                    <description>Visualizador de Fotos</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
