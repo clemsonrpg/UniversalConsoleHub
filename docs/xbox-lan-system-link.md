@@ -1,8 +1,8 @@
-# Universal Xbox Live LAN Network, Xbox Guide Online & System Link Multiplayer (Fases 5 e 5.1)
+# Universal Live Takeover, LAN Network, Xbox Guide Online & System Link Multiplayer (Fases 5, 5.1 e 6)
 
-Este documento descreve a arquitetura, o protocolo de segurança, o **estado online centralizado do Xbox Guide 17559**, a camada **XNet / System Link** no fork do Xenia, a matriz honesta de compatibilidade e o guia prático de configuração em rede local (LAN) entre dois ou mais PCs executando **Universal Console Hub**.
+Este documento descreve a arquitetura, o protocolo de segurança, o **Universal Live Takeover no Dashboard Metro 17559 (`dash.xex`)** (Fase 6), o **estado online centralizado do Xbox Guide 17559**, a camada **XNet / System Link** no fork do Xenia, a matriz honesta de compatibilidade e o guia prático de configuração em rede local (LAN) entre dois ou mais PCs executando **Universal Console Hub**.
 
-> **Regras Inegociáveis**: Zero conexão com servidores oficiais da Microsoft Xbox Live, zero login Microsoft, zero binários de emulador ou ativos proprietários/copyrighted versionados no repositório Git. Toda a experiência social, de pareamento LAN e de sessões acontece **dentro do Xbox 360 emulado** (Dashboard Metro 17559 + Xbox Guide `hud.xex`), controlada integralmente pelo controle Xbox 360.
+> **Regras Inegociáveis**: Zero conexão com servidores oficiais da Microsoft Xbox Live, zero login Microsoft, zero binários de emulador ou ativos proprietários/copyrighted versionados no repositório Git. Toda a experiência social, de conteúdo dinâmico EPIX, de pareamento LAN e de sessões acontece **dentro do Xbox 360 emulado** (Dashboard Metro 17559 + Xbox Guide `hud.xex`), controlada integralmente pelo controle Xbox 360. Para a matriz completa da Fase 6, consulte também [UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md](./UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md) e [ADR 0010](./adr/0010-phase6-universal-live-takeover.md).
 
 ---
 

@@ -234,6 +234,14 @@ pub struct XboxLiveConnectionState {
     pub hub_available: bool,
     pub is_offline: bool,
     pub is_connected_to_universal_live: bool,
+    #[serde(default)]
+    pub connection_phase: String,
+    #[serde(default)]
+    pub dashboard_manifest_ready: bool,
+    #[serde(default)]
+    pub external_services_blocked_count: usize,
+    #[serde(default)]
+    pub redirected_requests_count: usize,
     pub virtual_gold_active: bool,
     pub presence_state: String,
     pub activity_text: String,
@@ -256,6 +264,27 @@ pub struct XboxLiveConnectionState {
     pub active_title_name: Option<String>,
     pub official_microsoft_live: bool,
     pub updated_at: String,
+}
+
+/// Structured audit record for external/legacy Xbox Live calls intercepted by Xenia.
+/// Strictly differentiates Universal Live redirection vs blocked Microsoft endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkIsolationAuditEvent {
+    #[serde(default)]
+    pub module: String,
+    #[serde(default)]
+    pub api: String,
+    #[serde(default)]
+    pub destination_host: String,
+    #[serde(default)]
+    pub destination_path: String,
+    #[serde(default)]
+    pub classification: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// Real-time XNet / System Link packet telemetry reported by Xenia `uch_xnet_lan`.

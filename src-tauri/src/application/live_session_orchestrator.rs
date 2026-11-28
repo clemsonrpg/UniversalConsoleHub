@@ -359,6 +359,7 @@ impl LiveSessionOrchestrator {
         let mut extra_args = vec![
             "--uch_live_enabled=true".to_string(),
             "--uch_live_guide_online_mode=true".to_string(),
+            "--uch_live_dash_online_mode=true".to_string(),
             format!("--uch_live_api_url={url}"),
         ];
         if let Some(sl_port) = hooks.xbox_lan_system_link_port {

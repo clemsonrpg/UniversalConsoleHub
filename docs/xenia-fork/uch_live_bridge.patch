@@ -248,10 +248,10 @@ index 452ae48..24025c9 100644
  
  if(XENIA_BUILD_TESTS)
 diff --git a/src/xenia/kernel/kernel_flags.cc b/src/xenia/kernel/kernel_flags.cc
-index 16c4b0b..8e713e0 100644
+index 16c4b0b..e5a995d 100644
 --- a/src/xenia/kernel/kernel_flags.cc
 +++ b/src/xenia/kernel/kernel_flags.cc
-@@ -3187,3 +3187,66 @@ DEFINE_bool(kernel_oobe_force, false,
+@@ -3187,3 +3187,77 @@ DEFINE_bool(kernel_oobe_force, false,
              "later guest xconfig write persists the whole block, so point it "
              "at a scratch run folder, never the user's own (phase 1099z165).",
              "Kernel");
@@ -279,14 +279,25 @@ index 16c4b0b..8e713e0 100644
 +DEFINE_bool(uch_live_guide_online_mode, true,
 +            "Propagate Universal Console Hub's centralized independent Xbox "
 +            "Live connection state (SignedInToLive, independent online XUID, "
-+            "XLiveBaseLogonGetHR=0x001510F0, IsOnlineEnabled) to hud.xex, "
-+            "gamerprofile.xex, Xam.Community.xex, and games when authenticated "
-+            "with the local Hub (never contacts Microsoft servers).",
++            "XLiveBaseLogonGetHR=0x001510F0, IsOnlineEnabled) to hud.xex and "
++            "games when authenticated with the local Hub (never contacts "
++            "Microsoft servers).",
++            "Guide");
++
++DEFINE_bool(uch_live_dash_online_mode, true,
++            "Propagate Universal Console Hub's centralized Universal Live "
++            "connection state and local EPIX/XHttp services to dash.xex "
++            "Metro 17559 (zero Microsoft servers).",
 +            "Guide");
 +
 +DEFINE_bool(uch_live_trace_hud, false,
 +            "Emit bounded [UCH-HUD-TRACE] diagnostics for hud.xex XAM/XMsg "
 +            "online state queries.",
++            "Guide");
++
++DEFINE_bool(uch_live_trace_dash, false,
++            "Emit bounded [UCH-DASH-TRACE] diagnostics for dash.xex XAM/XMsg/"
++            "XNetLogon/XHttp/EPIX online connectivity and content queries.",
 +            "Guide");
 +
 +DEFINE_bool(uch_live_hook_games, true,
@@ -319,10 +330,10 @@ index 16c4b0b..8e713e0 100644
 +            "telemetry logs and report counters to Universal Console Hub.",
 +            "Guide");
 diff --git a/src/xenia/kernel/kernel_flags.h b/src/xenia/kernel/kernel_flags.h
-index 7f0d4c0..f007c6b 100644
+index 7f0d4c0..b91caee 100644
 --- a/src/xenia/kernel/kernel_flags.h
 +++ b/src/xenia/kernel/kernel_flags.h
-@@ -424,5 +424,17 @@ DECLARE_bool(guide_rerun_sysapp_pass);
+@@ -424,5 +424,19 @@ DECLARE_bool(guide_rerun_sysapp_pass);
  DECLARE_bool(guide_watch_write_early);
  DECLARE_bool(kernel_oobe_on_fresh_console);
  DECLARE_bool(kernel_oobe_force);
@@ -331,7 +342,9 @@ index 7f0d4c0..f007c6b 100644
 +DECLARE_string(uch_live_profile_xuid);
 +DECLARE_bool(uch_live_override_signin_state);
 +DECLARE_bool(uch_live_guide_online_mode);
++DECLARE_bool(uch_live_dash_online_mode);
 +DECLARE_bool(uch_live_trace_hud);
++DECLARE_bool(uch_live_trace_dash);
 +DECLARE_bool(uch_live_hook_games);
 +DECLARE_int32(uch_live_poll_interval_seconds);
 +DECLARE_bool(uch_xnet_lan_enabled);
@@ -342,10 +355,10 @@ index 7f0d4c0..f007c6b 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..d88e737
+index 0000000..4a850a5
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,3402 @@
+@@ -0,0 +1,4227 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -368,6 +381,7 @@ index 0000000..d88e737
 + */
 +
 +#include "xenia/kernel/uch_live_bridge.h"
++#include "xenia/kernel/uch_xhttp_bridge.h"
 +#include "xenia/kernel/uch_xnet_lan.h"
 +
 +#include <algorithm>
@@ -381,6 +395,7 @@ index 0000000..d88e737
 +#include <set>
 +#include <string>
 +#include <thread>
++#include <unordered_map>
 +#include <utility>
 +#include <vector>
 +
@@ -421,19 +436,27 @@ index 0000000..d88e737
 +
 +namespace {
 +
++constexpr uint32_t kOrdXNotifyBroadcast = 0x28Eu;
 +constexpr uint32_t kOrdXNotifyQueueUI = 0x290u;
 +constexpr uint32_t kOrdXamShowMessageBoxUI = 0x2CAu;
 +constexpr uint32_t kOrdXamShowKeyboardUI = 0x2C1u;
 +
++constexpr uint32_t kXnLiveConnectionChanged = 0x02000001u;
++constexpr uint32_t kXnLiveLinkStateChanged = 0x02000003u;
 +constexpr uint32_t kXErrorSuccess = 0x00000000u;
 +constexpr uint32_t kXErrorIoPending = 0x000003E5u;
 +constexpr uint32_t kXStatusPending = 0x00000103u;
 +constexpr uint32_t kXSubscriptionTierSilver = 3u;
 +constexpr uint32_t kXSubscriptionTierGold = 6u;
 +constexpr uint32_t kXOnlineLogonConnectionEstablished = 0x001510F0u;
++constexpr uint32_t kXOnlineLogonDisconnected = 0x001510F1u;
++constexpr uint32_t kXOnlineNotLoggedOn = 0x80151802u;
 +constexpr uint32_t kXOnlineNatOpen = 1u;
 +constexpr uint32_t kXNetLinkUp = 0x00000025u;  // ACTIVE | 100MBPS | FULL_DUPLEX
 +constexpr uint32_t kDashboardTitleId = 0xFFFE07D1u;
++
++std::mutex g_token_mu;
++std::unordered_map<uint32_t, uint32_t> g_local_tokens;  // struct_ptr -> str_ptr
 +
 +struct BridgeState {
 +  std::mutex mu;
@@ -2524,9 +2547,14 @@ index 0000000..d88e737
 +  kShowAchievementsUI,
 +  kShowLivePortalUI,
 +  kHudUserLogon,
++  kDashUserLogon,
 +  kGetMembershipTier,
 +  kGetMembershipTierFromXuid,
 +  kGetSubscriptionType,
++  kGetUserFlags,
++  kGetUserFlagsFromXuid,
++  kGetUsersMissingAvatars,
++  kGetLiveLegalLocale,
 +  kCheckPrivilege,
 +  kAreUsersFriends,
 +  kIsOnlineEnabled,
@@ -2536,7 +2564,14 @@ index 0000000..d88e737
 +  kGetSigninInfo,
 +  kXMsgInProcessCall,
 +  kXNetEthernetLinkStatus,
-+  kXHttpConnectBlockMicrosoft,
++  kXHttpBridgeDispatch,
++  kQueryLiveHiveW,
++  kQueryLiveHiveA,
++  kRequestToken,
++  kFreeToken,
++  kVerifyLocalManifestSignature,
++  kXNetLogonAdapter,
++  kNotifyGetNext,
 +  kXNetLanDispatch,
 +  kHudDiagTrace,
 +};
@@ -2546,7 +2581,9 @@ index 0000000..d88e737
 +  uint32_t real_addr = 0;
 +  uint32_t ordinal = 0;
 +  bool is_hud_module = false;
++  bool is_dash_module = false;
 +  bool is_game_module = false;
++  std::string mod_name;
 +  std::string name;
 +};
 +
@@ -2555,13 +2592,16 @@ index 0000000..d88e737
 +  if (slot->is_hud_module) {
 +    return IsOnlineForGuide();
 +  }
++  if (slot->is_dash_module) {
++    return cvars::uch_live_dash_online_mode && IsOnlineForGuide();
++  }
 +  if (slot->is_game_module) {
 +    return IsOnlineForGames();
 +  }
 +  return cvars::uch_live_override_signin_state && IsOnlineForGuide();
 +}
 +
-+constexpr size_t kMaxHookSlots = 512;
++constexpr size_t kMaxHookSlots = 768;
 +ThunkHookSlot g_slots[kMaxHookSlots];
 +std::atomic<size_t> g_slots_used{0};
 +
@@ -2656,6 +2696,50 @@ index 0000000..d88e737
 +      return;
 +    }
 +
++    case HookKind::kDashUserLogon: {
++      // Retail 17559 dash.xex invokes XamUserLogon / XamUserLogonEx when signing
++      // a profile in from "sign in or out" with flags=0x00120424 (AddUser +
++      // online Live Kerberos flags 0x00120400). Even with OfflineOnly (0x01)
++      // OR-ed in, the upper online-logon flags cause real LLE xam.xex to run
++      // Microsoft Kerberos verification, unmount/sign user 0 back out on
++      // failure, launch signin.xex ("Your console can't connect to Xbox Live"),
++      // and leave HomepageMgr offline (dashhome-offline.xml).
++      // When Universal Live is active, normalize AddUser sign-in flags to
++      // 0x00000025 (OfflineOnly | AddUser | NoPopupNotification — standard
++      // local profile mount) so xam.xex keeps user 0 permanently signed in
++      // while Universal Live immediately supplies online XUID, SignedInToLive,
++      // XLiveBaseLogonGetHR=0x001510F0, XN_LIVE_CONNECTIONCHANGED(001510F0),
++      // and live EPIX manifests served from local Hub SQLite!
++      const uint32_t xuids_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t flags = static_cast<uint32_t>(ctx->r[4]);
++      uint64_t xuid0 = 0;
++      if (xuids_ptr && ks && ks->memory()) {
++        xuid0 = xe::load_and_swap<uint64_t>(
++            ks->memory()->TranslateVirtual(xuids_ptr));
++      }
++      const bool is_add_user =
++          (flags & 0x04u) != 0u && (flags & 0x08u) == 0u;
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
++          xuid0 != 0 && is_add_user) {
++        // Keep only OfflineOnly (0x01) | AddUser (0x04) | NoPopupNotification (0x20)
++        // and ForegroundPriority (0x10) if requested; strip Microsoft online bits.
++        const uint32_t local_flags = (flags & 0x00000035u) | 0x00000025u;
++        ctx->r[4] = local_flags;
++        XELOGI(
++            "[UCH-Live] dash {} (xuid={:016X}, flags={:X} -> {:X} LocalOnly) "
++            "-> permanent local xam mount + Universal Live takeover (zero MS Kerberos/signin.xex)",
++            slot->name, xuid0, flags, local_flags);
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (is_add_user && cvars::uch_live_dash_online_mode) {
++        XELOGI("[UCH-Live] dash {} returned {:08X}", slot->name,
++               static_cast<uint32_t>(ctx->r[3]));
++      }
++      return;
++    }
++
 +    case HookKind::kXNetLanDispatch: {
 +      if (uch_xnet::DispatchLleNetDllHook(ctx, ks, slot->ordinal, slot->name,
 +                                          slot->real_addr)) {
@@ -2690,6 +2774,119 @@ index 0000000..d88e737
 +                g_is_gold.load() ? kXSubscriptionTierGold : kXSubscriptionTierSilver;
 +          }
 +        }
++      }
++      return;
++    }
++
++    case HookKind::kGetUserFlags:
++    case HookKind::kGetUserFlagsFromXuid: {
++      // Retail 17559 dash.xex sign-in verification (92920F98 & 92922F18) calls
++      // XamUserGetUserFlags(user_idx) and XamUserGetUserFlagsFromXUID(online_xuid).
++      // Real LLE xam.xex does not recognize our independent online XUID
++      // (0009...) and returns 0x80070525 (bit 31 set!), which dash.xex 92922F8C
++      // interprets as an error/pending MS Terms of Use, aborting sign-in and
++      // launching signin.xex ("Your console can't connect to Xbox Live")!
++      // Fix: translate active online XUID -> local XUID before calling real
++      // xam.xex, clear bit 31 (no MS TOU/error), set online bits 0..1 (2) and
++      // Virtual Gold/Silver tier bits 20..23 cleanly when Universal Live is online.
++      const uint64_t orig_arg0 = ctx->r[3];
++      const bool expose_online = ShouldExposeOnlineForSlot(slot);
++      bool matches_active = false;
++      if (slot->kind == HookKind::kGetUserFlags) {
++        matches_active = (orig_arg0 == 0ull && g_user0_signed_in.load());
++      } else {
++        const uint64_t ox = GetActiveOnlineXuid();
++        const uint64_t lx = GetActiveLocalXuid();
++        if (orig_arg0 != 0 && (orig_arg0 == ox || orig_arg0 == lx)) {
++          matches_active = true;
++          if (orig_arg0 == ox && lx != 0) {
++            ctx->r[3] = lx;
++          }
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      const uint32_t raw_flags = static_cast<uint32_t>(ctx->r[3]);
++      if (matches_active && expose_online) {
++        uint32_t fixed = raw_flags;
++        if ((fixed & 0x80000000u) != 0u) {
++          fixed = 0u;
++        }
++        // Clear subscription tier bits 20..23 and online bits 0..1, set Universal Live
++        fixed &= ~0x00F00003u;
++        fixed |= 0x00010002u;  // Live-enabled + signed-in online state
++        fixed |= (g_is_gold.load() ? 6u : 3u) << 20u;
++        ctx->r[3] = fixed;
++      }
++      if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> ufcnt{0};
++        if (ufcnt.fetch_add(1) < 30) {
++          XELOGI("[UCH-DASH-TRACE] {}({:X}) raw={:08X} -> ret={:08X}",
++                 slot->name, orig_arg0, raw_flags,
++                 static_cast<uint32_t>(ctx->r[3]));
++        }
++      }
++      return;
++    }
++
++    case HookKind::kGetUsersMissingAvatars: {
++      // Retail 17559 dash.xex sign-in completion (92925050) calls
++      // XamUserGetUsersMissingAvatars(pdwUserMask=r3, pOverlapped=r4).
++      // When local offline profiles lack downloaded MS avatar blobs, non-zero
++      // *pdwUserMask causes dash.xex to invoke 928B41B8 (setting 0x2C=1) and
++      // fall back to 928B45B8 -> XamShowSigninUIp -> signin.xex ("Your console
++      // can't connect to Xbox Live")! Under Universal Live, report 0 missing
++      // avatars so sign-in completes cleanly into the live Metro 17559 Home.
++      const uint32_t mask_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[4]);
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() && ks &&
++          ks->memory()) {
++        if (mask_ptr) {
++          xe::store_and_swap<uint32_t>(
++              ks->memory()->TranslateVirtual(mask_ptr), 0u);
++        }
++        if (ovl_ptr) {
++          ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++          ctx->r[3] = kXErrorIoPending;
++        } else {
++          ctx->r[3] = kXErrorSuccess;
++        }
++        XELOGI("[UCH-Live] dash XamUserGetUsersMissingAvatars -> mask=0 (Universal Live clean sign-in)");
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kGetLiveLegalLocale: {
++      // XamProfileGetLiveLegalLocale(xuid=r3, cchBuf=r4, pwszBuf=r5)
++      const uint64_t qx = ctx->r[3];
++      const uint32_t cch_cap = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++      if (ShouldExposeOnlineForSlot(slot) && buf_ptr && cch_cap >= 2u && ks &&
++          ks->memory()) {
++        const uint64_t ox = GetActiveOnlineXuid();
++        const uint64_t lx = GetActiveLocalXuid();
++        if (qx == 0ull || qx == ox || qx == lx) {
++          static constexpr char16_t kLocale[] = u"en-US";
++          const size_t n = std::min<size_t>(5u, cch_cap - 1u);
++          auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(buf_ptr);
++          if (dst) {
++            for (size_t i = 0; i < n; ++i) {
++              xe::store_and_swap<uint16_t>(dst + i * 2u,
++                                           static_cast<uint16_t>(kLocale[i]));
++            }
++            xe::store_and_swap<uint16_t>(dst + n * 2u, 0u);
++            ctx->r[3] = kXErrorSuccess;
++            return;
++          }
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
 +      return;
 +    }
@@ -2757,6 +2954,12 @@ index 0000000..d88e737
 +          XELOGI("[UCH-HUD-TRACE] XamUserIsOnlineEnabled(u={}) raw={} -> ret={} lr={:08X}",
 +                 user_idx, raw_ret, static_cast<uint32_t>(ctx->r[3]), lr);
 +        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> dcnt{0};
++        if (dcnt.fetch_add(1) < 40) {
++          XELOGI("[UCH-DASH-TRACE] XamUserIsOnlineEnabled(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_ret, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
 +      }
 +      return;
 +    }
@@ -2802,7 +3005,12 @@ index 0000000..d88e737
 +                       msg);
 +                std::thread([emu, msg]() {
 +                  WorkerGuard wg;
-+                  xe::threading::Sleep(std::chrono::milliseconds(1800));
++                  xe::threading::Sleep(std::chrono::milliseconds(600));
++                  if (!g_stop.load() && cvars::uch_live_dash_online_mode &&
++                      IsHubOnlineForConsole()) {
++                    BroadcastLiveConnectionChanged(emu, true);
++                  }
++                  xe::threading::Sleep(std::chrono::milliseconds(1200));
 +                  if (!g_stop.load()) {
 +                    QueueNativeToast(emu, 3u, msg);
 +                  }
@@ -2833,6 +3041,12 @@ index 0000000..d88e737
 +        static std::atomic<int> cnt{0};
 +        if (cnt.fetch_add(1) < 30) {
 +          XELOGI("[UCH-HUD-TRACE] XamUserGetSigninState(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_st, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> dcnt{0};
++        if (dcnt.fetch_add(1) < 40) {
++          XELOGI("[UCH-DASH-TRACE] XamUserGetSigninState(u={}) raw={} -> ret={} lr={:08X}",
 +                 user_idx, raw_st, static_cast<uint32_t>(ctx->r[3]), lr);
 +        }
 +      }
@@ -2866,9 +3080,10 @@ index 0000000..d88e737
 +        //   0x4 = guest XUID (MUST remain E_NO_SUCH_USER for real profiles;
 +        //         returning S_OK for mask=4 causes Retail 17559 hud.xex to
 +        //         classify user 0 as a Guest and lock the Xbox Guide!).
++        // When user 0 is signed in online, both mask=2 (online-only) and
++        // mask=3 (online-preferred) MUST return our independent online XUID.
 +        const bool wants_online_xuid =
-+            (type_mask == 2u) ||
-+            (raw_ret != 0u && (type_mask & 2u) != 0u && (type_mask & 4u) == 0u);
++            ((type_mask & 2u) != 0u && (type_mask & 4u) == 0u);
 +        if (wants_online_xuid && ShouldExposeOnlineForSlot(slot)) {
 +          const uint64_t ox = GetActiveOnlineXuid();
 +          if (ox != 0) {
@@ -2886,6 +3101,18 @@ index 0000000..d88e737
 +                ks->memory()->TranslateVirtual(xuid_ptr));
 +          }
 +          XELOGI("[UCH-HUD-TRACE] XamUserGetXUID(u={}, mask={:X}) raw={:08X} -> ret={:08X} xuid={:016X} lr={:08X}",
++                 user_idx, type_mask, raw_ret, static_cast<uint32_t>(ctx->r[3]),
++                 out64, lr);
++        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> dcnt{0};
++        if (dcnt.fetch_add(1) < 40) {
++          uint64_t out64 = 0;
++          if (xuid_ptr && ks && ks->memory()) {
++            out64 = xe::load_and_swap<uint64_t>(
++                ks->memory()->TranslateVirtual(xuid_ptr));
++          }
++          XELOGI("[UCH-DASH-TRACE] XamUserGetXUID(u={}, mask={:X}) raw={:08X} -> ret={:08X} xuid={:016X} lr={:08X}",
 +                 user_idx, type_mask, raw_ret, static_cast<uint32_t>(ctx->r[3]),
 +                 out64, lr);
 +        }
@@ -2944,10 +3171,8 @@ index 0000000..d88e737
 +          xe::store_and_swap<uint32_t>(base + 0x08, cur_flags | 1u);
 +          xe::store_and_swap<uint32_t>(base + 0x0C, 2u);  // SignedInToLive
 +          const bool offline_only = (flags_arg & 2u) != 0u;
-+          const bool online_only = (flags_arg & 1u) != 0u;
-+          const uint64_t cur_xuid = xe::load_and_swap<uint64_t>(base + 0x00);
 +          const uint64_t ox = GetActiveOnlineXuid();
-+          if (!offline_only && ox != 0 && (online_only || cur_xuid == 0)) {
++          if (!offline_only && ox != 0) {
 +            xe::store_and_swap<uint64_t>(base + 0x00, ox);
 +          }
 +          ctx->r[3] = kXErrorSuccess;
@@ -2969,6 +3194,22 @@ index 0000000..d88e737
 +                 user_idx, flags_arg, static_cast<uint32_t>(ctx->r[3]),
 +                 out_xuid, out_state, lr);
 +        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> dcnt{0};
++        if (dcnt.fetch_add(1) < 30) {
++          uint64_t out_xuid = 0;
++          uint32_t out_state = 0;
++          if (info_ptr && ks && ks->memory()) {
++            auto* b = ks->memory()->TranslateVirtual<uint8_t*>(info_ptr);
++            if (b) {
++              out_xuid = xe::load_and_swap<uint64_t>(b + 0x00);
++              out_state = xe::load_and_swap<uint32_t>(b + 0x0C);
++            }
++          }
++          XELOGI("[UCH-DASH-TRACE] XamUserGetSigninInfo(u={}, f={:X}) ret={:08X} xuid={:016X} st={} lr={:08X}",
++                 user_idx, flags_arg, static_cast<uint32_t>(ctx->r[3]),
++                 out_xuid, out_state, lr);
++        }
 +      }
 +      return;
 +    }
@@ -2981,16 +3222,27 @@ index 0000000..d88e737
 +      const uint32_t buf_len = static_cast<uint32_t>(ctx->r[6]);
 +      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
 +
-+      if (app_id == 0xFCu && ShouldExposeOnlineForSlot(slot)) {
++      const bool xlivebase_online =
++          slot->is_dash_module
++              ? (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole())
++              : ShouldExposeOnlineForSlot(slot);
++
++      if (app_id == 0xFCu && xlivebase_online) {
 +        if (msg_id == 0x00058003u) {
-+          // XLiveBaseLogonGetHR: retail 17559 hud.xex requires
-+          // XONLINE_S_LOGON_CONNECTION_ESTABLISHED (0x001510F0) to display the
-+          // connected Xbox Live Guide instead of "Connect to Xbox Live".
++          // XLiveBaseLogonGetHR: retail 17559 dash.xex (HomepageMgr at 9231C250)
++          // and hud.xex require XONLINE_S_LOGON_CONNECTION_ESTABLISHED (0x001510F0)
++          // to load live EPIX dashhome.xml and display the connected Xbox Guide.
 +          ctx->r[3] = kXOnlineLogonConnectionEstablished;
 +          if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +            static std::atomic<int> cnt{0};
 +            if (cnt.fetch_add(1) < 20) {
 +              XELOGI("[UCH-HUD-TRACE] XMsgInProcessCall(FC, 58003) -> {:08X} lr={:08X}",
++                     kXOnlineLogonConnectionEstablished, lr);
++            }
++          } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++            static std::atomic<int> dcnt{0};
++            if (dcnt.fetch_add(1) < 25) {
++              XELOGI("[UCH-DASH-TRACE] XMsgInProcessCall(FC, 58003) -> {:08X} lr={:08X}",
 +                     kXOnlineLogonConnectionEstablished, lr);
 +            }
 +          }
@@ -3025,6 +3277,13 @@ index 0000000..d88e737
 +                 app_id, msg_id, buf_ptr, buf_len,
 +                 static_cast<uint32_t>(ctx->r[3]), lr);
 +        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> d_all_cnt{0};
++        if (d_all_cnt.fetch_add(1) < 120) {
++          XELOGI("[UCH-DASH-TRACE] XMsgInProcessCall(app={:X}, msg={:X}, buf={:X}, len={:X}) -> {:08X} lr={:08X}",
++                 app_id, msg_id, buf_ptr, buf_len,
++                 static_cast<uint32_t>(ctx->r[3]), lr);
++        }
 +      }
 +      return;
 +    }
@@ -3038,46 +3297,483 @@ index 0000000..d88e737
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
++      if (slot->is_dash_module && cvars::uch_live_dash_online_mode &&
++          IsOnlineForGuide() && slot->name == "NetDll_XNetGetTitleXnAddr") {
++        // Expose ONLINE | DNS | GATEWAY to dash.xex (NOT signin.xex) during
++        // online dashboard probe so dash.xex evaluates online EPIX/Home paths.
++        ctx->r[3] = 0x000000E6u;  // ETHERNET|STATIC|GATEWAY|DNS|ONLINE
++      }
 +      const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
-+      static std::atomic<int> dcnt{0};
-+      if (cvars::uch_live_trace_hud && dcnt.fetch_add(1) < 120) {
-+        XELOGI("[UCH-HUD-TRACE] {}({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
-+               slot->name, a0, a1, a2, a3, ret, lr);
++      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++        static std::atomic<int> dcnt{0};
++        if (dcnt.fetch_add(1) < 120) {
++          XELOGI("[UCH-HUD-TRACE] {}({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
++                 slot->name, a0, a1, a2, a3, ret, lr);
++        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> ddcnt{0};
++        if (ddcnt.fetch_add(1) < 300) {
++          std::string extra;
++          if (ks && ks->memory()) {
++            if ((slot->name == "NetDll_XHttpOpenRequest" ||
++                 slot->name == "NetDll_XHttpOpenRequestUsingMemory") &&
++                a3 != 0) {
++              const char* path_s =
++                  ks->memory()->TranslateVirtual<const char*>(a3);
++              if (path_s) {
++                extra = fmt::format(" obj='{}'",
++                                    std::string(path_s, strnlen(path_s, 160)));
++              }
++            } else if ((slot->name == "NetDll_XHttpCrackUrl" ||
++                        slot->name == "NetDll_XNetDnsLookup" ||
++                        slot->name == "XamQueryLiveHiveA") &&
++                       a1 != 0) {
++              const uint32_t sptr =
++                  (slot->name == "XamQueryLiveHiveA") ? a0 : a1;
++              const char* s =
++                  sptr ? ks->memory()->TranslateVirtual<const char*>(sptr)
++                       : nullptr;
++              if (s) {
++                extra = fmt::format(" str='{}'",
++                                    std::string(s, strnlen(s, 160)));
++              }
++            }
++          }
++          XELOGI("[UCH-DASH-TRACE] {}({:X}, {:X}, {:X}, {:X}) -> {:08X}{} lr={:08X}",
++                 slot->name, a0, a1, a2, a3, ret, extra, lr);
++        }
 +      }
 +      return;
 +    }
 +
 +    case HookKind::kXNetEthernetLinkStatus: {
++      const uint32_t lr = static_cast<uint32_t>(ctx->lr);
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
++      const uint32_t raw_ret = static_cast<uint32_t>(ctx->r[3]);
 +      if (ShouldExposeOnlineForSlot(slot) || g_hub_connected.load()) {
 +        ctx->r[3] = kXNetLinkUp;
++      }
++      if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++        static std::atomic<int> cnt{0};
++        if (cnt.fetch_add(1) < 20) {
++          XELOGI("[UCH-DASH-TRACE] NetDll_XNetGetEthernetLinkStatus raw={:X} -> ret={:X} lr={:08X}",
++                 raw_ret, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
 +      }
 +      return;
 +    }
 +
-+    case HookKind::kXHttpConnectBlockMicrosoft: {
-+      // Strictly prevents any external Microsoft Xbox Live traffic and audits
-+      // the intercepted host to Universal Console Hub's local API.
-+      const uint32_t host_ptr = static_cast<uint32_t>(ctx->r[5]);
-+      std::string host = "unknown";
-+      if (host_ptr && ks && ks->memory()) {
-+        const char* s = ks->memory()->TranslateVirtual<const char*>(host_ptr);
-+        if (s) {
-+          host.assign(s, strnlen(s, 128));
++    case HookKind::kXHttpBridgeDispatch: {
++      if (uch_xhttp::DispatchLleXHttpHook(ctx, ks, slot->ordinal, slot->name,
++                                          slot->mod_name, slot->real_addr)) {
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kQueryLiveHiveW: {
++      // XamQueryLiveHiveW(pwszKey=r3, pwszValOut=r4, cchValBuf=r5, pOvl=r6)
++      const uint32_t key_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t cch_cap = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const std::string key =
++          (ks && ks->memory()) ? ReadGuestUtf16(ks->memory(), key_ptr, 128) : "";
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
++          val_ptr && cch_cap > 0 && ks && ks->memory()) {
++        const uint16_t hub_port = uch_xhttp::GetConfiguredHubPort();
++        std::string val_utf8;
++        bool matched = true;
++        if (key == "EpixXManUriRoot" || key == "EpixXManPreviewUriRoot") {
++          val_utf8 = fmt::format("http://127.0.0.1:{}", hub_port);
++        } else if (key == "EpixXManManifestUriPath") {
++          // Retail 17559 dash.xex (BuildManifestUrl 0x9232C354) appends the
++          // manifest filename ("dashhome.xml", etc.) to UriRoot + ManifestUriPath!
++          val_utf8 = "/api/v1/universal-live/epix/$locale/";
++        } else if (key == "EpixFailSafeEnabled") {
++          val_utf8 = "0";
++        } else if (key == "EpixShallowEnabled") {
++          val_utf8 = "1";
++        } else if (key == "EpixPollFrequencyInMinutes") {
++          val_utf8 = "5";
++        } else if (key == "EpixBusyWatchDogInSeconds") {
++          val_utf8 = "30";
++        } else if (key == "EpixReportingEnabled") {
++          val_utf8 = "0";
++        } else if (key == "GameImageAssetUriRoot") {
++          val_utf8 = fmt::format("http://127.0.0.1:{}/api/v1/universal-live/assets/",
++                                 hub_port);
++        } else {
++          matched = false;
++          if (cvars::uch_live_trace_dash) {
++            XELOGI("[UCH-DASH-TRACE] LiveHiveW('{}') -> unmatched (not logged on)",
++                   key);
++          }
++        }
++        if (matched) {
++          const std::u16string u16 = xe::to_utf16(val_utf8);
++          const size_t n = std::min<size_t>(u16.size(), cch_cap - 1u);
++          auto* dst = ks->memory()->TranslateVirtual<uint8_t*>(val_ptr);
++          for (size_t i = 0; i < n; ++i) {
++            xe::store_and_swap<uint16_t>(dst + i * 2u,
++                                         static_cast<uint16_t>(u16[i]));
++          }
++          xe::store_and_swap<uint16_t>(dst + n * 2u, 0u);
++          XELOGI("[UCH-Live] LiveHiveW('{}') -> '{}' (Universal Live)", key,
++                 val_utf8);
++          if (key == "EpixReportingEnabled" && cvars::uch_live_trace_dash) {
++            auto* mem = ks->memory();
++            auto read_wstr_obj = [mem](uint32_t va) -> std::string {
++              auto* p = mem->TranslateVirtual<uint8_t*>(va);
++              if (!p) return "<null>";
++              const uint32_t len = xe::load_and_swap<uint32_t>(p + 0x10);
++              const uint32_t cap = xe::load_and_swap<uint32_t>(p + 0x14);
++              if (len == 0 || len > 256) return fmt::format("<len={}>", len);
++              const uint32_t data_va =
++                  (cap >= 8u) ? xe::load_and_swap<uint32_t>(p + 0x00) : va;
++              return ReadGuestUtf16(mem, data_va, std::min<size_t>(len, 160));
++            };
++            auto* hm = mem->TranslateVirtual<uint8_t*>(0x92A4830Cu);
++            auto* ec = mem->TranslateVirtual<uint8_t*>(0x92A48500u);
++            if (hm && ec) {
++              XELOGI(
++                  "[UCH-DASH-EPIX] HomepageMgr state={} active={:08X} "
++                  "online={} signedIn={} needsReload={} hrErr={:08X} "
++                  "manifest='{}' | EpixCfg failSafe={} locale='{}' "
++                  "path='{}' root='{}'",
++                  xe::load_and_swap<uint32_t>(hm + 0x04),
++                  xe::load_and_swap<uint32_t>(hm + 0x08),
++                  xe::load_and_swap<uint32_t>(hm + 0x0C),
++                  xe::load_and_swap<uint32_t>(hm + 0x10),
++                  xe::load_and_swap<uint32_t>(hm + 0x18),
++                  xe::load_and_swap<uint32_t>(hm + 0x38),
++                  read_wstr_obj(0x92A4830Cu + 0x1D8u),
++                  xe::load_and_swap<uint32_t>(ec + 0x2C),
++                  read_wstr_obj(0x92A48500u + 0x38u),
++                  read_wstr_obj(0x92A48500u + 0x8Cu),
++                  read_wstr_obj(0x92A48500u + 0xC4u));
++            }
++          }
++          if (ovl_ptr) {
++            ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++            ctx->r[3] = kXErrorIoPending;
++          } else {
++            ctx->r[3] = kXErrorSuccess;
++          }
++          return;
 +        }
 +      }
-+      XELOGI("[UCH-Live] Blocked external XHttpConnect host='{}' (zero Microsoft traffic)",
-+             host);
-+      std::thread([host]() {
-+        WorkerGuard wg;
-+        const std::string body =
-+            fmt::format("{{\"host\":{},\"path\":\"/xhttp-connect\"}}",
-+                        EscapeJsonString(host));
-+        HttpRequestLocalHub("POST", "/api/v1/console/xhttp-log", body);
-+      }).detach();
-+      ctx->r[3] = 0u;  // NULL handle -> no official Microsoft request leaves Xenia
++      if (ovl_ptr && ks) {
++        ks->CompleteOverlappedImmediate(ovl_ptr, kXOnlineNotLoggedOn);
++        ctx->r[3] = kXErrorIoPending;
++      } else {
++        ctx->r[3] = kXOnlineNotLoggedOn;
++      }
++      return;
++    }
++
++    case HookKind::kQueryLiveHiveA: {
++      // XamQueryLiveHiveA(pszKey=r3, pszValOut=r4, cbValBuf=r5, pOvl=r6)
++      const uint32_t key_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t cb_cap = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[6]);
++      std::string key;
++      if (key_ptr && ks && ks->memory()) {
++        const char* s = ks->memory()->TranslateVirtual<const char*>(key_ptr);
++        if (s) key.assign(s, strnlen(s, 128));
++      }
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
++          val_ptr && cb_cap > 0 && ks && ks->memory()) {
++        std::string val;
++        bool matched = true;
++        if (key == "DisplayCurrencyBalanceOnDash") {
++          val = "0";
++        } else if (key == "SearchUnavailableLocales") {
++          val = "";
++        } else {
++          matched = false;
++        }
++        if (matched) {
++          const size_t n = std::min<size_t>(val.size(), cb_cap - 1u);
++          auto* dst = ks->memory()->TranslateVirtual<char*>(val_ptr);
++          if (n > 0) std::memcpy(dst, val.data(), n);
++          dst[n] = '\0';
++          if (ovl_ptr) {
++            ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++            ctx->r[3] = kXErrorIoPending;
++          } else {
++            ctx->r[3] = kXErrorSuccess;
++          }
++          return;
++        }
++      }
++      if (ovl_ptr && ks) {
++        ks->CompleteOverlappedImmediate(ovl_ptr, kXOnlineNotLoggedOn);
++        ctx->r[3] = kXErrorIoPending;
++      } else {
++        ctx->r[3] = kXOnlineNotLoggedOn;
++      }
++      return;
++    }
++
++    case HookKind::kRequestToken: {
++      // Retail 17559 dash.xex XamRequestToken(flags=r3, user=r4, rp=r5,
++      // rp_len=r6, ppTokenOut=r7, pOvl=r8) -> returns struct { u32 res;
++      // u32 cbToken; u32 pszToken; }. Strictly local Universal Live token!
++      const uint32_t pp_token = static_cast<uint32_t>(ctx->r[7]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[8]);
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
++          pp_token && ks && ks->memory()) {
++        auto* mem = ks->memory();
++        static constexpr char kTokStr[] = "uch-universal-live-v6";
++        const uint32_t tok_len = static_cast<uint32_t>(sizeof(kTokStr) - 1u);
++        const uint32_t struct_ptr = mem->SystemHeapAlloc(16u);
++        const uint32_t str_ptr = mem->SystemHeapAlloc(32u);
++        if (struct_ptr && str_ptr) {
++          std::memcpy(mem->TranslateVirtual(str_ptr), kTokStr, tok_len + 1u);
++          auto* st = mem->TranslateVirtual<uint8_t*>(struct_ptr);
++          std::memset(st, 0, 16u);
++          xe::store_and_swap<uint32_t>(st + 0, 0u);
++          xe::store_and_swap<uint32_t>(st + 4, tok_len);
++          xe::store_and_swap<uint32_t>(st + 8, str_ptr);
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(pp_token),
++                                       struct_ptr);
++          {
++            std::lock_guard<std::mutex> lock(g_token_mu);
++            g_local_tokens[struct_ptr] = str_ptr;
++          }
++          XELOGI("[UCH-Live] XamRequestToken -> local Universal Live token {:08X} (zero MS STS)",
++                 struct_ptr);
++          if (ovl_ptr) {
++            ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++            ctx->r[3] = kXErrorIoPending;
++          } else {
++            ctx->r[3] = kXErrorSuccess;
++          }
++          return;
++        }
++        if (struct_ptr) mem->SystemHeapFree(struct_ptr);
++        if (str_ptr) mem->SystemHeapFree(str_ptr);
++      }
++      ctx->r[3] = kXOnlineNotLoggedOn;
++      return;
++    }
++
++    case HookKind::kFreeToken: {
++      const uint32_t tok_ptr = static_cast<uint32_t>(ctx->r[3]);
++      if (tok_ptr && ks && ks->memory()) {
++        uint32_t str_ptr = 0;
++        {
++          std::lock_guard<std::mutex> lock(g_token_mu);
++          auto it = g_local_tokens.find(tok_ptr);
++          if (it != g_local_tokens.end()) {
++            str_ptr = it->second;
++            g_local_tokens.erase(it);
++          }
++        }
++        if (str_ptr) {
++          ks->memory()->SystemHeapFree(str_ptr);
++          ks->memory()->SystemHeapFree(tok_ptr);
++          ctx->r[3] = kXErrorSuccess;
++          return;
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kVerifyLocalManifestSignature: {
++      // HRESULT XamVerifyXSignerSignature(pvData=r3, cbData=r4,
++      //                                   pcbHeaderSize=r5, dwFlags=r6,
++      //                                   pbDigest=r7, cbDigest=r8)
++      // Retail dash.xex verifies downloaded online EPIX manifests & assets
++      // against Microsoft's legacy XSigner RSA key. Under Universal Live
++      // takeover (127.0.0.1 loopback Hub only — zero Microsoft servers), we
++      // accept unsigned local Hub payloads with 0-byte header offset and a
++      // deterministic 20-byte digest so Retail Metro 17559 renders live EPIX
++      // manifests & tiles cleanly without any proprietary Microsoft keys.
++      const uint32_t data_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t data_len = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t hdr_sz_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t digest_ptr = static_cast<uint32_t>(ctx->r[7]);
++      const uint32_t digest_len = static_cast<uint32_t>(ctx->r[8]);
++      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
++          data_ptr && data_len > 0u && ks && ks->memory()) {
++        auto* mem = ks->memory();
++        if (hdr_sz_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(hdr_sz_ptr), 0u);
++        }
++        if (digest_ptr && digest_len > 0u) {
++          const auto* bytes = mem->TranslateVirtual<const uint8_t*>(data_ptr);
++          uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u,
++                           0xC3D2E1F0u};
++          const uint32_t scan = std::min<uint32_t>(data_len, 65536u);
++          if (bytes) {
++            for (uint32_t i = 0; i < scan; ++i) {
++              h[i % 5u] = (h[i % 5u] ^ bytes[i]) * 16777619u;
++            }
++          }
++          uint8_t digest[20];
++          for (int k = 0; k < 5; ++k) {
++            digest[k * 4 + 0] = static_cast<uint8_t>((h[k] >> 24) & 0xFFu);
++            digest[k * 4 + 1] = static_cast<uint8_t>((h[k] >> 16) & 0xFFu);
++            digest[k * 4 + 2] = static_cast<uint8_t>((h[k] >> 8) & 0xFFu);
++            digest[k * 4 + 3] = static_cast<uint8_t>(h[k] & 0xFFu);
++          }
++          const uint32_t take = std::min<uint32_t>(digest_len, 20u);
++          std::memcpy(mem->TranslateVirtual(digest_ptr), digest, take);
++        }
++        static std::atomic<int> vcnt{0};
++        if (vcnt.fetch_add(1) < 25) {
++          XELOGI(
++              "[UCH-Live] XamVerifyXSignerSignature({}, cb={}) -> S_OK "
++              "(Universal Live local loopback payload, hdr=0)",
++              slot->mod_name, data_len);
++        }
++        ctx->r[3] = kXErrorSuccess;
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kXNetLogonAdapter: {
++      const bool online =
++          slot->is_dash_module
++              ? (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole())
++              : ShouldExposeOnlineForSlot(slot);
++      if (slot->name == "NetDll_XNetGetTitleXnAddr") {
++        if (ks && ks->processor() && slot->real_addr) {
++          ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++        }
++        if (online) {
++          ctx->r[3] = 0x000000E6u;  // ETHERNET|STATIC|GATEWAY|DNS|ONLINE
++        }
++        return;
++      }
++      if (slot->name == "XNetLogonGetExtendedStatus") {
++        const uint32_t st_ptr = static_cast<uint32_t>(ctx->r[3]);
++        const uint32_t err_ptr = static_cast<uint32_t>(ctx->r[4]);
++        if (ks && ks->memory()) {
++          if (st_ptr) {
++            xe::store_and_swap<uint32_t>(
++                ks->memory()->TranslateVirtual(st_ptr),
++                online ? kXOnlineLogonConnectionEstablished
++                       : kXOnlineLogonDisconnected);
++          }
++          if (err_ptr) {
++            xe::store_and_swap<uint32_t>(
++                ks->memory()->TranslateVirtual(err_ptr),
++                online ? 0u : kXOnlineNotLoggedOn);
++          }
++        }
++        ctx->r[3] = kXErrorSuccess;
++        return;
++      }
++      if (slot->name == "NetDll_XnpLogonGetStatus") {
++        // NetDll_XnpLogonGetStatus(caller=r3, pStatus=r4, pExtErr=r5)
++        const uint32_t st_ptr = static_cast<uint32_t>(ctx->r[4]);
++        const uint32_t err_ptr = static_cast<uint32_t>(ctx->r[5]);
++        if (ks && ks->memory()) {
++          if (st_ptr) {
++            xe::store_and_swap<uint32_t>(
++                ks->memory()->TranslateVirtual(st_ptr),
++                online ? kXOnlineLogonConnectionEstablished
++                       : kXOnlineLogonDisconnected);
++          }
++          if (err_ptr) {
++            xe::store_and_swap<uint32_t>(
++                ks->memory()->TranslateVirtual(err_ptr),
++                online ? 0u : kXOnlineNotLoggedOn);
++          }
++        }
++        ctx->r[3] = online ? kXOnlineLogonConnectionEstablished
++                           : kXOnlineLogonDisconnected;
++        return;
++      }
++      if (slot->name == "XNetLogonGetMachineID") {
++        const uint32_t mid_ptr = static_cast<uint32_t>(ctx->r[3]);
++        if (online && mid_ptr && ks && ks->memory()) {
++          xe::store_and_swap<uint64_t>(ks->memory()->TranslateVirtual(mid_ptr),
++                                       GetActiveMachineId());
++          ctx->r[3] = kXErrorSuccess;
++        } else {
++          if (mid_ptr && ks && ks->memory()) {
++            xe::store_and_swap<uint64_t>(ks->memory()->TranslateVirtual(mid_ptr),
++                                         0ull);
++          }
++          ctx->r[3] = kXOnlineNotLoggedOn;
++        }
++        return;
++      }
++      if (slot->name == "XamUserGetOnlineXUIDFromOfflineXUID") {
++        const uint64_t off_x = ctx->r[3];
++        const uint32_t out_ptr = static_cast<uint32_t>(ctx->r[4]);
++        if (online && out_ptr && ks && ks->memory() &&
++            (off_x == GetActiveLocalXuid() || off_x == GetActiveOnlineXuid())) {
++          xe::store_and_swap<uint64_t>(ks->memory()->TranslateVirtual(out_ptr),
++                                       GetActiveOnlineXuid());
++          ctx->r[3] = kXErrorSuccess;
++          return;
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kNotifyGetNext: {
++      // BOOL XNotifyGetNext(hListener=r3, dwMsgFilter=r4, pdwId=r5, pParam=r6)
++      const uint32_t id_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t param_ptr = static_cast<uint32_t>(ctx->r[6]);
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      if (ctx->r[3] != 0u && id_ptr && param_ptr && ks && ks->memory()) {
++        auto* mem = ks->memory();
++        const uint32_t nid =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(id_ptr));
++        const uint32_t nparam =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(param_ptr));
++        const bool online =
++            slot->is_dash_module
++                ? (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole())
++                : IsOnlineForGuide();
++        if (nid == kXnLiveConnectionChanged &&
++            (nparam == kXOnlineLogonDisconnected ||
++             (nparam & 0x80000000u) != 0u) &&
++            online) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(param_ptr),
++                                       kXOnlineLogonConnectionEstablished);
++          XELOGI(
++              "[UCH-Live] XNotifyGetNext({}): translated legacy MS "
++              "XN_LIVE_CONNECTIONCHANGED({:08X} -> 001510F0 ONLINE)",
++              slot->mod_name, nparam);
++        } else if (nid == kXnLiveLinkStateChanged && nparam == 0u && online) {
++          // XN_LIVE_LINK_STATE_CHANGED(0) would flip dash.xex DashApp+0x130=0
++          // and call HomepageMgr::SetOnline(0)! Keep link UP while Hub online.
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(param_ptr), 1u);
++          XELOGI(
++              "[UCH-Live] XNotifyGetNext({}): translated "
++              "XN_LIVE_LINK_STATE_CHANGED(0 -> 1 UP)",
++              slot->mod_name);
++        } else if (slot->is_dash_module && cvars::uch_live_trace_dash &&
++                   (nid & 0xFFFF0000u) == 0x02000000u) {
++          XELOGI("[UCH-DASH-TRACE] XNotifyGetNext(dash) id={:08X} param={:08X}",
++                 nid, nparam);
++        }
++      }
 +      return;
 +    }
 +
@@ -3104,9 +3800,42 @@ index 0000000..d88e737
 +const auto g_trampolines =
 +    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
 +
-+HookKind ClassifyXamExport(const std::string& name, bool is_game, bool is_hud) {
++HookKind ClassifyXamExport(const std::string& name, bool is_game, bool is_hud,
++                           bool is_dash) {
 +  if (is_hud && (name == "XamUserLogon" || name == "XamUserLogonEx")) {
 +    return HookKind::kHudUserLogon;
++  }
++  if (is_dash && (name == "XamUserLogon" || name == "XamUserLogonEx")) {
++    return HookKind::kDashUserLogon;
++  }
++  if (uch_xhttp::IsXHttpOrDnsExport(name)) {
++    return HookKind::kXHttpBridgeDispatch;
++  }
++  if (is_dash && name == "XamQueryLiveHiveW") {
++    return HookKind::kQueryLiveHiveW;
++  }
++  if (is_dash && name == "XamQueryLiveHiveA") {
++    return HookKind::kQueryLiveHiveA;
++  }
++  if (is_dash && name == "XamRequestToken") {
++    return HookKind::kRequestToken;
++  }
++  if (is_dash && name == "XamFreeToken") {
++    return HookKind::kFreeToken;
++  }
++  if (is_dash && name == "XamVerifyXSignerSignature") {
++    return HookKind::kVerifyLocalManifestSignature;
++  }
++  if ((is_dash || is_hud) && name == "XNotifyGetNext") {
++    return HookKind::kNotifyGetNext;
++  }
++  if ((is_dash || is_hud || is_game) &&
++      (name == "XNetLogonGetExtendedStatus" ||
++       name == "NetDll_XnpLogonGetStatus" ||
++       name == "XNetLogonGetMachineID" ||
++       name == "XamUserGetOnlineXUIDFromOfflineXUID" ||
++       (is_dash && name == "NetDll_XNetGetTitleXnAddr"))) {
++    return HookKind::kXNetLogonAdapter;
 +  }
 +  if (name == "XamShowFriendsUI" || name == "XamShowFriendsUIp" ||
 +      name == "XamShowSocialPostUI") {
@@ -3151,6 +3880,18 @@ index 0000000..d88e737
 +  if (name == "XamUserGetSubscriptionType") {
 +    return HookKind::kGetSubscriptionType;
 +  }
++  if (name == "XamUserGetUserFlags" || name == "XamUserGetCachedUserFlags") {
++    return HookKind::kGetUserFlags;
++  }
++  if (name == "XamUserGetUserFlagsFromXUID") {
++    return HookKind::kGetUserFlagsFromXuid;
++  }
++  if (is_dash && name == "XamUserGetUsersMissingAvatars") {
++    return HookKind::kGetUsersMissingAvatars;
++  }
++  if (is_dash && name == "XamProfileGetLiveLegalLocale") {
++    return HookKind::kGetLiveLegalLocale;
++  }
 +  if (name == "XamUserCheckPrivilege") {
 +    return HookKind::kCheckPrivilege;
 +  }
@@ -3172,18 +3913,35 @@ index 0000000..d88e737
 +  if (name == "XamUserGetSigninInfo") {
 +    return HookKind::kGetSigninInfo;
 +  }
-+  if ((is_hud || is_game) && name == "XMsgInProcessCall") {
++  if ((is_hud || is_game || (is_dash && (cvars::uch_live_dash_online_mode ||
++                                          cvars::uch_live_trace_dash))) &&
++      name == "XMsgInProcessCall") {
 +    return HookKind::kXMsgInProcessCall;
 +  }
 +  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
 +    return HookKind::kXNetEthernetLinkStatus;
 +  }
-+  if (name == "NetDll_XHttpConnect") {
-+    return HookKind::kXHttpConnectBlockMicrosoft;
-+  }
 +  if (is_game && cvars::uch_xnet_lan_enabled &&
 +      uch_xnet::IsGameNetDllExportHookable(name)) {
 +    return HookKind::kXNetLanDispatch;
++  }
++  if (is_dash && cvars::uch_live_trace_dash &&
++      (name == "XNetLogonGetTitleID" || name == "XNetLogonGetDnsString" ||
++       name == "XNetLogonGetServiceNetworkID" ||
++       name == "XamGetCurrentSystemOnlineManifestRevision" ||
++       name == "XamPackageManagerGetAuthoritativeManifestVersion" ||
++       name == "XamGetOnlineSchema" || name == "XamGetOnlineCountryFeatures" ||
++       name == "XMsgStartIORequest" || name == "XMsgStartIORequestEx" ||
++       name == "XMsgSystemProcessCall" ||
++       name == "XamGetModernPresenceWorkspaceSize" ||
++       name == "XamGetModernPresence" ||
++       name == "XamGetSingleModernPresence" ||
++       name == "XamGetCurrentDemand" ||
++       name == "XamPartyGetUserList" || name == "XamPartyGetUserListInternal" ||
++       name == "XamShowSigninUIp" ||
++       name == "XamUserGetUsersMissingAvatars" ||
++       name == "NetDll_XHttpCrackUrl" || name == "NetDll_XHttpCrackUrlW")) {
++    return HookKind::kHudDiagTrace;
 +  }
 +  if (is_hud && cvars::uch_live_trace_hud &&
 +      (name == "XamUserGetGamerTag" || name == "XamUserIsPartialProfile" ||
@@ -3261,6 +4019,11 @@ index 0000000..d88e737
 +
 +bool IsHubConnected() { return g_hub_connected.load(); }
 +
++bool IsHubOnlineForConsole() {
++  return cvars::uch_live_enabled && g_hub_connected.load() &&
++         g_live_connected.load();
++}
++
 +bool IsVirtualGoldActive() { return g_is_gold.load(); }
 +
 +bool IsOnlineForGuide() {
@@ -3282,6 +4045,45 @@ index 0000000..d88e737
 +}
 +
 +uint64_t GetActiveLocalXuid() { return g_local_xuid_u64.load(); }
++
++uint64_t GetActiveMachineId() {
++  const uint64_t base = GetActiveOnlineXuid() ? GetActiveOnlineXuid()
++                                              : GetActiveLocalXuid();
++  return 0xFA00000000000000ull |
++         ((base ? base : 0x000901F400000001ull) & 0x0000FFFFFFFFFFFFull);
++}
++
++void BroadcastLiveConnectionChanged(xe::Emulator* emulator, bool online) {
++  if (g_stop.load() || !emulator || !emulator->kernel_state()) {
++    return;
++  }
++  auto* ks = emulator->kernel_state();
++  const uint32_t param =
++      online ? kXOnlineLogonConnectionEstablished : kXOnlineLogonDisconnected;
++  // Notify any HLE listeners (games) immediately.
++  ks->BroadcastNotification(kXnLiveConnectionChanged, param);
++  if (!g_hud_loaded.load()) {
++    return;
++  }
++  // Notify real LLE xam.xex listeners (dash.xex + hud.xex) via ordinal 0x28E.
++  auto real_xam = ResolveRealXam(ks);
++  const uint32_t fn =
++      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXNotifyBroadcast) : 0;
++  if (!fn) {
++    return;
++  }
++  auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
++      ks, 128 * 1024, 0, [ks, fn, param, online]() -> int {
++        auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
++        uint64_t args[] = {kXnLiveConnectionChanged, param};
++        ks->processor()->Execute(ts, fn, args, xe::countof(args));
++        XELOGI("[UCH-Live] Broadcast XN_LIVE_CONNECTIONCHANGED({:08X}) -> {}",
++               param, online ? "ONLINE" : "OFFLINE");
++        return 0;
++      }));
++  t->set_name("UCH-NotifyConn");
++  t->Create();
++}
 +
 +UchConnectionState GetConnectionStateSnapshot() {
 +  std::lock_guard<std::mutex> lock(g_state.mu);
@@ -3493,6 +4295,9 @@ index 0000000..d88e737
 +  }
 +  const bool is_hud = IsHudSystemModule(mod_name) ||
 +                      IsHudSystemModule(bound_name);
++  const bool is_dash = xe::utf8::equal_case(mod_name, "dash") ||
++                       xe::utf8::equal_case(mod_name, "dash.xex") ||
++                       xe::utf8::equal_case(bound_name, "dash.xex");
 +  if (xe::utf8::equal_case(mod_name, "hud") ||
 +      xe::utf8::equal_case(mod_name, "hud.xex") ||
 +      xe::utf8::equal_case(bound_name, "hud.xex")) {
@@ -3518,7 +4323,8 @@ index 0000000..d88e737
 +      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
 +      if (!ex || !ex->name) continue;
 +      const std::string exp_name(ex->name);
-+      const HookKind kind = ClassifyXamExport(exp_name, is_game, is_hud);
++      const HookKind kind =
++          ClassifyXamExport(exp_name, is_game, is_hud, is_dash);
 +      if (kind == HookKind::kNone) continue;
 +
 +      const uint32_t w0 = xe::load_and_swap<uint32_t>(
@@ -3544,7 +4350,9 @@ index 0000000..d88e737
 +      g_slots[slot_idx].real_addr = real_addr;
 +      g_slots[slot_idx].ordinal = fn.ordinal;
 +      g_slots[slot_idx].is_hud_module = is_hud;
++      g_slots[slot_idx].is_dash_module = is_dash;
 +      g_slots[slot_idx].is_game_module = is_game;
++      g_slots[slot_idx].mod_name = mod_name;
 +      g_slots[slot_idx].name = exp_name;
 +
 +      if (!kernel::xboxkrnl::GuidePatchWord(fn.thunk_address, w0, 0x44000042u,
@@ -3582,18 +4390,26 @@ index 0000000..d88e737
 +  std::thread([emulator]() {
 +    WorkerGuard wg;
 +    xe::threading::set_name("UCH-LiveBridge");
-+    XELOGI("[UCH-Live] Bridge thread started (api='{}', xuid='{}', guide_online={})",
++    XELOGI("[UCH-Live] Bridge thread started (api='{}', xuid='{}', guide_online={}, dash_online={})",
 +           NormalizeBaseUrl(), cvars::uch_live_profile_xuid,
-+           cvars::uch_live_guide_online_mode);
++           cvars::uch_live_guide_online_mode, cvars::uch_live_dash_online_mode);
++
++    // Phase 6: Run an immediate bootstrap handshake BEFORE waiting for hud.xex
++    // so g_hub_connected/g_live_connected are already true when dash.xex runs
++    // HomepageMgr::Init (0x9231C250) and loads live Universal Live EPIX XML!
++    std::string welcome_toast;
++    bool early_connected = RefreshBootstrapFromHub(&welcome_toast);
++    if (early_connected) {
++      RefreshFriendsCacheFromHub();
++    }
 +
 +    // Wait until xam.xex finishes bootanim and loads hud.xex so we NEVER call
-+    // guest XNotifyQueueUI before xam's notification subsystem is ready.
++    // guest XNotifyQueueUI / XNotifyBroadcast before xam's notification pool is up.
 +    for (int i = 0; i < 300 && !g_hud_loaded.load() && !g_stop.load(); ++i) {
 +      xe::threading::Sleep(std::chrono::milliseconds(100));
 +    }
 +    if (g_stop.load()) return;
 +
-+    std::string welcome_toast;
 +    if (RefreshBootstrapFromHub(&welcome_toast)) {
 +      RefreshFriendsCacheFromHub();
 +      // Preserve real in-game presence if a game ISO booted directly before
@@ -3621,12 +4437,16 @@ index 0000000..d88e737
 +        HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
 +      }
 +      RefreshConnectionStateFromHub();
++      // Do NOT call BroadcastLiveConnectionChanged here: hud.xex DllMain may
++      // still be holding XAM's internal XNotify/loader lock. User 0 sign-in
++      // and mid-session disconnect/reconnect broadcast safely after boot.
 +    }
 +
 +    const int base_interval =
 +        std::clamp(cvars::uch_live_poll_interval_seconds, 3, 60);
 +    int consecutive_failures = 0;
 +    uint32_t tick_count = 0;
++    bool was_online_broadcast = IsHubOnlineForConsole();
 +
 +    while (!g_stop.load()) {
 +      const int effective_interval =
@@ -3643,6 +4463,11 @@ index 0000000..d88e737
 +        if (RefreshBootstrapFromHub()) {
 +          consecutive_failures = 0;
 +          RefreshFriendsCacheFromHub();
++          if (!was_online_broadcast && IsHubOnlineForConsole() &&
++              g_user0_signed_in.load()) {
++            was_online_broadcast = true;
++            BroadcastLiveConnectionChanged(emulator, true);
++          }
 +          bool was_ever = false;
 +          {
 +            std::lock_guard<std::mutex> lock(g_state.mu);
@@ -3661,6 +4486,10 @@ index 0000000..d88e737
 +      ++tick_count;
 +      if ((tick_count % 2u) == 0u) {
 +        if (!RefreshConnectionStateFromHub()) {
++          if (was_online_broadcast && g_user0_signed_in.load()) {
++            was_online_broadcast = false;
++            BroadcastLiveConnectionChanged(emulator, false);
++          }
 +          ++consecutive_failures;
 +          continue;
 +        }
@@ -3674,6 +4503,10 @@ index 0000000..d88e737
 +      if (!nr.ok) {
 +        if (nr.status == 0) {
 +          MarkHubOffline("notifications-poll-disconnect");
++          if (was_online_broadcast && g_user0_signed_in.load()) {
++            was_online_broadcast = false;
++            BroadcastLiveConnectionChanged(emulator, false);
++          }
 +          ++consecutive_failures;
 +        }
 +        continue;
@@ -3722,7 +4555,12 @@ index 0000000..d88e737
 +
 +void Shutdown() {
 +  g_stop.store(true);
++  uch_xhttp::Shutdown();
 +  uch_xnet::Shutdown();
++  {
++    std::lock_guard<std::mutex> tlock(g_token_mu);
++    g_local_tokens.clear();
++  }
 +  for (int i = 0; i < 200 && g_active_workers.load() > 0; ++i) {
 +    xe::threading::Sleep(std::chrono::milliseconds(15));
 +  }
@@ -3750,10 +4588,10 @@ index 0000000..d88e737
 +}  // namespace xe
 diff --git a/src/xenia/kernel/uch_live_bridge.h b/src/xenia/kernel/uch_live_bridge.h
 new file mode 100644
-index 0000000..ae84687
+index 0000000..d95ee99
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,121 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -3844,11 +4682,13 @@ index 0000000..ae84687
 +
 +// Lock-free / cached state queries safe to invoke from XAM HLE/LLE hot paths.
 +bool IsHubConnected();
++bool IsHubOnlineForConsole();
 +bool IsVirtualGoldActive();
 +bool IsOnlineForGuide();
 +bool IsOnlineForGames();
 +uint64_t GetActiveOnlineXuid();
 +uint64_t GetActiveLocalXuid();
++uint64_t GetActiveMachineId();
 +UchConnectionState GetConnectionStateSnapshot();
 +bool CheckAreUsersFriendsCached(uint64_t target_xuid);
 +
@@ -3860,6 +4700,7 @@ index 0000000..ae84687
 +// XNotifyQueueUI (ordinal 0x290). Returns true when xam accepted it (0x0).
 +bool QueueNativeToast(xe::Emulator* emulator, uint32_t notify_type,
 +                      const std::string& text_utf8);
++void BroadcastLiveConnectionChanged(xe::Emulator* emulator, bool online);
 +
 +// Opens interactive Universal Xbox Live blades natively inside Xbox 360 via
 +// real xam.xex UI (100% Xbox 360 controller-driven).
@@ -3872,6 +4713,1493 @@ index 0000000..ae84687
 +}  // namespace xe
 +
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
+diff --git a/src/xenia/kernel/uch_xhttp_bridge.cc b/src/xenia/kernel/uch_xhttp_bridge.cc
+new file mode 100644
+index 0000000..01c220d
+--- /dev/null
++++ b/src/xenia/kernel/uch_xhttp_bridge.cc
+@@ -0,0 +1,1410 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — Universal Live XHttp Local Redirector & Isolation
++ ******************************************************************************
++ * Full Xbox 360 ABI-compatible NetDll_XHttp* adapter backed strictly by local
++ * loopback WinHTTP (`127.0.0.1:<hub_port>`). ZERO official Microsoft Xbox Live
++ * traffic is ever allowed to leave the host computer.
++ ******************************************************************************
++ */
++
++#include "xenia/kernel/uch_xhttp_bridge.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include "third_party/fmt/include/fmt/format.h"
++
++#include "xenia/base/byte_order.h"
++#include "xenia/base/logging.h"
++#include "xenia/base/platform.h"
++#include "xenia/base/string.h"
++#include "xenia/base/threading.h"
++#include "xenia/cpu/ppc/ppc_context.h"
++#include "xenia/cpu/processor.h"
++#include "xenia/kernel/kernel_flags.h"
++#include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/uch_live_bridge.h"
++#include "xenia/kernel/xevent.h"
++#include "xenia/kernel/xthread.h"
++#include "xenia/memory.h"
++
++#if XE_PLATFORM_WIN32
++#include "xenia/base/platform_win.h"
++#include <winhttp.h>
++#endif
++
++namespace xe {
++namespace kernel {
++namespace uch_xhttp {
++
++namespace {
++
++// Xbox 360 XHttp callback status codes (XDK xhttp.h — verified in dash.xex 9288C2E8)
++constexpr uint32_t kXHttpStatusHeadersAvailable = 0x00020000u;
++constexpr uint32_t kXHttpStatusReadComplete = 0x00080000u;
++constexpr uint32_t kXHttpStatusWriteComplete = 0x00100000u;
++constexpr uint32_t kXHttpStatusRequestError = 0x00200000u;
++constexpr uint32_t kXHttpStatusSendRequestComplete = 0x00400000u;
++
++// Xbox 360 XHttp query info levels (XDK xhttp.h + WinHTTP fallback aliases)
++constexpr uint32_t kXHttpQueryFlagNumber = 0x20000000u;
++constexpr uint32_t kXHttpQueryFlagSystemTime = 0x40000000u;
++constexpr uint32_t kXHttpQueryContentType = 1u;
++constexpr uint32_t kXHttpQueryContentLengthWin = 5u;
++constexpr uint32_t kXHttpQueryContentLengthXbox = 9u;
++constexpr uint32_t kXHttpQueryExpires = 10u;
++constexpr uint32_t kXHttpQueryLastModified = 11u;
++constexpr uint32_t kXHttpQueryStatusCodeWin = 19u;
++constexpr uint32_t kXHttpQueryStatusText = 20u;
++constexpr uint32_t kXHttpQueryRawHeaders = 21u;
++constexpr uint32_t kXHttpQueryRawHeadersCrlf = 22u;
++constexpr uint32_t kXHttpQueryAge = 48u;
++constexpr uint32_t kXHttpQueryCacheControl = 49u;
++constexpr uint32_t kXHttpQueryEtag = 54u;
++constexpr uint32_t kXHttpQueryStatusCodeXbox = 0xFFFEu;
++constexpr uint32_t kXHttpQueryCustom = 65535u;
++
++constexpr uint32_t kErrUnrecognizedScheme = 12006u;
++
++constexpr uint32_t kXHttpOptionContextValue = 45u;
++
++constexpr uint32_t kErrInsufficientBuffer = 122u;
++constexpr uint32_t kErrInvalidHandle = 6u;
++constexpr uint32_t kErrHeaderNotFound = 12150u;
++constexpr uint32_t kErrNameNotResolved = 12007u;
++constexpr uint32_t kErrCannotConnect = 12029u;
++
++constexpr uint32_t kHandleBase = 0x55480001u;  // "UH\0\1"
++
++enum class HostPolicy : uint8_t {
++  kAllowedLocalHub = 0,
++  kRedirectedUniversalLive,
++  kBlockedMicrosoft,
++  kBlockedExternal,
++};
++
++struct PendingCallback {
++  uint32_t handle = 0;
++  uint32_t callback_va = 0;
++  uint32_t context = 0;
++  uint32_t status = 0;
++  uint32_t info_ptr = 0;
++  uint32_t info_len = 0;
++  bool is_async_error = false;
++  uint32_t error_api = 0;
++  uint32_t error_code = 0;
++};
++
++enum class HandleKind : uint8_t {
++  kSession = 1,
++  kConnection = 2,
++  kRequest = 3,
++};
++
++struct XHttpHandleObj {
++  uint32_t handle = 0;
++  HandleKind kind = HandleKind::kSession;
++  uint32_t session_handle = 0;
++  uint32_t parent_handle = 0;
++  uint32_t callback_va = 0;
++  uint32_t callback_flags = 0xFFFFFFFFu;
++  uint32_t context_value = 0;
++
++  // Connection metadata
++  std::string orig_host;
++  uint16_t target_port = 36090;
++  std::string redirect_prefix;
++  std::string module_name;
++
++  // Request / Response state
++  std::string verb = "GET";
++  std::string object_path = "/";
++  std::vector<uint8_t> request_body;
++  bool request_done = false;
++  bool request_failed = false;
++  uint32_t http_status = 0;
++  std::string status_text = "OK";
++  std::string content_type = "application/octet-stream";
++  std::string raw_headers_crlf;
++  std::vector<std::pair<std::string, std::string>> headers;
++  std::vector<uint8_t> response_body;
++  size_t read_offset = 0;
++};
++
++std::mutex g_mu;
++std::atomic<bool> g_shutdown{false};
++std::atomic<uint32_t> g_next_handle{kHandleBase};
++std::unordered_map<uint32_t, std::shared_ptr<XHttpHandleObj>> g_handles;
++std::unordered_map<uint32_t, std::deque<PendingCallback>> g_session_queues;
++
++std::string ToLowerAscii(const std::string& in) {
++  std::string out = in;
++  for (char& ch : out) {
++    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++  }
++  return out;
++}
++
++bool EndsWithAscii(const std::string& s, const std::string& suffix) {
++  return s.size() >= suffix.size() &&
++         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
++}
++
++std::string ReadGuestAnsi(xe::Memory* mem, uint32_t ptr,
++                          size_t max_len = 512) {
++  if (!mem || !ptr) return "";
++  const char* p = mem->TranslateVirtual<const char*>(ptr);
++  if (!p) return "";
++  return std::string(p, strnlen(p, max_len));
++}
++
++std::string JsonEscape(const std::string& s) {
++  std::string out = "\"";
++  for (unsigned char c : s) {
++    switch (c) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (c >= 0x20 && c < 0x7F) {
++          out.push_back(static_cast<char>(c));
++        }
++        break;
++    }
++  }
++  out.push_back('"');
++  return out;
++}
++
++#if XE_PLATFORM_WIN32
++const std::wstring& GetBearerTokenW() {
++  static std::once_flag once;
++  static std::wstring tok;
++  std::call_once(once, []() {
++    wchar_t buf[256] = {};
++    const DWORD n = GetEnvironmentVariableW(L"UCH_LIVE_BRIDGE_TOKEN", buf, 256);
++    if (n > 0 && n < 256) {
++      tok.assign(buf, n);
++    }
++  });
++  return tok;
++}
++
++bool WinHttpLoopbackCall(uint16_t port, const std::string& verb,
++                         const std::string& path_and_query,
++                         const std::vector<uint8_t>& req_body,
++                         const std::string& extra_content_type,
++                         uint32_t* out_status, std::string* out_status_text,
++                         std::string* out_content_type,
++                         std::string* out_raw_headers,
++                         std::vector<std::pair<std::string, std::string>>*
++                             out_headers,
++                         std::vector<uint8_t>* out_body) {
++  HINTERNET h_sess = WinHttpOpen(L"UCH-UniversalLive-XHttp/6.0",
++                                 WINHTTP_ACCESS_TYPE_NO_PROXY,
++                                 WINHTTP_NO_PROXY_NAME,
++                                 WINHTTP_NO_PROXY_BYPASS, 0);
++  if (!h_sess) return false;
++  WinHttpSetTimeouts(h_sess, 1500, 1500, 3000, 5000);
++
++  HINTERNET h_conn = WinHttpConnect(h_sess, L"127.0.0.1", port, 0);
++  if (!h_conn) {
++    WinHttpCloseHandle(h_sess);
++    return false;
++  }
++
++  const std::u16string v16 = xe::to_utf16(verb.empty() ? "GET" : verb);
++  const std::string safe_path =
++      path_and_query.empty() ? "/" : path_and_query;
++  const std::u16string p16 = xe::to_utf16(safe_path);
++  HINTERNET h_req = WinHttpOpenRequest(
++      h_conn, reinterpret_cast<const wchar_t*>(v16.c_str()),
++      reinterpret_cast<const wchar_t*>(p16.c_str()), nullptr,
++      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
++  if (!h_req) {
++    WinHttpCloseHandle(h_conn);
++    WinHttpCloseHandle(h_sess);
++    return false;
++  }
++
++  std::wstring hdrs = L"X-UCH-Console-Bridge: xenia-xhttp-epix\r\n";
++  if (!extra_content_type.empty()) {
++    const std::u16string ct16 = xe::to_utf16(extra_content_type);
++    hdrs += L"Content-Type: ";
++    hdrs.append(reinterpret_cast<const wchar_t*>(ct16.c_str()));
++    hdrs += L"\r\n";
++  }
++  const std::wstring& bearer = GetBearerTokenW();
++  if (!bearer.empty()) {
++    hdrs += L"Authorization: Bearer " + bearer + L"\r\n";
++  }
++
++  const void* body_ptr =
++      req_body.empty() ? WINHTTP_NO_REQUEST_DATA
++                       : static_cast<const void*>(req_body.data());
++  const DWORD body_len = static_cast<DWORD>(req_body.size());
++  bool ok =
++      WinHttpSendRequest(h_req, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
++                         const_cast<void*>(body_ptr), body_len, body_len, 0) &&
++      WinHttpReceiveResponse(h_req, nullptr);
++
++  if (ok) {
++    DWORD st = 0;
++    DWORD st_sz = sizeof(st);
++    WinHttpQueryHeaders(
++        h_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++        WINHTTP_HEADER_NAME_BY_INDEX, &st, &st_sz, WINHTTP_NO_HEADER_INDEX);
++    if (out_status) *out_status = static_cast<uint32_t>(st);
++
++    wchar_t ct_buf[128] = {};
++    DWORD ct_sz = sizeof(ct_buf);
++    if (WinHttpQueryHeaders(h_req, WINHTTP_QUERY_CONTENT_TYPE,
++                            WINHTTP_HEADER_NAME_BY_INDEX, ct_buf, &ct_sz,
++                            WINHTTP_NO_HEADER_INDEX)) {
++      if (out_content_type) {
++        *out_content_type = xe::to_utf8(
++            std::u16string(reinterpret_cast<const char16_t*>(ct_buf)));
++      }
++    }
++
++    if (out_body) {
++      out_body->clear();
++      for (;;) {
++        DWORD avail = 0;
++        if (!WinHttpQueryDataAvailable(h_req, &avail) || !avail) break;
++        const size_t off = out_body->size();
++        out_body->resize(off + avail);
++        DWORD read_n = 0;
++        if (!WinHttpReadData(h_req, out_body->data() + off, avail, &read_n)) {
++          out_body->resize(off);
++          break;
++        }
++        out_body->resize(off + read_n);
++      }
++    }
++
++    const std::string ct_final =
++        out_content_type && !out_content_type->empty()
++            ? *out_content_type
++            : "application/octet-stream";
++    const size_t blen = out_body ? out_body->size() : 0;
++    const std::string reason = (st == 200) ? "OK" : "Error";
++    if (out_status_text) *out_status_text = reason;
++    if (out_raw_headers) {
++      *out_raw_headers = fmt::format(
++          "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n"
++          "Cache-Control: no-store\r\nX-Universal-Console-Hub: 1\r\n\r\n",
++          st, reason, ct_final, blen);
++    }
++    if (out_headers) {
++      out_headers->clear();
++      out_headers->push_back({"content-type", ct_final});
++      out_headers->push_back({"content-length", std::to_string(blen)});
++      out_headers->push_back({"cache-control", "no-store"});
++      out_headers->push_back({"etag", "\"uch-live-v6\""});
++      out_headers->push_back(
++          {"last-modified", "Fri, 27 Nov 2026 00:00:00 GMT"});
++    }
++  }
++
++  WinHttpCloseHandle(h_req);
++  WinHttpCloseHandle(h_conn);
++  WinHttpCloseHandle(h_sess);
++  return ok;
++}
++#endif
++
++HostPolicy ClassifyDestinationHost(const std::string& raw_host) {
++  const std::string h = ToLowerAscii(raw_host);
++  if (h == "127.0.0.1" || h == "localhost" || h == "::1") {
++    return HostPolicy::kAllowedLocalHub;
++  }
++  // Legacy Xbox 360 Dashboard EPIX / Catalog / Tiles / Avatar hosts ->
++  // transparently redirected to Universal Live local loopback Hub!
++  if (h == "epix.xbox.com" || EndsWithAscii(h, ".epix.xbox.com") ||
++      h == "epix-origin.xbox.com" || h == "manifest.xboxlive.com" ||
++      h == "catalog.xboxlive.com" || h == "download.xbox.com" ||
++      h == "tiles.xbox.com" || h == "avatar.xboxlive.com") {
++    return HostPolicy::kRedirectedUniversalLive;
++  }
++  // Official Microsoft authentication, billing, telemetry, speech, and Xbox Live
++  // hosts -> strictly blocked (zero packets ever leave PC).
++  if (EndsWithAscii(h, ".xboxlive.com") || h == "xboxlive.com" ||
++      EndsWithAscii(h, ".xbox.com") || h == "xbox.com" ||
++      EndsWithAscii(h, ".live.com") || h == "live.com" ||
++      EndsWithAscii(h, ".microsoft.com") || h == "microsoft.com" ||
++      EndsWithAscii(h, ".passport.net") || EndsWithAscii(h, ".zune.net") ||
++      EndsWithAscii(h, ".bing.com") || EndsWithAscii(h, ".msn.com")) {
++    return HostPolicy::kBlockedMicrosoft;
++  }
++  return HostPolicy::kBlockedExternal;
++}
++
++void QueueCallbackLocked(uint32_t session_handle, const PendingCallback& cb) {
++  if (g_shutdown.load() || !session_handle) return;
++  g_session_queues[session_handle].push_back(cb);
++}
++
++void WriteHeaderStringToGuest(xe::Memory* mem, uint32_t buf_ptr,
++                              uint32_t len_ptr, const std::string& val,
++                              xe::cpu::ppc::PPCContext* ctx) {
++  const uint32_t cap =
++      len_ptr ? xe::load_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr))
++              : 0u;
++  const uint32_t needed = static_cast<uint32_t>(val.size() + 1u);
++  if (!buf_ptr || cap < needed) {
++    if (len_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), needed);
++    }
++    XThread::SetLastError(kErrInsufficientBuffer);
++    ctx->r[3] = 0u;
++    return;
++  }
++  std::memcpy(mem->TranslateVirtual(buf_ptr), val.c_str(), needed);
++  if (len_ptr) {
++    xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr),
++                                 static_cast<uint32_t>(val.size()));
++  }
++  ctx->r[3] = 1u;
++}
++
++template <bool kWide>
++bool HandleCrackUrl(xe::cpu::ppc::PPCContext* ctx, xe::Memory* mem,
++                    const std::string& mod_name) {
++  // BOOL NetDll_XHttpCrackUrl[W](caller=r3, url=r4, urlLen=r5, flags=r6,
++  //                              lpUrlComponents=r7)
++  const uint32_t url_ptr = static_cast<uint32_t>(ctx->r[4]);
++  const uint32_t url_len_arg = static_cast<uint32_t>(ctx->r[5]);
++  const uint32_t comp_ptr = static_cast<uint32_t>(ctx->r[7]);
++  if (!url_ptr || !comp_ptr) {
++    XThread::SetLastError(87u);  // ERROR_INVALID_PARAMETER
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  std::string ascii_url;
++  uint32_t char_count = 0;
++  constexpr uint32_t kMaxChars = 4096u;
++  if constexpr (kWide) {
++    const auto* wptr = mem->TranslateVirtual<const uint16_t*>(url_ptr);
++    if (!wptr) {
++      XThread::SetLastError(87u);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    const uint32_t lim =
++        (url_len_arg > 0u && url_len_arg <= kMaxChars) ? url_len_arg : kMaxChars;
++    ascii_url.reserve(lim < 256u ? lim : 256u);
++    for (uint32_t i = 0; i < lim; ++i) {
++      const uint16_t ch = xe::byte_swap(wptr[i]);
++      if (ch == 0u && url_len_arg == 0u) break;
++      ascii_url.push_back(ch < 128u ? static_cast<char>(ch) : '?');
++      ++char_count;
++    }
++  } else {
++    const auto* aptr = mem->TranslateVirtual<const char*>(url_ptr);
++    if (!aptr) {
++      XThread::SetLastError(87u);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    const uint32_t lim =
++        (url_len_arg > 0u && url_len_arg <= kMaxChars) ? url_len_arg : kMaxChars;
++    const size_t n =
++        (url_len_arg == 0u) ? strnlen(aptr, kMaxChars) : static_cast<size_t>(lim);
++    ascii_url.assign(aptr, n);
++    char_count = static_cast<uint32_t>(n);
++  }
++
++  const size_t scheme_sep = ascii_url.find("://");
++  if (scheme_sep == std::string::npos || scheme_sep == 0u) {
++    XThread::SetLastError(kErrUnrecognizedScheme);
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  const std::string scheme_low = ToLowerAscii(ascii_url.substr(0, scheme_sep));
++  uint32_t n_scheme = 0u;
++  uint16_t port = 80u;
++  if (scheme_low == "http") {
++    n_scheme = 1u;  // INTERNET_SCHEME_HTTP
++    port = 80u;
++  } else if (scheme_low == "https") {
++    n_scheme = 2u;  // INTERNET_SCHEME_HTTPS
++    port = 443u;
++  } else {
++    XThread::SetLastError(kErrUnrecognizedScheme);
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  const size_t auth_start = scheme_sep + 3u;
++  size_t auth_end = ascii_url.find_first_of("/?#", auth_start);
++  if (auth_end == std::string::npos) auth_end = ascii_url.size();
++
++  size_t user_off = auth_start;
++  size_t user_len = 0;
++  size_t pass_off = auth_start;
++  size_t pass_len = 0;
++  size_t host_start = auth_start;
++  const size_t at_pos = ascii_url.find('@', auth_start);
++  if (at_pos != std::string::npos && at_pos < auth_end) {
++    const size_t up_colon = ascii_url.find(':', auth_start);
++    if (up_colon != std::string::npos && up_colon < at_pos) {
++      user_off = auth_start;
++      user_len = up_colon - auth_start;
++      pass_off = up_colon + 1u;
++      pass_len = at_pos - pass_off;
++    } else {
++      user_off = auth_start;
++      user_len = at_pos - auth_start;
++    }
++    host_start = at_pos + 1u;
++  }
++
++  size_t host_off = host_start;
++  size_t host_len = auth_end - host_start;
++  const size_t port_colon = ascii_url.find(':', host_start);
++  if (port_colon != std::string::npos && port_colon < auth_end) {
++    host_len = port_colon - host_start;
++    const std::string port_str =
++        ascii_url.substr(port_colon + 1u, auth_end - (port_colon + 1u));
++    if (!port_str.empty()) {
++      try {
++        const int parsed = std::stoi(port_str);
++        if (parsed > 0 && parsed <= 65535) {
++          port = static_cast<uint16_t>(parsed);
++        }
++      } catch (...) {
++      }
++    }
++  }
++
++  auto* comp = mem->TranslateVirtual<uint8_t*>(comp_ptr);
++  if (!comp) {
++    XThread::SetLastError(87u);
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  const uint32_t extra_ptr_in = xe::load_and_swap<uint32_t>(comp + 0x34);
++  const uint32_t extra_len_in = xe::load_and_swap<uint32_t>(comp + 0x38);
++  const bool want_extra = (extra_ptr_in != 0u || extra_len_in != 0u);
++
++  size_t path_off = auth_end;
++  size_t path_len = ascii_url.size() - auth_end;
++  size_t extra_off = ascii_url.size();
++  size_t extra_len = 0u;
++  if (want_extra && auth_end < ascii_url.size()) {
++    const size_t q_pos = ascii_url.find_first_of("?#", auth_end);
++    if (q_pos != std::string::npos) {
++      path_len = q_pos - auth_end;
++      extra_off = q_pos;
++      extra_len = ascii_url.size() - q_pos;
++    }
++  }
++
++  // Write nScheme (+0x0C) and nPort (+0x18, big-endian uint16_t)
++  xe::store_and_swap<uint32_t>(comp + 0x0C, n_scheme);
++  xe::store_and_swap<uint16_t>(comp + 0x18, port);
++
++  constexpr uint32_t kCharSize = kWide ? 2u : 1u;
++  auto fill_field = [&](uint32_t ptr_off, uint32_t len_off, size_t seg_off,
++                        size_t seg_len) {
++    const uint32_t dst_ptr = xe::load_and_swap<uint32_t>(comp + ptr_off);
++    const uint32_t dst_cap = xe::load_and_swap<uint32_t>(comp + len_off);
++    if (dst_ptr != 0u && dst_cap > 0u) {
++      const uint32_t take = static_cast<uint32_t>(
++          std::min<size_t>(seg_len, static_cast<size_t>(dst_cap - 1u)));
++      if constexpr (kWide) {
++        const auto* src_w = mem->TranslateVirtual<const uint16_t*>(
++            url_ptr + static_cast<uint32_t>(seg_off) * 2u);
++        auto* dst_w = mem->TranslateVirtual<uint16_t*>(dst_ptr);
++        if (dst_w) {
++          if (src_w && take > 0u) {
++            std::memcpy(dst_w, src_w, take * sizeof(uint16_t));
++          }
++          dst_w[take] = 0u;
++        }
++      } else {
++        auto* dst_a = mem->TranslateVirtual<char*>(dst_ptr);
++        if (dst_a) {
++          if (take > 0u) {
++            std::memcpy(dst_a, ascii_url.data() + seg_off, take);
++          }
++          dst_a[take] = '\0';
++        }
++      }
++      xe::store_and_swap<uint32_t>(comp + len_off, take);
++    } else if (dst_ptr == 0u && dst_cap != 0u) {
++      // In-place pointer directly into caller's guest URL buffer (never NULL)
++      const uint32_t clamped_off =
++          static_cast<uint32_t>(std::min<size_t>(seg_off, char_count));
++      xe::store_and_swap<uint32_t>(comp + ptr_off,
++                                   url_ptr + clamped_off * kCharSize);
++      xe::store_and_swap<uint32_t>(comp + len_off,
++                                   static_cast<uint32_t>(seg_len));
++    }
++  };
++
++  fill_field(0x04, 0x08, 0u, scheme_sep);
++  fill_field(0x10, 0x14, host_off, host_len);
++  fill_field(0x1C, 0x20, user_off, user_len);
++  fill_field(0x24, 0x28, pass_off, pass_len);
++  fill_field(0x2C, 0x30, path_off, path_len);
++  fill_field(0x34, 0x38, extra_off, extra_len);
++
++  XELOGI("[UCH-XHttp] {}(mod='{}', url='{}') -> scheme={} host='{}' port={} path='{}'",
++         kWide ? "XHttpCrackUrlW" : "XHttpCrackUrl", mod_name, ascii_url,
++         n_scheme, ascii_url.substr(host_off, host_len), port,
++         ascii_url.substr(path_off, path_len));
++  ctx->r[3] = 1u;
++  return true;
++}
++
++}  // namespace
++
++uint16_t GetConfiguredHubPort() {
++  const std::string& url = cvars::uch_live_api_url;
++  const size_t colon = url.rfind(':');
++  if (colon != std::string::npos && colon + 1 < url.size()) {
++    try {
++      const int p = std::stoi(url.substr(colon + 1));
++      if (p > 0 && p <= 65535) {
++        return static_cast<uint16_t>(p);
++      }
++    } catch (...) {
++    }
++  }
++  return 36090u;
++}
++
++void ReportNetworkAuditAsync(const std::string& module_name,
++                             const std::string& api_name,
++                             const std::string& dest_host,
++                             const std::string& dest_path,
++                             const std::string& classification,
++                             const std::string& outcome,
++                             const std::string& detail) {
++  if (g_shutdown.load() || !cvars::uch_live_enabled) return;
++  const uint16_t port = GetConfiguredHubPort();
++  std::thread([port, module_name, api_name, dest_host, dest_path,
++               classification, outcome, detail]() {
++    if (g_shutdown.load()) return;
++#if XE_PLATFORM_WIN32
++    const std::string payload = fmt::format(
++        "{{\"module\":{},\"api\":{},\"destinationHost\":{},"
++        "\"destinationPath\":{},\"classification\":{},\"outcome\":{},"
++        "\"detail\":{}}}",
++        JsonEscape(module_name), JsonEscape(api_name), JsonEscape(dest_host),
++        JsonEscape(dest_path), JsonEscape(classification), JsonEscape(outcome),
++        JsonEscape(detail));
++    std::vector<uint8_t> body(payload.begin(), payload.end());
++    WinHttpLoopbackCall(port, "POST", "/api/v1/console/network-audit", body,
++                        "application/json", nullptr, nullptr, nullptr, nullptr,
++                        nullptr, nullptr);
++#else
++    (void)port;
++    (void)module_name;
++    (void)api_name;
++    (void)dest_host;
++    (void)dest_path;
++    (void)classification;
++    (void)outcome;
++    (void)detail;
++#endif
++  }).detach();
++}
++
++bool IsXHttpOrDnsExport(const std::string& name) {
++  return name == "NetDll_XHttpStartup" || name == "NetDll_XHttpShutdown" ||
++         name == "NetDll_XHttpOpen" || name == "NetDll_XHttpCloseHandle" ||
++         name == "NetDll_XHttpConnect" ||
++         name == "NetDll_XHttpSetStatusCallback" ||
++         name == "NetDll_XHttpOpenRequest" ||
++         name == "NetDll_XHttpOpenRequestUsingMemory" ||
++         name == "NetDll_XHttpSendRequest" ||
++         name == "NetDll_XHttpReceiveResponse" ||
++         name == "NetDll_XHttpQueryHeaders" || name == "NetDll_XHttpReadData" ||
++         name == "NetDll_XHttpWriteData" || name == "NetDll_XHttpQueryOption" ||
++         name == "NetDll_XHttpSetOption" || name == "NetDll_XHttpDoWork" ||
++         name == "NetDll_XHttpCrackUrl" || name == "NetDll_XHttpCrackUrlW" ||
++         name == "NetDll_XNetDnsLookup" || name == "NetDll_XNetDnsRelease";
++}
++
++bool DispatchLleXHttpHook(xe::cpu::ppc::PPCContext* ctx,
++                          xe::kernel::KernelState* ks, uint32_t /*ordinal*/,
++                          const std::string& name, const std::string& mod_name,
++                          uint32_t /*real_addr*/) {
++  if (!ctx || !ks || !ks->memory()) return false;
++  auto* mem = ks->memory();
++
++  if (name == "NetDll_XHttpStartup") {
++    static std::atomic<int> scnt{0};
++    if (scnt.fetch_add(1) < 5) {
++      XELOGI("[UCH-XHttp] NetDll_XHttpStartup(mod='{}') -> 1 (Universal Live)",
++             mod_name);
++    }
++    ctx->r[3] = 1u;
++    return true;
++  }
++  if (name == "NetDll_XHttpShutdown") {
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpCrackUrlW") {
++    return HandleCrackUrl<true>(ctx, mem, mod_name);
++  }
++  if (name == "NetDll_XHttpCrackUrl") {
++    return HandleCrackUrl<false>(ctx, mem, mod_name);
++  }
++
++  if (name == "NetDll_XHttpOpen") {
++    const uint32_t ua_ptr = static_cast<uint32_t>(ctx->r[4]);
++    const std::string ua = ReadGuestAnsi(mem, ua_ptr, 128);
++    auto obj = std::make_shared<XHttpHandleObj>();
++    obj->handle = g_next_handle.fetch_add(1);
++    obj->kind = HandleKind::kSession;
++    obj->session_handle = obj->handle;
++    obj->module_name = mod_name;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      g_handles[obj->handle] = obj;
++    }
++    XELOGI("[UCH-XHttp] XHttpOpen(mod='{}', ua='{}') -> {:08X}", mod_name, ua,
++           obj->handle);
++    ctx->r[3] = obj->handle;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpCloseHandle") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h);
++    if (it != g_handles.end()) {
++      if (it->second->kind == HandleKind::kSession) {
++        g_session_queues.erase(h);
++      }
++      g_handles.erase(it);
++      ctx->r[3] = 1u;
++    } else {
++      ctx->r[3] = 1u;
++    }
++    return true;
++  }
++
++  if (name == "NetDll_XHttpConnect") {
++    const uint32_t h_sess = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t host_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint16_t port_arg = static_cast<uint16_t>(ctx->r[6]);
++    const std::string host = ReadGuestAnsi(mem, host_ptr, 192);
++    const HostPolicy policy = ClassifyDestinationHost(host);
++    const uint16_t hub_port = GetConfiguredHubPort();
++
++    if (policy == HostPolicy::kBlockedMicrosoft ||
++        policy == HostPolicy::kBlockedExternal) {
++      const char* cls = (policy == HostPolicy::kBlockedMicrosoft)
++                            ? "blocked_microsoft"
++                            : "blocked_external";
++      XELOGI(
++          "[UCH-NetAudit] BLOCKED {} NetDll_XHttpConnect mod='{}' host='{}' "
++          "port={} (zero external/Microsoft traffic)",
++          cls, mod_name, host, port_arg);
++      ReportNetworkAuditAsync(
++          mod_name, "NetDll_XHttpConnect", host, "/", cls, "blocked",
++          "Conexao externa/Microsoft bloqueada pelo isolamento Universal Live");
++      XThread::SetLastError(kErrNameNotResolved);
++      ctx->r[3] = 0u;
++      return true;
++    }
++
++    auto obj = std::make_shared<XHttpHandleObj>();
++    obj->handle = g_next_handle.fetch_add(1);
++    obj->kind = HandleKind::kConnection;
++    obj->parent_handle = h_sess;
++    obj->session_handle = h_sess;
++    obj->orig_host = host;
++    obj->module_name = mod_name;
++    if (policy == HostPolicy::kAllowedLocalHub) {
++      obj->target_port = (port_arg == 0 || port_arg == 80 || port_arg == 443)
++                             ? hub_port
++                             : port_arg;
++      obj->redirect_prefix = "";
++    } else {
++      obj->target_port = hub_port;
++      obj->redirect_prefix = "/api/v1/universal-live/proxy";
++      ReportNetworkAuditAsync(
++          mod_name, "NetDll_XHttpConnect", host, "/",
++          "redirected_universal_live", "redirected",
++          fmt::format("Host legado '{}' redirecionado para 127.0.0.1:{}", host,
++                      hub_port));
++    }
++
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto sit = g_handles.find(h_sess);
++      if (sit != g_handles.end()) {
++        obj->callback_va = sit->second->callback_va;
++        obj->callback_flags = sit->second->callback_flags;
++        obj->context_value = sit->second->context_value;
++        obj->session_handle = sit->second->session_handle;
++      }
++      g_handles[obj->handle] = obj;
++    }
++    XELOGI("[UCH-XHttp] XHttpConnect(mod='{}', host='{}':{} -> 127.0.0.1:{}) -> {:08X}",
++           mod_name, host, port_arg, obj->target_port, obj->handle);
++    ctx->r[3] = obj->handle;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpSetStatusCallback") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t cb_va = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t flags = static_cast<uint32_t>(ctx->r[6]);
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h);
++    if (it == g_handles.end()) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0xFFFFFFFFu;
++      return true;
++    }
++    const uint32_t prev = it->second->callback_va;
++    it->second->callback_va = cb_va;
++    it->second->callback_flags = flags;
++    XELOGI("[UCH-XHttp] XHttpSetStatusCallback(h={:08X}, cb={:08X}, flags={:08X})",
++           h, cb_va, flags);
++    ctx->r[3] = prev;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpOpenRequest" ||
++      name == "NetDll_XHttpOpenRequestUsingMemory") {
++    const uint32_t h_conn = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t verb_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t obj_ptr = static_cast<uint32_t>(ctx->r[6]);
++    const std::string verb = ReadGuestAnsi(mem, verb_ptr, 16);
++    std::string obj_path = ReadGuestAnsi(mem, obj_ptr, 512);
++    if (obj_path.empty()) obj_path = "/";
++    if (obj_path[0] != '/') obj_path = "/" + obj_path;
++    while (obj_path.size() > 1 && obj_path[0] == '/' && obj_path[1] == '/') {
++      obj_path.erase(0, 1);
++    }
++
++    std::shared_ptr<XHttpHandleObj> parent;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto it = g_handles.find(h_conn);
++      if (it != g_handles.end()) parent = it->second;
++    }
++    if (!parent) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++
++    auto req = std::make_shared<XHttpHandleObj>();
++    req->handle = g_next_handle.fetch_add(1);
++    req->kind = HandleKind::kRequest;
++    req->parent_handle = h_conn;
++    req->session_handle = parent->session_handle;
++    req->callback_va = parent->callback_va;
++    req->callback_flags = parent->callback_flags;
++    req->context_value = parent->context_value;
++    req->orig_host = parent->orig_host;
++    req->target_port = parent->target_port;
++    req->redirect_prefix = parent->redirect_prefix;
++    req->module_name = mod_name;
++    req->verb = verb.empty() ? "GET" : verb;
++    req->object_path =
++        parent->redirect_prefix.empty()
++            ? obj_path
++            : (parent->redirect_prefix + obj_path);
++
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      g_handles[req->handle] = req;
++    }
++    XELOGI("[UCH-XHttp] {}({} {} -> 127.0.0.1:{}{}) -> {:08X}", name, req->verb,
++           obj_path, req->target_port, req->object_path, req->handle);
++    ctx->r[3] = req->handle;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpSendRequest") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t opt_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t opt_len = static_cast<uint32_t>(ctx->r[8]);
++    const uint32_t ctx_val = static_cast<uint32_t>(ctx->r[10]);
++
++    std::shared_ptr<XHttpHandleObj> req;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto it = g_handles.find(h_req);
++      if (it != g_handles.end()) {
++        req = it->second;
++        if (ctx_val != 0) req->context_value = ctx_val;
++        if (opt_ptr && opt_len > 0 && opt_len <= 256 * 1024) {
++          const auto* p = mem->TranslateVirtual<const uint8_t*>(opt_ptr);
++          if (p) {
++            req->request_body.assign(p, p + opt_len);
++          }
++        }
++      }
++    }
++    if (!req) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++
++    // Perform loopback HTTP request asynchronously on a worker thread and queue
++    // XHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE (or REQUEST_ERROR if Hub offline).
++    std::thread([req]() {
++      if (g_shutdown.load()) return;
++      uint32_t status = 0;
++      std::string st_text;
++      std::string ct;
++      std::string raw_hdrs;
++      std::vector<std::pair<std::string, std::string>> hdrs;
++      std::vector<uint8_t> body;
++      bool ok = false;
++#if XE_PLATFORM_WIN32
++      ok = WinHttpLoopbackCall(req->target_port, req->verb, req->object_path,
++                               req->request_body, "", &status, &st_text, &ct,
++                               &raw_hdrs, &hdrs, &body);
++#endif
++      std::lock_guard<std::mutex> lock(g_mu);
++      req->request_done = true;
++      req->request_failed = !ok;
++      req->http_status = status;
++      req->status_text = st_text;
++      req->content_type = ct;
++      req->raw_headers_crlf = raw_hdrs;
++      req->headers = std::move(hdrs);
++      req->response_body = std::move(body);
++      req->read_offset = 0;
++
++      PendingCallback cb;
++      cb.handle = req->handle;
++      cb.callback_va = req->callback_va;
++      if (!cb.callback_va) {
++        auto sit = g_handles.find(req->session_handle);
++        if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
++      }
++      cb.context = req->context_value;
++      if (ok) {
++        cb.status = kXHttpStatusSendRequestComplete;
++        XELOGI("[UCH-XHttp] Completed {} {} -> HTTP {} ({} bytes, ct='{}')",
++               req->verb, req->object_path, status, req->response_body.size(),
++               req->content_type);
++      } else {
++        cb.status = kXHttpStatusRequestError;
++        cb.is_async_error = true;
++        cb.error_api = 5u;  // API_SEND_REQUEST
++        cb.error_code = kErrCannotConnect;
++        XELOGW("[UCH-XHttp] Loopback request {} {} failed (Hub offline?)",
++               req->verb, req->object_path);
++      }
++      QueueCallbackLocked(req->session_handle, cb);
++    }).detach();
++
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpReceiveResponse") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    std::shared_ptr<XHttpHandleObj> req;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto it = g_handles.find(h_req);
++      if (it != g_handles.end()) req = it->second;
++    }
++    if (!req) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    // Wait briefly if worker hasn't finished yet (loopback is ~1-2ms)
++    for (int i = 0; i < 60 && !g_shutdown.load(); ++i) {
++      bool done = false;
++      {
++        std::lock_guard<std::mutex> lock(g_mu);
++        done = req->request_done;
++      }
++      if (done) break;
++      xe::threading::Sleep(std::chrono::milliseconds(10));
++    }
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      PendingCallback cb;
++      cb.handle = req->handle;
++      cb.callback_va = req->callback_va;
++      if (!cb.callback_va) {
++        auto sit = g_handles.find(req->session_handle);
++        if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
++      }
++      cb.context = req->context_value;
++      if (!req->request_failed && req->request_done) {
++        cb.status = kXHttpStatusHeadersAvailable;
++      } else {
++        cb.status = kXHttpStatusRequestError;
++        cb.is_async_error = true;
++        cb.error_api = 1u;  // API_RECEIVE_RESPONSE
++        cb.error_code = kErrCannotConnect;
++      }
++      QueueCallbackLocked(req->session_handle, cb);
++    }
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpQueryHeaders") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t info_level = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t name_ptr = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[8]);
++    const uint32_t idx_ptr = static_cast<uint32_t>(ctx->r[9]);
++
++    if (idx_ptr) {
++      const uint32_t cur_idx =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(idx_ptr));
++      if (cur_idx > 0u) {
++        XThread::SetLastError(kErrHeaderNotFound);
++        ctx->r[3] = 0u;
++        return true;
++      }
++    }
++
++    std::shared_ptr<XHttpHandleObj> req;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto it = g_handles.find(h_req);
++      if (it != g_handles.end()) req = it->second;
++    }
++    if (!req) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++
++    const uint32_t base_lvl = info_level & 0xFFFFu;
++    const bool wants_num = (info_level & kXHttpQueryFlagNumber) != 0u;
++    const bool wants_systime = (info_level & kXHttpQueryFlagSystemTime) != 0u;
++    if (wants_systime) {
++      const uint32_t cap =
++          len_ptr ? xe::load_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr))
++                  : 0u;
++      if (!buf_ptr || cap < 16u) {
++        if (len_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 16u);
++        }
++        XThread::SetLastError(kErrInsufficientBuffer);
++        ctx->r[3] = 0u;
++        return true;
++      }
++      auto* st = mem->TranslateVirtual<uint8_t*>(buf_ptr);
++      xe::store_and_swap<uint16_t>(st + 0, 2026u);  // wYear
++      xe::store_and_swap<uint16_t>(st + 2, 11u);    // wMonth
++      xe::store_and_swap<uint16_t>(st + 4, 5u);     // wDayOfWeek (Fri)
++      xe::store_and_swap<uint16_t>(st + 6, 27u);    // wDay
++      xe::store_and_swap<uint16_t>(st + 8, 0u);     // wHour
++      xe::store_and_swap<uint16_t>(st + 10, 0u);    // wMinute
++      xe::store_and_swap<uint16_t>(st + 12, 0u);    // wSecond
++      xe::store_and_swap<uint16_t>(st + 14, 0u);    // wMilliseconds
++      if (len_ptr) {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 16u);
++      }
++      ctx->r[3] = 1u;
++      return true;
++    }
++    if (wants_num) {
++      uint64_t num_val = 0;
++      if (base_lvl == kXHttpQueryStatusCodeXbox ||
++          base_lvl == kXHttpQueryStatusCodeWin) {
++        num_val = req->http_status;
++      } else if (base_lvl == kXHttpQueryContentLengthXbox ||
++                 base_lvl == kXHttpQueryContentLengthWin) {
++        num_val = static_cast<uint64_t>(req->response_body.size());
++      } else {
++        XThread::SetLastError(kErrHeaderNotFound);
++        ctx->r[3] = 0u;
++        return true;
++      }
++      const uint32_t cap =
++          len_ptr ? xe::load_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr))
++                  : 0u;
++      if (!buf_ptr || cap < 4u) {
++        if (len_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 4u);
++        }
++        XThread::SetLastError(kErrInsufficientBuffer);
++        ctx->r[3] = 0u;
++        return true;
++      }
++      if (cap >= 8u && (base_lvl == kXHttpQueryContentLengthXbox ||
++                        base_lvl == kXHttpQueryContentLengthWin)) {
++        xe::store_and_swap<uint64_t>(mem->TranslateVirtual(buf_ptr), num_val);
++        if (len_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 8u);
++        }
++      } else {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(buf_ptr),
++                                     static_cast<uint32_t>(num_val));
++        if (len_ptr) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 4u);
++        }
++      }
++      static std::atomic<int> qnum_log{0};
++      if (qnum_log.fetch_add(1) < 25) {
++        XELOGI("[UCH-XHttp] QueryHeaders(num lvl={:08X} cap={}) -> {}",
++               info_level, cap, num_val);
++      }
++      ctx->r[3] = 1u;
++      return true;
++    }
++
++    std::string val;
++    bool found = true;
++    switch (base_lvl) {
++      case kXHttpQueryStatusCodeXbox:
++      case kXHttpQueryStatusCodeWin:
++        val = std::to_string(req->http_status);
++        break;
++      case kXHttpQueryStatusText:
++        val = req->status_text;
++        break;
++      case kXHttpQueryContentLengthXbox:
++      case kXHttpQueryContentLengthWin:
++        val = std::to_string(req->response_body.size());
++        break;
++      case kXHttpQueryContentType:
++        val = req->content_type;
++        break;
++      case kXHttpQueryRawHeaders:
++      case kXHttpQueryRawHeadersCrlf:
++        val = req->raw_headers_crlf;
++        break;
++      case kXHttpQueryLastModified:
++        val = "Fri, 27 Nov 2026 00:00:00 GMT";
++        break;
++      case kXHttpQueryExpires:
++      case kXHttpQueryAge:
++        val = "0";
++        break;
++      case kXHttpQueryCacheControl:
++        val = "no-store";
++        break;
++      case kXHttpQueryEtag:
++        val = "\"uch-live-v6\"";
++        break;
++      case kXHttpQueryCustom: {
++        const std::string want = ToLowerAscii(ReadGuestAnsi(mem, name_ptr, 96));
++        found = false;
++        for (const auto& kv : req->headers) {
++          if (kv.first == want) {
++            val = kv.second;
++            found = true;
++            break;
++          }
++        }
++        break;
++      }
++      default:
++        found = false;
++        break;
++    }
++    if (!found) {
++      XThread::SetLastError(kErrHeaderNotFound);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    WriteHeaderStringToGuest(mem, buf_ptr, len_ptr, val, ctx);
++    if (ctx->r[3] == 1u && idx_ptr) {
++      const uint32_t cur_idx =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(idx_ptr));
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(idx_ptr),
++                                   cur_idx + 1u);
++    }
++    return true;
++  }
++
++  if (name == "NetDll_XHttpReadData") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t to_read = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t read_out_ptr = static_cast<uint32_t>(ctx->r[7]);
++
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h_req);
++    if (it == g_handles.end()) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    auto& req = it->second;
++    const size_t avail = req->read_offset < req->response_body.size()
++                             ? (req->response_body.size() - req->read_offset)
++                             : 0u;
++    const uint32_t take =
++        static_cast<uint32_t>(std::min<size_t>(to_read, avail));
++    if (take > 0 && buf_ptr) {
++      std::memcpy(mem->TranslateVirtual(buf_ptr),
++                  req->response_body.data() + req->read_offset, take);
++      req->read_offset += take;
++    }
++    if (read_out_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(read_out_ptr), take);
++    }
++    static std::atomic<int> read_log{0};
++    if (read_log.fetch_add(1) < 25) {
++      XELOGI("[UCH-XHttp] ReadData(h={:08X}, req={}, took={}, off={}/{})",
++             h_req, to_read, take, req->read_offset, req->response_body.size());
++    }
++
++    PendingCallback cb;
++    cb.handle = req->handle;
++    cb.callback_va = req->callback_va;
++    if (!cb.callback_va) {
++      auto sit = g_handles.find(req->session_handle);
++      if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
++    }
++    cb.context = req->context_value;
++    cb.status = kXHttpStatusReadComplete;
++    cb.info_ptr = buf_ptr;
++    cb.info_len = take;
++    QueueCallbackLocked(req->session_handle, cb);
++
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpWriteData") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t to_write = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t written_ptr = static_cast<uint32_t>(ctx->r[7]);
++
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h_req);
++    if (it == g_handles.end()) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    auto& req = it->second;
++    if (buf_ptr && to_write > 0 && req->request_body.size() + to_write <= 512 * 1024) {
++      const auto* src = mem->TranslateVirtual<const uint8_t*>(buf_ptr);
++      if (src) {
++        req->request_body.insert(req->request_body.end(), src, src + to_write);
++      }
++    }
++    if (written_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(written_ptr),
++                                   to_write);
++    }
++    PendingCallback cb;
++    cb.handle = req->handle;
++    cb.callback_va = req->callback_va;
++    if (!cb.callback_va) {
++      auto sit = g_handles.find(req->session_handle);
++      if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
++    }
++    cb.context = req->context_value;
++    cb.status = kXHttpStatusWriteComplete;
++    cb.info_ptr = 0;
++    cb.info_len = to_write;
++    QueueCallbackLocked(req->session_handle, cb);
++
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpQueryOption") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t opt = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t len_ptr = static_cast<uint32_t>(ctx->r[7]);
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h);
++    if (it == g_handles.end()) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++    if (opt == kXHttpOptionContextValue && buf_ptr && len_ptr) {
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(buf_ptr),
++                                   it->second->context_value);
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(len_ptr), 4u);
++    }
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpSetOption") {
++    const uint32_t h = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t opt = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t buf_len = static_cast<uint32_t>(ctx->r[7]);
++    std::lock_guard<std::mutex> lock(g_mu);
++    auto it = g_handles.find(h);
++    if (it != g_handles.end() && opt == kXHttpOptionContextValue && buf_ptr &&
++        buf_len >= 4u) {
++      it->second->context_value =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_ptr));
++    }
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XHttpDoWork") {
++    const uint32_t h_sess = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t num_ms = static_cast<uint32_t>(ctx->r[5]);
++    std::deque<PendingCallback> pending;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto qit = g_session_queues.find(h_sess);
++      if (qit != g_session_queues.end() && !qit->second.empty()) {
++        pending.swap(qit->second);
++      }
++    }
++    if (pending.empty() && num_ms > 0u && !g_shutdown.load()) {
++      xe::threading::Sleep(
++          std::chrono::milliseconds(std::min<uint32_t>(num_ms, 8u)));
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto qit = g_session_queues.find(h_sess);
++      if (qit != g_session_queues.end() && !qit->second.empty()) {
++        pending.swap(qit->second);
++      }
++    }
++    for (const auto& ev : pending) {
++      if (g_shutdown.load()) break;
++      if (!ev.callback_va) continue;
++      {
++        std::lock_guard<std::mutex> lock(g_mu);
++        if (g_handles.find(ev.handle) == g_handles.end()) {
++          continue;
++        }
++      }
++      uint32_t info_ptr = ev.info_ptr;
++      uint32_t info_len = ev.info_len;
++      uint32_t tmp_alloc = 0;
++      if (ev.is_async_error) {
++        // XHTTP_ASYNC_RESULT { DWORD_PTR dwResult; DWORD dwError; }
++        tmp_alloc = mem->SystemHeapAlloc(8u);
++        if (tmp_alloc) {
++          auto* p = mem->TranslateVirtual<uint8_t*>(tmp_alloc);
++          xe::store_and_swap<uint32_t>(p + 0, ev.error_api);
++          xe::store_and_swap<uint32_t>(p + 4, ev.error_code);
++          info_ptr = tmp_alloc;
++          info_len = 8u;
++        }
++      }
++      uint64_t args[5] = {ev.handle, ev.context, ev.status, info_ptr, info_len};
++      ks->processor()->Execute(ctx->thread_state, ev.callback_va, args, 5);
++      if (tmp_alloc) {
++        mem->SystemHeapFree(tmp_alloc);
++      }
++    }
++    ctx->r[3] = 1u;
++    return true;
++  }
++
++  if (name == "NetDll_XNetDnsLookup") {
++    // NetDll_XNetDnsLookup(caller=r3, pszHost=r4, hEvent=r5, ppXNDns=r6)
++    const uint32_t host_ptr = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t event_h = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t ppdns = static_cast<uint32_t>(ctx->r[6]);
++    const std::string host = ReadGuestAnsi(mem, host_ptr, 192);
++    const HostPolicy policy = ClassifyDestinationHost(host);
++
++    const uint32_t dns_guest = mem->SystemHeapAlloc(0x28u);
++    if (dns_guest) {
++      auto* d = mem->TranslateVirtual<uint8_t*>(dns_guest);
++      std::memset(d, 0, 0x28u);
++      if (policy == HostPolicy::kAllowedLocalHub ||
++          policy == HostPolicy::kRedirectedUniversalLive) {
++        // XNDNS: status=0, cina=1, aina[0] = 127.0.0.1 (network byte order)
++        xe::store_and_swap<int32_t>(d + 0, 0);
++        xe::store_and_swap<uint32_t>(d + 4, 1u);
++        d[8] = 127;
++        d[9] = 0;
++        d[10] = 0;
++        d[11] = 1;
++        XELOGI("[UCH-NetAudit] DNS {} mod='{}' host='{}' -> 127.0.0.1",
++               policy == HostPolicy::kAllowedLocalHub ? "LOCAL" : "REDIRECTED",
++               mod_name, host);
++      } else {
++        // Strictly block external/Microsoft DNS lookups!
++        xe::store_and_swap<int32_t>(d + 0, 11001);  // WSAHOST_NOT_FOUND
++        xe::store_and_swap<uint32_t>(d + 4, 0u);
++        const char* cls = (policy == HostPolicy::kBlockedMicrosoft)
++                              ? "blocked_microsoft"
++                              : "blocked_external";
++        XELOGI("[UCH-NetAudit] BLOCKED {} DNS lookup mod='{}' host='{}'", cls,
++               mod_name, host);
++        ReportNetworkAuditAsync(
++            mod_name, "NetDll_XNetDnsLookup", host, "", cls, "blocked",
++            "Consulta DNS para servidor Microsoft/externo bloqueada");
++      }
++      if (ppdns) {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ppdns), dns_guest);
++      }
++    }
++    if (event_h) {
++      if (auto ev = ks->object_table()->LookupObject<XEvent>(event_h)) {
++        ev->Set(0, false);
++      }
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  if (name == "NetDll_XNetDnsRelease") {
++    const uint32_t dns_ptr = static_cast<uint32_t>(ctx->r[4]);
++    if (dns_ptr) {
++      mem->SystemHeapFree(dns_ptr);
++    }
++    ctx->r[3] = 0u;
++    return true;
++  }
++
++  return false;
++}
++
++void Shutdown() {
++  g_shutdown.store(true);
++  std::lock_guard<std::mutex> lock(g_mu);
++  g_session_queues.clear();
++  g_handles.clear();
++}
++
++}  // namespace uch_xhttp
++}  // namespace kernel
++}  // namespace xe
+diff --git a/src/xenia/kernel/uch_xhttp_bridge.h b/src/xenia/kernel/uch_xhttp_bridge.h
+new file mode 100644
+index 0000000..31c323c
+--- /dev/null
++++ b/src/xenia/kernel/uch_xhttp_bridge.h
+@@ -0,0 +1,65 @@
++/**
++ ******************************************************************************
++ * Universal Console Hub — Universal Live XHttp Local Redirector & Isolation
++ ******************************************************************************
++ * Implements Xbox 360 LLE NetDll_XHttp* (ordinals 0xC9..0xD8) and DNS isolation
++ * for Retail Metro 17559 Dashboard (`dash.xex`), Xbox Guide (`hud.xex`), and
++ * Xbox 360 titles.
++ *
++ * Strict 3-way destination policy:
++ *   1. Loopback Hub (`127.0.0.1` / `localhost`) -> allowed directly to Hub port
++ *   2. Legacy EPIX / Dashboard / Catalog hosts  -> redirected to Universal Live
++ *      (`http://127.0.0.1:<hub_port>/api/v1/universal-live/proxy/...`)
++ *   3. Official Microsoft auth / telemetry / billing / external hosts ->
++ *      STRICTLY BLOCKED (zero packets leave PC) and audited to Hub SQLite.
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_UCH_XHTTP_BRIDGE_H_
++#define XENIA_KERNEL_UCH_XHTTP_BRIDGE_H_
++
++#include <cstdint>
++#include <string>
++
++#include "xenia/cpu/ppc/ppc_context.h"
++
++namespace xe {
++namespace kernel {
++class KernelState;
++}  // namespace kernel
++}  // namespace xe
++
++namespace xe {
++namespace kernel {
++namespace uch_xhttp {
++
++// Returns true if the given xam.xex export name is managed by uch_xhttp_bridge.
++bool IsXHttpOrDnsExport(const std::string& name);
++
++// Dispatches an intercepted LLE NetDll_XHttp* or NetDll_XNetDnsLookup/Release
++// call from dash.xex, hud.xex, or an Xbox 360 title. Returns true if handled.
++bool DispatchLleXHttpHook(xe::cpu::ppc::PPCContext* ctx,
++                          xe::kernel::KernelState* ks, uint32_t ordinal,
++                          const std::string& name, const std::string& mod_name,
++                          uint32_t real_addr);
++
++// Reports a structured network isolation audit event to Hub asynchronously.
++void ReportNetworkAuditAsync(const std::string& module_name,
++                             const std::string& api_name,
++                             const std::string& dest_host,
++                             const std::string& dest_path,
++                             const std::string& classification,
++                             const std::string& outcome,
++                             const std::string& detail);
++
++// Extracts the numeric loopback port from cvars::uch_live_api_url (default 36090).
++uint16_t GetConfiguredHubPort();
++
++// Cleanly tears down all XHttp handles and pending callbacks on emulator shutdown.
++void Shutdown();
++
++}  // namespace uch_xhttp
++}  // namespace kernel
++}  // namespace xe
++
++#endif  // XENIA_KERNEL_UCH_XHTTP_BRIDGE_H_
 diff --git a/src/xenia/kernel/uch_xnet_lan.cc b/src/xenia/kernel/uch_xnet_lan.cc
 new file mode 100644
 index 0000000..adc0fa7
@@ -7060,8 +9388,46 @@ index c489a6f..31e4c24 100644
    if (!achievement) {
      // Something went really wrong!
      return;
+diff --git a/src/xenia/kernel/xam/apps/xgi_app.cc b/src/xenia/kernel/xam/apps/xgi_app.cc
+index d6c86d5..1def7a6 100644
+--- a/src/xenia/kernel/xam/apps/xgi_app.cc
++++ b/src/xenia/kernel/xam/apps/xgi_app.cc
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include "xenia/kernel/xam/apps/xgi_app.h"
++#include "xenia/kernel/kernel_flags.h"
++#include "xenia/kernel/uch_live_bridge.h"
++#include "xenia/kernel/uch_xnet_lan.h"
+ #include "xenia/kernel/xsession.h"
+ 
+ #include "xenia/base/logging.h"
+@@ -223,6 +226,23 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       // session creation.
+ 
+       if (IsXboxLiveSession(static_cast<SessionFlags>(flags))) {
++        if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames()) {
++          if (session_info_ptr && cvars::uch_xnet_lan_enabled) {
++            // XSESSION_INFO: XNKID (8B) + XNADDR (36B) + XNKEY (16B) = 60 bytes
++            kernel::uch_xnet::HleXNetCreateKey(session_info_ptr,
++                                               session_info_ptr + 44u,
++                                               kernel_state_);
++            kernel::uch_xnet::HleXNetGetTitleXnAddr(session_info_ptr + 8u,
++                                                    kernel_state_);
++          }
++          if (nonce_ptr) {
++            xe::store_and_swap<uint64_t>(memory_->TranslateVirtual(nonce_ptr),
++                                         0x55434836304C414Eull);
++          }
++          XELOGI("[UCH-Live] XSessionCreate(flags={:08X}) granted via Universal Live",
++                 flags);
++          return X_E_SUCCESS;
++        }
+         return 0x80155209;  // X_ONLINE_E_SESSION_NOT_LOGGED_ON
+       }
+ 
 diff --git a/src/xenia/kernel/xam/apps/xlivebase_app.cc b/src/xenia/kernel/xam/apps/xlivebase_app.cc
-index a457266..badfa6f 100644
+index a457266..649f830 100644
 --- a/src/xenia/kernel/xam/apps/xlivebase_app.cc
 +++ b/src/xenia/kernel/xam/apps/xlivebase_app.cc
 @@ -10,6 +10,8 @@
@@ -7104,21 +9470,43 @@ index a457266..badfa6f 100644
        XELOGD("XLiveBaseGetNatType({:08X})", buffer_ptr);
        return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
      }
+@@ -67,6 +75,19 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
+       // Occurs if title calls XOnlineGetServiceInfo, expects dwServiceId
+       // and pServiceInfo. pServiceInfo should contain pointer to
+       // XONLINE_SERVICE_INFO structure.
++      if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames() &&
++          buffer && buffer_length >= 8) {
++        // Return loopback 127.0.0.1 service descriptor (zero Microsoft servers)
++        std::memset(buffer, 0, buffer_length);
++        if (buffer_length >= 16) {
++          buffer[4] = 127;
++          buffer[5] = 0;
++          buffer[6] = 0;
++          buffer[7] = 1;
++          xe::store_and_swap<uint16_t>(buffer + 8, 36090u);
++        }
++        return X_E_SUCCESS;
++      }
+       XELOGD("XLiveBaseOnlineGetServiceInfo({:08X}, {:08X})", buffer_ptr,
+              buffer_length);
+       return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
 diff --git a/src/xenia/kernel/xam/xam_net.cc b/src/xenia/kernel/xam/xam_net.cc
-index 8174383..1ca7504 100644
+index 8174383..9ddfde0 100644
 --- a/src/xenia/kernel/xam/xam_net.cc
 +++ b/src/xenia/kernel/xam/xam_net.cc
-@@ -8,7 +8,9 @@
+@@ -8,7 +8,11 @@
   */
  
  #include "xenia/base/logging.h"
 +#include "xenia/kernel/kernel_flags.h"
  #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/uch_live_bridge.h"
++#include "xenia/kernel/uch_xhttp_bridge.h"
 +#include "xenia/kernel/uch_xnet_lan.h"
  #include "xenia/kernel/util/shim_utils.h"
  #include "xenia/kernel/xam/xam_module.h"
  #include "xenia/kernel/xam/xam_private.h"
-@@ -185,18 +187,9 @@ dword_result_t NetDll_XNetStartup_entry(dword_t caller,
+@@ -185,18 +189,9 @@ dword_result_t NetDll_XNetStartup_entry(dword_t caller,
      assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
      std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
    }
@@ -7139,7 +9527,7 @@ index 8174383..1ca7504 100644
    return 0;
  }
  DECLARE_XAM_EXPORT1(NetDll_XNetStartup, kNetworking, kImplemented);
-@@ -213,13 +206,9 @@ dword_result_t NetDll_XNetStartupEx_entry(dword_t caller,
+@@ -213,23 +208,27 @@ dword_result_t NetDll_XNetStartupEx_entry(dword_t caller,
  DECLARE_XAM_EXPORT1(NetDll_XNetStartupEx, kNetworking, kImplemented);
  
  dword_result_t NetDll_XNetCleanup_entry(dword_t caller, lpvoid_t params) {
@@ -7156,7 +9544,28 @@ index 8174383..1ca7504 100644
    return 0;
  }
  DECLARE_XAM_EXPORT1(NetDll_XNetCleanup, kNetworking, kImplemented);
-@@ -333,24 +322,64 @@ dword_result_t NetDll_WSAGetLastError_entry() {
+ 
+ dword_result_t XNetLogonGetMachineID_entry(lpqword_t machine_id_ptr) {
+-  // See Netplay
+-  *machine_id_ptr = 0;
++  if (cvars::uch_live_enabled && kernel::uch::IsOnlineForGames()) {
++    const uint64_t mid = kernel::uch::GetActiveMachineId();
++    if (machine_id_ptr && mid != 0) {
++      *machine_id_ptr = mid;
++      return X_ERROR_SUCCESS;
++    }
++  }
++  if (machine_id_ptr) {
++    *machine_id_ptr = 0;
++  }
+   return 0x80151802;  // X_ERROR_LOGON_NOT_LOGGED_ON;
+ }
+-DECLARE_XAM_EXPORT1(XNetLogonGetMachineID, kNetworking, kStub);
++DECLARE_XAM_EXPORT1(XNetLogonGetMachineID, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XNetGetOpt_entry(dword_t one, dword_t option_id,
+                                        lpvoid_t buffer_ptr,
+@@ -333,24 +332,64 @@ dword_result_t NetDll_WSAGetLastError_entry() {
  DECLARE_XAM_EXPORT1(NetDll_WSAGetLastError, kNetworking, kImplemented);
  
  dword_result_t NetDll_WSARecvFrom_entry(
@@ -7235,7 +9644,7 @@ index 8174383..1ca7504 100644
  
  // If the socket is a VDP socket, buffer 0 is the game data length, and buffer 1
  // is the unencrypted game data.
-@@ -489,35 +518,22 @@ struct XnAddrStatus {
+@@ -489,35 +528,22 @@ struct XnAddrStatus {
  
  dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
                                                 pointer_t<XNADDR> addr_ptr) {
@@ -7276,7 +9685,7 @@ index 8174383..1ca7504 100644
    return XnAddrStatus::XNET_GET_XNADDR_NONE;
  }
  DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
-@@ -525,43 +541,105 @@ DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
+@@ -525,43 +551,105 @@ DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
  dword_result_t NetDll_XNetXnAddrToMachineId_entry(dword_t caller,
                                                    pointer_t<XNADDR> addr_ptr,
                                                    lpdword_t id_ptr) {
@@ -7315,14 +9724,10 @@ index 8174383..1ca7504 100644
 +                                           in_addr.guest_address(),
 +                                           kernel_state());
 +  }
-   return 1;
- }
--DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kStub);
++  return 1;
++}
 +DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kImplemented);
- 
--// Does the reverse of the above.
--// FIXME: Arguments may not be correct.
--dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, lpvoid_t in_addr,
++
 +dword_result_t NetDll_XNetServerToInAddr_entry(dword_t caller, dword_t in_addr,
 +                                               dword_t service_id,
 +                                               lpvoid_t out_in_addr) {
@@ -7330,10 +9735,14 @@ index 8174383..1ca7504 100644
 +    return uch_xnet::HleXNetServerToInAddr(
 +        in_addr, service_id, out_in_addr.guest_address(), kernel_state());
 +  }
-+  return 1;
-+}
+   return 1;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kStub);
 +DECLARE_XAM_EXPORT1(NetDll_XNetServerToInAddr, kNetworking, kImplemented);
-+
+ 
+-// Does the reverse of the above.
+-// FIXME: Arguments may not be correct.
+-dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, lpvoid_t in_addr,
 +dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
                                                 pointer_t<XNADDR> xn_addr,
                                                 lpvoid_t xid) {
@@ -7396,7 +9805,7 @@ index 8174383..1ca7504 100644
  
  // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
  struct XEthernetStatus {
-@@ -573,9 +651,13 @@ struct XEthernetStatus {
+@@ -573,18 +661,35 @@ struct XEthernetStatus {
  };
  
  dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
@@ -7411,7 +9820,31 @@ index 8174383..1ca7504 100644
  
  dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
                                            dword_t event_handle,
-@@ -632,17 +714,40 @@ dword_result_t NetDll_XNetQosRelease_entry(dword_t caller,
+                                           lpdword_t pdns) {
+-  // TODO(gibbed): actually implement this
+   if (pdns) {
+     auto dns_guest = kernel_memory()->SystemHeapAlloc(sizeof(XNDNS));
+     auto dns = kernel_memory()->TranslateVirtual<XNDNS*>(dns_guest);
+-    dns->status = 1;  // non-zero = error
++    std::memset(dns, 0, sizeof(XNDNS));
++    const std::string h = host ? host.value() : "";
++    if (cvars::uch_live_enabled &&
++        (h == "127.0.0.1" || h == "localhost" || h == "::1")) {
++      dns->status = 0;
++      dns->cina = 1;
++      dns->aina[0].s_addr = htonl(INADDR_LOOPBACK);
++    } else {
++      dns->status = 11001;  // WSAHOST_NOT_FOUND (isolated from Microsoft/external)
++      if (cvars::uch_live_enabled && !h.empty()) {
++        kernel::uch_xhttp::ReportNetworkAuditAsync(
++            "hle_title", "NetDll_XNetDnsLookup", h, "", "blocked_microsoft",
++            "blocked", "Consulta DNS externa bloqueada no HLE xam_net");
++      }
++    }
+     *pdns = dns_guest;
+   }
+   if (event_handle) {
+@@ -632,17 +737,40 @@ dword_result_t NetDll_XNetQosRelease_entry(dword_t caller,
    if (!qos) {
      return X_STATUS_INVALID_PARAMETER;
    }
@@ -7431,8 +9864,9 @@ index 8174383..1ca7504 100644
 +    return uch_xnet::HleXNetQosListen(id.guest_address(), data.guest_address(),
 +                                      data_size, r7, flags, kernel_state());
 +  }
-+  return X_ERROR_FUNCTION_FAILED;
-+}
+   return X_ERROR_FUNCTION_FAILED;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kStub);
 +DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kImplemented);
 +
 +dword_result_t NetDll_XNetQosLookup_entry(
@@ -7447,14 +9881,13 @@ index 8174383..1ca7504 100644
 +        adw_service_id.guest_address(), bits_per_sec, flags, event_handle,
 +        pp_qos.guest_address(), kernel_state());
 +  }
-   return X_ERROR_FUNCTION_FAILED;
- }
--DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kStub);
++  return X_ERROR_FUNCTION_FAILED;
++}
 +DECLARE_XAM_EXPORT1(NetDll_XNetQosLookup, kNetworking, kImplemented);
  
  dword_result_t NetDll_inet_addr_entry(lpstring_t addr_ptr) {
    if (!addr_ptr) {
-@@ -1123,23 +1228,37 @@ DECLARE_XAM_EXPORT1(NetDll_getsockname, kNetworking, kImplemented);
+@@ -1123,23 +1251,37 @@ DECLARE_XAM_EXPORT1(NetDll_getsockname, kNetworking, kImplemented);
  
  dword_result_t NetDll_XNetCreateKey_entry(dword_t caller, lpdword_t key_id,
                                            lpdword_t exchange_key) {

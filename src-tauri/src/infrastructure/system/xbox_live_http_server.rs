@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use crate::domain::xbox_connected::{
 use crate::domain::xbox_lan::{
     derive_independent_online_xuid, derive_system_link_identity, LanInstallationIdentity,
     LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord,
-    LanSessionRecord, LanTrustStatus, SystemLinkTelemetryReport, XboxLanNetworkOverviewDto,
-    XboxLiveConnectionState,
+    LanSessionRecord, LanTrustStatus, NetworkIsolationAuditEvent, SystemLinkTelemetryReport,
+    XboxLanNetworkOverviewDto, XboxLiveConnectionState,
 };
 use crate::domain::xbox_live::{
     validate_xbox_title_id, XboxAchievementOrigin, XboxLiveProfile, XboxMessageType,
@@ -29,6 +29,10 @@ use crate::infrastructure::db::xbox_connected_repo::{
 use crate::infrastructure::db::xbox_lan_repo::XboxLanRepository;
 use crate::infrastructure::db::xbox_live_repo::{
     CreateXboxSessionInput, SendXboxMessageInput, UpsertXboxAchievementInput, XboxLiveRepository,
+};
+use crate::infrastructure::system::universal_live_epix::{
+    build_dashhome_manifest_xml, build_lan_submanifest_xml, build_marketplace_submanifest_xml,
+    render_dynamic_tile_png, UniversalLiveDashboardSnapshot,
 };
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
@@ -141,6 +145,8 @@ pub trait XboxLanBridge: Send + Sync {
 struct ServerInner {
     addr: SocketAddr,
     running: AtomicBool,
+    external_blocked_count: AtomicUsize,
+    redirected_requests_count: AtomicUsize,
     shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -191,6 +197,8 @@ impl XboxLiveHttpServer {
         let inner = Arc::new(ServerInner {
             addr,
             running: AtomicBool::new(true),
+            external_blocked_count: AtomicUsize::new(0),
+            redirected_requests_count: AtomicUsize::new(0),
             shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
         });
 
@@ -285,11 +293,12 @@ async fn run_accept_loop(
                 match accept_res {
                     Ok((stream, _peer)) => {
                         let db_conn = db.clone();
-                        let port = inner.addr.port();
+                        let inner_conn = Arc::clone(&inner);
                         let dl_cb = console_downloader.clone();
                         let lan_cb = lan_bridge.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, db_conn, port, dl_cb, lan_cb).await;
+                            let _ =
+                                handle_connection(stream, db_conn, inner_conn, dl_cb, lan_cb).await;
                         });
                     }
                     Err(_) => {
@@ -358,6 +367,28 @@ impl HttpResponse {
 
     fn error(status: u16, reason: &'static str, msg: &str) -> Self {
         Self::json(status, reason, &serde_json::json!({ "error": msg }))
+    }
+
+    fn xml(body: String, head_only: bool) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "text/xml; charset=utf-8",
+            extra_headers: vec![("X-Universal-Live-Epix".to_string(), "1".to_string())],
+            body: body.into_bytes(),
+            head_only,
+        }
+    }
+
+    fn png(bytes: Vec<u8>, head_only: bool) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "image/png",
+            extra_headers: vec![("X-Universal-Live-Asset".to_string(), "1".to_string())],
+            body: bytes,
+            head_only,
+        }
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -464,10 +495,11 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 async fn handle_connection(
     mut stream: TcpStream,
     db: DatabaseManager,
-    port: u16,
+    inner: Arc<ServerInner>,
     console_downloader: Option<ConsoleMarketplaceDownloadFn>,
     lan_bridge: Option<Arc<dyn XboxLanBridge>>,
 ) -> Result<(), std::io::Error> {
+    let port = inner.addr.port();
     let started = Instant::now();
     let Some(req) = read_http_request(&mut stream).await else {
         return Ok(());
@@ -475,18 +507,20 @@ async fn handle_connection(
 
     let method = req.method.clone();
     let path = req.path.clone();
-    let from_console =
-        req.path.starts_with("/api/v1/console/") || req.header("x-uch-console-bridge").is_some();
+    let from_console = req.path.starts_with("/api/v1/console/")
+        || req.path.starts_with("/api/v1/universal-live/")
+        || req.header("x-uch-console-bridge").is_some();
     let caller_header = req
         .header("x-uch-console-bridge")
         .unwrap_or("xenia-console")
         .to_string();
     let db_for_dispatch = db.clone();
+    let inner_for_dispatch = Arc::clone(&inner);
     let resp = tokio::task::spawn_blocking(move || {
         dispatch_request(
             &req,
             &db_for_dispatch,
-            port,
+            &inner_for_dispatch,
             console_downloader.as_ref(),
             lan_bridge.as_deref(),
         )
@@ -563,9 +597,12 @@ fn build_connection_state(
     connected_repo: &XboxConnectedRepository,
     lan_repo: &XboxLanRepository,
     lan_bridge: Option<&dyn XboxLanBridge>,
+    server: &ServerInner,
     console_auth_verified: bool,
     xuid_opt: Option<&str>,
 ) -> XboxLiveConnectionState {
+    let external_services_blocked_count = server.external_blocked_count.load(Ordering::Relaxed);
+    let redirected_requests_count = server.redirected_requests_count.load(Ordering::Relaxed);
     let profile = resolve_console_profile(live_repo, xuid_opt);
     let lan_identity = lan_repo.get_or_init_identity().ok();
     let lan_peers = lan_repo.list_peers().unwrap_or_default();
@@ -619,6 +656,10 @@ fn build_connection_state(
             hub_available: true,
             is_offline: true,
             is_connected_to_universal_live: false,
+            connection_phase: "none_selected".to_string(),
+            dashboard_manifest_ready: true,
+            external_services_blocked_count,
+            redirected_requests_count,
             virtual_gold_active: false,
             presence_state: "offline".to_string(),
             activity_text: String::new(),
@@ -725,6 +766,15 @@ fn build_connection_state(
         "local_only".to_string()
     };
     let online_xuid = derive_independent_online_xuid(&profile.xuid);
+    let connection_phase = if explicitly_offline {
+        "disconnected".to_string()
+    } else if !console_auth_verified {
+        "profile_selected".to_string()
+    } else if !virtual_gold_active || !lan_connected {
+        "partially_available".to_string()
+    } else {
+        "connected".to_string()
+    };
 
     XboxLiveConnectionState {
         profile_selected: true,
@@ -737,6 +787,10 @@ fn build_connection_state(
         hub_available: true,
         is_offline: explicitly_offline,
         is_connected_to_universal_live,
+        connection_phase,
+        dashboard_manifest_ready: is_connected_to_universal_live,
+        external_services_blocked_count,
+        redirected_requests_count,
         virtual_gold_active,
         presence_state: presence_str,
         activity_text: profile.presence_activity_text,
@@ -799,18 +853,177 @@ fn verify_console_auth(
     }
 }
 
+fn build_dashboard_snapshot(
+    live_repo: &XboxLiveRepository,
+    connected_repo: &XboxConnectedRepository,
+    lan_repo: &XboxLanRepository,
+    server: &ServerInner,
+    console_auth_verified: bool,
+    xuid_opt: Option<&str>,
+) -> UniversalLiveDashboardSnapshot {
+    let profile = resolve_console_profile(live_repo, xuid_opt);
+    let lan_identity = lan_repo.get_or_init_identity().ok();
+    let lan_peers = lan_repo.list_peers().unwrap_or_default();
+    let lan_peers_paired = lan_peers
+        .iter()
+        .filter(|p| p.trust_status == LanTrustStatus::Paired)
+        .count();
+    let lan_peers_online = lan_peers.iter().filter(|p| p.is_online).count();
+    let open_sessions = live_repo
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.status.as_str() != "closed")
+        .count()
+        + lan_repo
+            .list_lan_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.status != "closed")
+            .count();
+
+    let (
+        gamertag,
+        xuid,
+        online_xuid,
+        gamerscore,
+        is_gold,
+        presence_state,
+        friends_online,
+        friends_total,
+        pending_requests,
+        unread_messages,
+        achievements_unlocked,
+        recent_titles_count,
+        online_friend_names,
+        profile_id_opt,
+    ) = if let Some(p) = profile {
+        let friends = live_repo.list_friends(&p.id).unwrap_or_default();
+        let online_names: Vec<String> = friends
+            .iter()
+            .filter(|f| f.presence_state.as_str() != "offline")
+            .map(|f| f.friend_gamertag.clone())
+            .collect();
+        let reqs = connected_repo
+            .list_friend_requests(&p.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status == "pending" && r.recipient_profile_id == p.id)
+            .count()
+            + lan_repo
+                .list_remote_friend_requests(&p.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.status == "pending" && r.direction == "incoming")
+                .count();
+        let unread = live_repo
+            .list_messages(&p.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !m.is_read && m.recipient_profile_id == p.id)
+            .count()
+            + lan_repo
+                .list_remote_messages(&p.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.is_read && m.direction == "incoming")
+                .count();
+        let recent_titles = live_repo
+            .list_profile_titles(&p.id)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let online_x = derive_independent_online_xuid(&p.xuid);
+        let is_g = p.subscription_state.enables_social_features();
+        (
+            p.gamertag,
+            p.xuid,
+            online_x,
+            p.gamerscore,
+            is_g,
+            p.presence_state.as_str().to_string(),
+            online_names.len(),
+            friends.len(),
+            reqs,
+            unread,
+            p.achievements_unlocked_count,
+            recent_titles,
+            online_names,
+            Some(p.id),
+        )
+    } else {
+        (
+            "Universal Live".to_string(),
+            String::new(),
+            String::new(),
+            0,
+            false,
+            "online".to_string(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+            None,
+        )
+    };
+
+    let catalog = connected_repo
+        .list_marketplace_items(profile_id_opt.as_deref(), None, None)
+        .unwrap_or_default();
+    let featured_catalog_titles: Vec<String> =
+        catalog.iter().take(4).map(|it| it.title.clone()).collect();
+
+    UniversalLiveDashboardSnapshot {
+        hub_port: server.addr.port(),
+        gamertag,
+        xuid,
+        online_xuid,
+        gamerscore,
+        is_gold,
+        auth_verified: console_auth_verified,
+        presence_state,
+        friends_online,
+        friends_total,
+        pending_requests,
+        unread_messages,
+        open_sessions,
+        lan_peers_paired,
+        lan_peers_online,
+        lan_pairing_code: lan_identity
+            .as_ref()
+            .map(|i| i.pairing_code.clone())
+            .unwrap_or_else(|| "------".to_string()),
+        lan_system_link_port: lan_identity
+            .as_ref()
+            .map(|i| i.system_link_port)
+            .unwrap_or(3074),
+        marketplace_items_count: catalog.len(),
+        achievements_unlocked,
+        recent_titles_count,
+        external_blocked_count: server.external_blocked_count.load(Ordering::Relaxed),
+        redirected_count: server.redirected_requests_count.load(Ordering::Relaxed),
+        featured_catalog_titles,
+        online_friend_names,
+    }
+}
+
 fn dispatch_request(
     req: &ParsedRequest,
     db: &DatabaseManager,
-    port: u16,
+    server: &ServerInner,
     console_downloader: Option<&ConsoleMarketplaceDownloadFn>,
     lan_bridge: Option<&dyn XboxLanBridge>,
 ) -> HttpResponse {
+    let port = server.addr.port();
     let live_repo = XboxLiveRepository::new(db.clone());
     let connected_repo = XboxConnectedRepository::new(db.clone());
     let lan_repo = XboxLanRepository::new(db.clone());
 
-    let console_auth_verified = if req.path.starts_with("/api/v1/console/") {
+    let console_auth_verified = if req.path.starts_with("/api/v1/console/")
+        || req.path.starts_with("/api/v1/universal-live/")
+    {
         match verify_console_auth(req, &connected_repo) {
             Ok(verified) => verified,
             Err(resp) => return resp,
@@ -831,6 +1044,7 @@ fn dispatch_request(
                 &connected_repo,
                 &lan_repo,
                 lan_bridge,
+                server,
                 console_auth_verified,
                 xuid_q.as_deref(),
             );
@@ -844,6 +1058,7 @@ fn dispatch_request(
                 &connected_repo,
                 &lan_repo,
                 lan_bridge,
+                server,
                 console_auth_verified,
                 xuid_q.as_deref(),
             );
@@ -2778,7 +2993,7 @@ fn dispatch_request(
                 notifications.push(serde_json::json!({
                     "id": format!("dl:{}:{}", dl.id, dl.status.as_str()),
                     "category": "download",
-                    "notifyType": 12,
+                    "notifyType": 3,
                     "text": format!("Download concluido: {}", dl.title),
                 }));
             }
@@ -2797,7 +3012,7 @@ fn dispatch_request(
                 notifications.push(serde_json::json!({
                     "id": format!("upd:{}:{}", upd.slug, upd.version),
                     "category": "update",
-                    "notifyType": 12,
+                    "notifyType": 3,
                     "text": format!("Atualizacao disponivel: {} v{}", upd.title, upd.version),
                 }));
             }
@@ -2805,6 +3020,157 @@ fn dispatch_request(
             HttpResponse::ok_json(&serde_json::json!({
                 "xuid": profile.xuid,
                 "notifications": notifications,
+            }))
+        }
+
+        ("GET", "/api/v1/console/party") => {
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            let lan_sessions: Vec<_> = lan_repo
+                .list_lan_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.status != "closed")
+                .collect();
+            let local_sessions: Vec<_> = live_repo
+                .list_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.status.as_str() != "closed")
+                .collect();
+            let mut members = Vec::<serde_json::Value>::new();
+            let mut active_session_id: Option<String> = None;
+            let mut active_game_title = String::new();
+            if let Some(s) = lan_sessions.first() {
+                active_session_id = Some(s.id.clone());
+                active_game_title = s.game_title.clone();
+                for p in &s.participants {
+                    members.push(serde_json::json!({
+                        "xuid": p.xuid,
+                        "onlineXuid": derive_independent_online_xuid(&p.xuid),
+                        "gamertag": p.gamertag,
+                        "installationId": p.installation_id,
+                        "isLocal": profile.as_ref().is_some_and(|lp| lp.xuid.eq_ignore_ascii_case(&p.xuid)),
+                    }));
+                }
+            } else if let Some(s) = local_sessions.first() {
+                active_session_id = Some(s.id.clone());
+                active_game_title = s.game_title.clone();
+                for gt in &s.participants {
+                    members.push(serde_json::json!({
+                        "xuid": profile.as_ref().map(|p| p.xuid.clone()).unwrap_or_default(),
+                        "onlineXuid": profile.as_ref().map(|p| derive_independent_online_xuid(&p.xuid)).unwrap_or_default(),
+                        "gamertag": gt,
+                        "isLocal": true,
+                    }));
+                }
+            }
+            HttpResponse::ok_json(&serde_json::json!({
+                "inParty": !members.is_empty(),
+                "sessionId": active_session_id,
+                "gameTitle": active_game_title,
+                "memberCount": members.len(),
+                "members": members,
+                "voiceChatSupported": false,
+                "voiceChatStatus": "unavailable_in_xenia",
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("GET", "/api/v1/console/presence/friends") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::ok_json(&serde_json::json!({ "friends": [] }));
+            };
+            let friends = live_repo.list_friends(&profile.id).unwrap_or_default();
+            let entries: Vec<serde_json::Value> = friends
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "xuid": f.friend_xuid,
+                        "onlineXuid": derive_independent_online_xuid(&f.friend_xuid),
+                        "gamertag": f.friend_gamertag,
+                        "gamerscore": f.gamerscore,
+                        "presenceState": f.presence_state,
+                        "isOnline": f.presence_state.as_str() != "offline",
+                        "currentActivity": f.current_activity,
+                    })
+                })
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "xuid": profile.xuid,
+                "onlineXuid": derive_independent_online_xuid(&profile.xuid),
+                "friends": entries,
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("POST", "/api/v1/console/network-audit") => {
+            let Ok(event) = serde_json::from_slice::<NetworkIsolationAuditEvent>(&req.body) else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "JSON inválido para auditoria de isolamento de rede",
+                );
+            };
+            let cls = if event.classification.trim().is_empty() {
+                "blocked_microsoft"
+            } else {
+                event.classification.trim()
+            };
+            if cls.starts_with("blocked") {
+                server
+                    .external_blocked_count
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if cls.starts_with("redirected") {
+                server
+                    .redirected_requests_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let detail = format!(
+                "[{}] mod={} api={} host='{}' path='{}' -> {} ({})",
+                cls,
+                event.module,
+                event.api,
+                event.destination_host,
+                event.destination_path,
+                event.outcome,
+                event.detail
+            );
+            let _ = connected_repo.record_network_log(
+                NetworkLayerKind::XeniaProcess,
+                "ISOLATION",
+                &format!("{} {}", event.api, event.destination_host),
+                Some(if cls.starts_with("blocked") { 403 } else { 200 }),
+                Some(0),
+                cls,
+                &detail,
+            );
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "recorded": true,
+                "classification": cls,
+                "externalServicesBlockedCount": server.external_blocked_count.load(Ordering::Relaxed),
+                "redirectedRequestsCount": server.redirected_requests_count.load(Ordering::Relaxed),
+                "officialMicrosoftContacted": false,
+            }))
+        }
+
+        ("GET", "/api/v1/console/network-audit") => {
+            let logs = connected_repo.list_network_logs(60).unwrap_or_default();
+            let audit_logs: Vec<_> = logs
+                .into_iter()
+                .filter(|l| {
+                    l.method == "ISOLATION"
+                        || l.endpoint.starts_with("/api/v1/universal-live/")
+                        || l.endpoint == "/api/v1/console/xhttp-log"
+                })
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "officialMicrosoftLive": false,
+                "externalServicesBlockedCount": server.external_blocked_count.load(Ordering::Relaxed),
+                "redirectedRequestsCount": server.redirected_requests_count.load(Ordering::Relaxed),
+                "events": audit_logs,
             }))
         }
 
@@ -2818,12 +3184,28 @@ fn dispatch_request(
                 .as_ref()
                 .and_then(|v| v.get("path").and_then(|s| s.as_str()))
                 .unwrap_or("/");
+            server
+                .external_blocked_count
+                .fetch_add(1, Ordering::Relaxed);
+            let detail = format!(
+                "[blocked_microsoft] api=NetDll_XHttpConnect host='{host}' path='{url_path}' -> bloqueado localmente (zero trafego Microsoft)"
+            );
+            let _ = connected_repo.record_network_log(
+                NetworkLayerKind::XeniaProcess,
+                "ISOLATION",
+                &format!("NetDll_XHttpConnect {host}"),
+                Some(403),
+                Some(0),
+                "blocked_microsoft",
+                &detail,
+            );
             HttpResponse::ok_json(&serde_json::json!({
                 "ok": true,
                 "interceptedHost": host,
                 "interceptedPath": url_path,
                 "redirectedToLocalHub": true,
                 "officialMicrosoftContacted": false,
+                "externalServicesBlockedCount": server.external_blocked_count.load(Ordering::Relaxed),
             }))
         }
 
@@ -3028,7 +3410,14 @@ fn dispatch_request(
         }
 
         // Dynamic path routes
-        _ => dispatch_dynamic_route(req, &live_repo, &connected_repo),
+        _ => dispatch_dynamic_route(
+            req,
+            &live_repo,
+            &connected_repo,
+            &lan_repo,
+            server,
+            console_auth_verified,
+        ),
     }
 }
 
@@ -3036,8 +3425,65 @@ fn dispatch_dynamic_route(
     req: &ParsedRequest,
     live_repo: &XboxLiveRepository,
     connected_repo: &XboxConnectedRepository,
+    lan_repo: &XboxLanRepository,
+    server: &ServerInner,
+    console_auth_verified: bool,
 ) -> HttpResponse {
     if matches!(req.method.as_str(), "GET" | "HEAD") {
+        let head_only = req.method == "HEAD";
+
+        // =====================================================================
+        // Phase 6: Universal Live EPIX Manifests & Dynamic Metro 17559 Assets
+        // Strictly local 127.0.0.1 — feeds real SQLite state directly to dash.xex!
+        // =====================================================================
+        if let Some(rest) = req.path.strip_prefix("/api/v1/universal-live/") {
+            server
+                .redirected_requests_count
+                .fetch_add(1, Ordering::Relaxed);
+            let xuid_q = req.query_param("xuid");
+            let snap = build_dashboard_snapshot(
+                live_repo,
+                connected_repo,
+                lan_repo,
+                server,
+                console_auth_verified,
+                xuid_q.as_deref(),
+            );
+            let clean = rest.trim_matches('/');
+            if let Some(asset_name) = clean.strip_prefix("assets/") {
+                let png = render_dynamic_tile_png(asset_name, &snap);
+                return HttpResponse::png(png, head_only);
+            }
+            if clean.starts_with("epix/") || clean.ends_with(".xml") {
+                if clean.ends_with("marketplace.xml") {
+                    return HttpResponse::xml(build_marketplace_submanifest_xml(&snap), head_only);
+                }
+                if clean.ends_with("lan.xml") {
+                    return HttpResponse::xml(build_lan_submanifest_xml(&snap), head_only);
+                }
+                return HttpResponse::xml(build_dashhome_manifest_xml(&snap), head_only);
+            }
+            if clean.starts_with("proxy/") {
+                let lower = clean.to_ascii_lowercase();
+                if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                    let png = render_dynamic_tile_png("home-hero.png", &snap);
+                    return HttpResponse::png(png, head_only);
+                }
+                if lower.ends_with(".xml")
+                    || lower.contains("dashhome")
+                    || lower.contains("manifest")
+                {
+                    return HttpResponse::xml(build_dashhome_manifest_xml(&snap), head_only);
+                }
+                return HttpResponse::ok_json(&serde_json::json!({
+                    "service": "universal-xbox-live",
+                    "redirected": true,
+                    "officialMicrosoftLive": false,
+                    "path": req.path,
+                }));
+            }
+        }
+
         // GET/HEAD /api/v1/marketplace/files/<slug> with full HTTP Range: bytes=<start>-[<end>] support
         if let Some(slug) = req.path.strip_prefix("/api/v1/marketplace/files/") {
             let clean_slug = slug.trim_matches('/');

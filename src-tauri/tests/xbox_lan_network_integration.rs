@@ -874,3 +874,190 @@ fn phase51_centralized_connection_state_lifecycle_and_systemlink_telemetry() {
 
     hub.shutdown();
 }
+
+/// Phase 6: Validates the complete Universal Live Takeover Hub backend:
+/// - Dynamic Metro 17559 EPIX `dashhome.xml`, `marketplace.xml`, `lan.xml` over loopback `127.0.0.1`
+/// - Dynamic PNG Metro tile generation reflecting live SQLite profile, friends, LAN, and catalog
+/// - Structured Microsoft/external network isolation audit persistence & counters
+/// - Unified `XboxLiveConnectionState` (`connectionPhase`, `dashboardManifestReady`, counters)
+/// - Party & friend presence endpoints with honest voice chat status
+#[test]
+fn phase6_universal_live_epix_dynamic_tiles_isolation_audit_and_party_presence() {
+    use universal_console_hub_lib::domain::xbox_lan::XboxLiveConnectionState;
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+
+    let hub = IsolatedHubInstance::start("Hub-Phase6-Test", 36970, 36971, 36972, 30765);
+    let connected_repo = XboxConnectedRepository::new(hub.db.clone());
+    connected_repo
+        .seed_default_hub_catalog()
+        .expect("seed hub catalog");
+
+    let prof = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "Phase6Hero360".to_string(),
+            custom_xuid: Some("E030000077AD8650".to_string()),
+            motto: Some("Universal Live Takeover".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create profile");
+
+    let bearer = "uch_xl_phase6_takeover_integration_token";
+    connected_repo
+        .create_auth_session(&prof.id, bearer, "Phase6-Console", 2)
+        .expect("create auth session");
+    let auth_hdr = format!("Bearer {bearer}");
+
+    // 1. Live EPIX dashhome.xml served dynamically with ZERO Microsoft URLs or offline fallback card
+    let (epix_st, epix_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/en-US/dashhome.xml?xuid=E030000077AD8650",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-xhttp-epix"),
+            ("Authorization", &auth_hdr),
+        ],
+        None,
+    );
+    assert_eq!(epix_st, 200, "EPIX dashhome.xml failed: {epix_xml}");
+    assert!(epix_xml.contains("<id>HOME</id>"));
+    assert!(epix_xml.contains("epix://Template4HD.xur"));
+    assert!(epix_xml.contains("Phase6Hero360"));
+    assert!(epix_xml.contains("/api/v1/universal-live/assets/home-hero.png"));
+    assert!(!epix_xml.contains("Offline_Slot_Home.jpg"));
+    assert!(!epix_xml.contains("TemplateOffline1HD.xur"));
+    assert!(!epix_xml.contains("xboxlive.com"));
+    assert!(!epix_xml.contains("microsoft.com"));
+
+    // 2. Sub-manifests marketplace.xml and lan.xml
+    let (mkt_st, mkt_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/marketplace.xml",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(mkt_st, 200);
+    assert!(mkt_xml.contains("<id>MARKETPLACE</id>"));
+
+    let (lan_st, lan_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/lan.xml",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(lan_st, 200);
+    assert!(lan_xml.contains("<id>LAN</id>"));
+
+    // 3. Dynamic PNG tile generation over real loopback TCP
+    let addr: SocketAddr = format!("127.0.0.1:{}", hub.console_http.port())
+        .parse()
+        .unwrap();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+    let req = format!(
+        "GET /api/v1/universal-live/assets/home-hero.png?xuid=E030000077AD8650 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+        hub.console_http.port(),
+        auth_hdr
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw_resp = Vec::new();
+    let _ = s.read_to_end(&mut raw_resp);
+    let hdr_end = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response");
+    let head_str = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+    assert!(
+        head_str.contains("200 OK"),
+        "unexpected PNG head: {head_str}"
+    );
+    assert!(head_str.contains("Content-Type: image/png"));
+    let png_body = &raw_resp[hdr_end + 4..];
+    assert!(png_body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png_body.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+
+    // 4. Network isolation audit ingestion & query (Microsoft endpoints blocked!)
+    let (aud_st, aud_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/network-audit",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-xhttp-epix"),
+            ("Authorization", &auth_hdr),
+        ],
+        Some(
+            r#"{"module":"dash.xex","api":"NetDll_XHttpConnect","destinationHost":"xsts.auth.xboxlive.com","destinationPath":"/xsts/authorize","classification":"blocked_microsoft","outcome":"blocked","detail":"Microsoft auth strictly isolated"}"#,
+        ),
+    );
+    assert_eq!(aud_st, 200, "network-audit POST failed: {aud_body}");
+    let aud_val: serde_json::Value = serde_json::from_str(&aud_body).unwrap();
+    assert_eq!(aud_val["officialMicrosoftContacted"], false);
+    assert_eq!(aud_val["externalServicesBlockedCount"], 1);
+
+    let (aud_get_st, aud_get_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/network-audit",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(aud_get_st, 200);
+    assert!(aud_get_body.contains("xsts.auth.xboxlive.com"));
+    assert!(aud_get_body.contains("blocked_microsoft"));
+
+    // 5. Connection state reflects connected phase, manifest ready, and real isolation counters
+    let (cs_st, cs_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/connection-state?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(cs_st, 200);
+    let cs: XboxLiveConnectionState = serde_json::from_str(&cs_body).unwrap();
+    assert_eq!(cs.connection_phase, "connected");
+    assert!(cs.dashboard_manifest_ready);
+    assert_eq!(cs.external_services_blocked_count, 1);
+    assert!(cs.redirected_requests_count >= 4);
+    assert!(!cs.official_microsoft_live);
+
+    // 6. Party & friend presence endpoints report honest voice status
+    let (party_st, party_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/party?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(party_st, 200);
+    let party_val: serde_json::Value = serde_json::from_str(&party_body).unwrap();
+    assert_eq!(party_val["voiceChatSupported"], false);
+    assert_eq!(party_val["voiceChatStatus"], "unavailable_in_xenia");
+    assert_eq!(party_val["officialMicrosoftLive"], false);
+
+    let (pres_st, pres_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/presence/friends?xuid=E030000077AD8650",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(pres_st, 200);
+    assert!(pres_body.contains("\"officialMicrosoftLive\":false"));
+
+    hub.shutdown();
+}
