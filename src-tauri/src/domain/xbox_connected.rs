@@ -257,9 +257,11 @@ impl MarketplaceContentType {
 #[serde(rename_all = "snake_case")]
 pub enum DownloadStatus {
     Queued,
+    Preparing,
     Downloading,
     Paused,
     Verifying,
+    Installing,
     Completed,
     Installed,
     Failed,
@@ -270,9 +272,11 @@ impl DownloadStatus {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Preparing => "preparing",
             Self::Downloading => "downloading",
             Self::Paused => "paused",
             Self::Verifying => "verifying",
+            Self::Installing => "installing",
             Self::Completed => "completed",
             Self::Installed => "installed",
             Self::Failed => "failed",
@@ -280,12 +284,28 @@ impl DownloadStatus {
         }
     }
 
+    pub const fn label_pt_br(&self) -> &'static str {
+        match self {
+            Self::Queued => "Aguardando",
+            Self::Preparing => "Preparando",
+            Self::Downloading => "Baixando",
+            Self::Paused => "Pausado",
+            Self::Verifying => "Verificando",
+            Self::Installing => "Instalando",
+            Self::Completed | Self::Installed => "Concluído",
+            Self::Failed => "Falhou",
+            Self::Cancelled => "Cancelado",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         match raw.trim() {
             "queued" => Ok(Self::Queued),
+            "preparing" => Ok(Self::Preparing),
             "downloading" => Ok(Self::Downloading),
             "paused" => Ok(Self::Paused),
             "verifying" => Ok(Self::Verifying),
+            "installing" => Ok(Self::Installing),
             "completed" => Ok(Self::Completed),
             "installed" => Ok(Self::Installed),
             "failed" => Ok(Self::Failed),
@@ -309,6 +329,15 @@ pub struct MarketplaceItemRecord {
     pub content_type: MarketplaceContentType,
     pub category: String,
     pub title_id_hex: Option<String>,
+    pub media_id_hex: Option<String>,
+    pub content_id_hex: Option<String>,
+    pub stfs_content_type_hex: Option<String>,
+    pub original_filename: Option<String>,
+    pub dependencies: Vec<String>,
+    pub compatibility_status: String,
+    pub avatar_offer_id_hex: Option<String>,
+    pub avatar_asset_guid: Option<String>,
+    pub is_available: bool,
     pub version: String,
     pub price_label: String,
     pub is_free: bool,
@@ -340,9 +369,13 @@ pub struct XboxDownloadRecord {
     pub installed_path: Option<String>,
     pub backup_path: Option<String>,
     pub status: DownloadStatus,
+    pub stage_label_pt: String,
     pub bytes_downloaded: i64,
     pub total_bytes: i64,
+    pub speed_bytes_per_sec: i64,
     pub progress_percent: i64,
+    pub resumable: bool,
+    pub attempt_count: i64,
     pub expected_sha256: String,
     pub actual_sha256: Option<String>,
     pub integrity_verified: bool,
@@ -350,6 +383,53 @@ pub struct XboxDownloadRecord {
     pub started_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceAcquisitionRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub item_key: String,
+    pub marketplace_item_id: Option<String>,
+    pub avatar_offer_id_hex: Option<String>,
+    pub title: String,
+    pub content_type: MarketplaceContentType,
+    pub category: String,
+    pub title_id_hex: Option<String>,
+    pub media_id_hex: Option<String>,
+    pub price_points: i64,
+    pub price_label: String,
+    pub acquisition_source: String,
+    pub install_status: String,
+    pub installed_path: Option<String>,
+    pub sha256_verified: Option<String>,
+    pub acquired_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledXboxPackageRecord {
+    pub id: String,
+    pub profile_id: Option<String>,
+    pub marketplace_item_id: Option<String>,
+    pub title_id_hex: String,
+    pub media_id_hex: Option<String>,
+    pub content_id_hex: String,
+    pub stfs_content_type_hex: String,
+    pub display_name: String,
+    pub publisher: String,
+    pub original_filename: String,
+    pub installed_path: String,
+    pub backup_path: Option<String>,
+    pub file_size_bytes: i64,
+    pub sha256: String,
+    pub signature_kind: String,
+    pub recognition_status: String,
+    pub recognition_detail: String,
+    pub installed_at: String,
+    pub verified_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -54,7 +54,7 @@ fn upgrades_v4_to_v5_with_33_strict_tables_and_enforces_immutable_xbox_achieveme
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9, "schema must upgrade to v9");
+        assert_eq!(ver, 10, "schema must upgrade to v10");
 
         let mut stmt = conn
             .prepare(
@@ -66,7 +66,7 @@ fn upgrades_v4_to_v5_with_33_strict_tables_and_enforces_immutable_xbox_achieveme
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 59, "expected 59 STRICT tables at v9");
+        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
         for expected in [
             "xbox_live_profiles",
             "xbox_live_profile_titles",

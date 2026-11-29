@@ -151,11 +151,14 @@ impl XeniaCanaryAdapter {
         }
 
         if virtual_hdd_content_dir.is_none() {
-            let default_hdd = storage_root.join("hdd").join("Partition1");
-            if let Some(hdd_content) =
-                Self::find_case_tolerant_dir(&default_hdd, &["Content", "content"])
-            {
-                virtual_hdd_content_dir = Some(hdd_content);
+            for base in [&storage_root, &root_dir.to_path_buf()] {
+                let default_hdd = base.join("hdd").join("Partition1");
+                if let Some(hdd_content) =
+                    Self::find_case_tolerant_dir(&default_hdd, &["Content", "content"])
+                {
+                    virtual_hdd_content_dir = Some(hdd_content);
+                    break;
+                }
             }
         }
 

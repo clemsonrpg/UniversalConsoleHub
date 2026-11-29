@@ -9,7 +9,11 @@ use tokio::sync::oneshot;
 
 use crate::domain::error::DomainError;
 use crate::domain::player::now_utc_rfc3339;
-use crate::domain::xbox_connected::{DownloadStatus, NetworkLayerKind, XboxAvatarProfileRecord};
+use crate::domain::xbox_connected::{
+    DownloadStatus, InstalledXboxPackageRecord, MarketplaceAcquisitionRecord,
+    MarketplaceContentType, MarketplaceItemRecord, NetworkLayerKind, XboxAvatarProfileRecord,
+    XboxDownloadRecord,
+};
 use crate::domain::xbox_lan::{
     derive_independent_online_xuid, derive_system_link_identity, LanInstallationIdentity,
     LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord,
@@ -25,7 +29,7 @@ use crate::infrastructure::db::xbox_achievements_repo::{
     UpsertCatalogAchievementInput, ValidatedUnlockInput, XboxAchievementsRepository,
 };
 use crate::infrastructure::db::xbox_connected_repo::{
-    build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
+    build_hub_catalog_payload, sha256_hex, RecordAcquisitionInput, XboxConnectedRepository,
 };
 use crate::infrastructure::db::xbox_lan_repo::{UpsertLanSessionInput, XboxLanRepository};
 use crate::infrastructure::db::xbox_live_repo::{
@@ -45,10 +49,14 @@ use crate::infrastructure::system::universal_live_avatar_store::{
     build_purchase_history_xml, find_catalog_item_by_offer, parse_xbox_catalog_params,
     render_avatar_store_artwork_png, resolve_avatar_preview_binary,
 };
+use crate::infrastructure::system::security::SecurityManager;
 use crate::infrastructure::system::universal_live_epix::{
-    build_dashhome_manifest_xml, build_lan_submanifest_xml, build_marketplace_submanifest_xml,
-    render_dynamic_tile_png, FeaturedXbox360Game, UniversalLiveDashboardSnapshot,
+    build_dashhome_manifest_xml, build_lan_submanifest_xml,
+    build_marketplace_category_manifest_xml, build_marketplace_item_detail_manifest_xml,
+    build_marketplace_submanifest_xml, render_dynamic_tile_png, EpixMarketplaceItem,
+    FeaturedXbox360Game, UniversalLiveDashboardSnapshot,
 };
+use crate::infrastructure::system::xbox_package_inspector::extract_package_thumbnail_png;
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -59,6 +67,41 @@ const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// directly via `POST /api/v1/console/marketplace/download`.
 pub type ConsoleMarketplaceDownloadFn =
     Arc<dyn Fn(&str, &str) -> Result<serde_json::Value, DomainError> + Send + Sync>;
+
+/// Port trait allowing the local loopback console HTTP server to delegate Marketplace,
+/// free acquisition, resumable download management (Start/Pause/Resume/Cancel/Install),
+/// purchase history, and verified package installation to `XboxConnectedService` without
+/// creating an infrastructure -> application dependency cycle.
+pub trait XboxMarketplaceBridge: Send + Sync {
+    fn acquire_free(
+        &self,
+        profile_id: &str,
+        item_id: &str,
+        source: &str,
+    ) -> Result<MarketplaceItemRecord, DomainError>;
+    fn start_download(
+        &self,
+        profile_id: &str,
+        item_id: &str,
+    ) -> Result<XboxDownloadRecord, DomainError>;
+    fn pause_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError>;
+    fn resume_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError>;
+    fn cancel_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError>;
+    fn install_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError>;
+    fn list_downloads(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<XboxDownloadRecord>, DomainError>;
+    fn list_acquisitions(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<MarketplaceAcquisitionRecord>, DomainError>;
+    fn list_installed_packages(
+        &self,
+        title_id_hex: Option<&str>,
+    ) -> Result<Vec<InstalledXboxPackageRecord>, DomainError>;
+    fn sync_local_packages(&self) -> Result<usize, DomainError>;
+}
 
 /// Port trait allowing the local loopback console HTTP server to delegate cross-installation
 /// LAN operations to `XboxLanService` without creating an infrastructure -> application cycle.
@@ -195,6 +238,16 @@ impl XboxLiveHttpServer {
         console_downloader: Option<ConsoleMarketplaceDownloadFn>,
         lan_bridge: Option<Arc<dyn XboxLanBridge>>,
     ) -> Result<Self, DomainError> {
+        Self::start_with_bridges(db, preferred_port, console_downloader, lan_bridge, None)
+    }
+
+    pub fn start_with_bridges(
+        db: DatabaseManager,
+        preferred_port: u16,
+        console_downloader: Option<ConsoleMarketplaceDownloadFn>,
+        lan_bridge: Option<Arc<dyn XboxLanBridge>>,
+        marketplace_bridge: Option<Arc<dyn XboxMarketplaceBridge>>,
+    ) -> Result<Self, DomainError> {
         let std_listener = std::net::TcpListener::bind(("127.0.0.1", preferred_port))
             .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
             .map_err(|e| {
@@ -229,6 +282,7 @@ impl XboxLiveHttpServer {
                     inner_bg,
                     console_downloader,
                     lan_bridge,
+                    marketplace_bridge,
                     shutdown_rx,
                 )
                 .await;
@@ -259,6 +313,7 @@ impl XboxLiveHttpServer {
                             inner_bg,
                             console_downloader,
                             lan_bridge,
+                            marketplace_bridge,
                             shutdown_rx,
                         )
                         .await;
@@ -300,6 +355,7 @@ async fn run_accept_loop(
     inner: Arc<ServerInner>,
     console_downloader: Option<ConsoleMarketplaceDownloadFn>,
     lan_bridge: Option<Arc<dyn XboxLanBridge>>,
+    marketplace_bridge: Option<Arc<dyn XboxMarketplaceBridge>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     loop {
@@ -312,9 +368,17 @@ async fn run_accept_loop(
                         let inner_conn = Arc::clone(&inner);
                         let dl_cb = console_downloader.clone();
                         let lan_cb = lan_bridge.clone();
+                        let mkt_cb = marketplace_bridge.clone();
                         tokio::spawn(async move {
-                            let _ =
-                                handle_connection(stream, db_conn, inner_conn, dl_cb, lan_cb).await;
+                            let _ = handle_connection(
+                                stream,
+                                db_conn,
+                                inner_conn,
+                                dl_cb,
+                                lan_cb,
+                                mkt_cb,
+                            )
+                            .await;
                         });
                     }
                     Err(_) => {
@@ -518,6 +582,7 @@ async fn handle_connection(
     inner: Arc<ServerInner>,
     console_downloader: Option<ConsoleMarketplaceDownloadFn>,
     lan_bridge: Option<Arc<dyn XboxLanBridge>>,
+    marketplace_bridge: Option<Arc<dyn XboxMarketplaceBridge>>,
 ) -> Result<(), std::io::Error> {
     let port = inner.addr.port();
     let started = Instant::now();
@@ -543,6 +608,7 @@ async fn handle_connection(
             &inner_for_dispatch,
             console_downloader.as_ref(),
             lan_bridge.as_deref(),
+            marketplace_bridge.as_deref(),
         )
     })
     .await
@@ -909,9 +975,9 @@ fn build_connection_state(
 fn verify_console_auth(
     req: &ParsedRequest,
     connected_repo: &XboxConnectedRepository,
-) -> Result<bool, HttpResponse> {
+) -> Result<Option<String>, HttpResponse> {
     let Some(auth_hdr) = req.header("authorization") else {
-        return Ok(false);
+        return Ok(None);
     };
     let tok = auth_hdr
         .strip_prefix("Bearer ")
@@ -926,7 +992,7 @@ fn verify_console_auth(
         ));
     };
     match connected_repo.verify_bearer_token(token) {
-        Ok(Some(_)) => Ok(true),
+        Ok(Some(session)) => Ok(Some(session.profile_id)),
         Ok(None) => Err(HttpResponse::error(
             401,
             "Unauthorized",
@@ -937,6 +1003,144 @@ fn verify_console_auth(
             "Internal Server Error",
             &err.to_string(),
         )),
+    }
+}
+
+/// Validates that a Bearer-authenticated request only mutates or queries private data
+/// owned by the authenticated profile (prevents cross-profile hijacking).
+fn enforce_profile_ownership(
+    authed_profile_id: Option<&str>,
+    target: &XboxLiveProfile,
+) -> Result<(), HttpResponse> {
+    if let Some(auth_pid) = authed_profile_id {
+        if auth_pid != target.id {
+            return Err(HttpResponse::error(
+                403,
+                "Forbidden",
+                "token Bearer autenticado não pertence ao perfil solicitado",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Converts a raw Windows/host filesystem path into a safe logical Xbox 360 console path
+/// (`HDD:\Content\...`) so host directories and usernames are never exposed over console APIs.
+fn sanitize_console_path(raw: Option<&str>) -> Option<String> {
+    let p = raw?.trim();
+    if p.is_empty() {
+        return None;
+    }
+    if p.starts_with("hub://") {
+        return Some(p.to_string());
+    }
+    let norm = p.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(idx) = lower.find("\\content\\0000000000000000\\") {
+        return Some(format!("HDD:{}", &norm[idx..]));
+    }
+    if let Some(idx) = lower.find("\\content\\") {
+        return Some(format!("HDD:{}", &norm[idx..]));
+    }
+    std::path::Path::new(p)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .map(|f| format!("HDD:\\Downloads\\{f}"))
+}
+
+fn marketplace_item_to_console_json(item: &MarketplaceItemRecord, port: u16) -> serde_json::Value {
+    let thumb_url = format!(
+        "http://127.0.0.1:{port}/api/v1/universal-live/marketplace/thumb/{}.png",
+        item.id
+    );
+    serde_json::json!({
+        "id": item.id,
+        "slug": item.slug,
+        "title": item.title,
+        "subtitle": item.subtitle,
+        "description": item.description,
+        "publisher": item.publisher,
+        "contentType": item.content_type,
+        "category": item.category,
+        "titleIdHex": item.title_id_hex,
+        "mediaIdHex": item.media_id_hex,
+        "contentIdHex": item.content_id_hex,
+        "stfsContentTypeHex": item.stfs_content_type_hex,
+        "originalFilename": item.original_filename,
+        "dependencies": item.dependencies,
+        "compatibilityStatus": item.compatibility_status,
+        "xeniaCompatibilityNote": item.xenia_compatibility_note,
+        "avatarOfferIdHex": item.avatar_offer_id_hex,
+        "avatarAssetGuid": item.avatar_asset_guid,
+        "isAvailable": item.is_available,
+        "version": item.version,
+        "pricePoints": 0,
+        "priceLabel": "Grátis",
+        "isFree": true,
+        "fileSizeBytes": item.file_size_bytes,
+        "sha256Expected": item.sha256_expected,
+        "thumbnailUrl": thumb_url,
+        "screenshots": item.screenshots,
+        "installTargetKind": item.install_target_kind,
+        "sourceOrigin": item.source_origin,
+        "ownedByActiveProfile": item.owned_by_active_profile,
+        "installedVersion": item.installed_version,
+        "createdAt": item.created_at,
+        "updatedAt": item.updated_at,
+        "officialMicrosoftLive": false,
+    })
+}
+
+fn download_to_console_json(dl: &XboxDownloadRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": dl.id,
+        "profileId": dl.profile_id,
+        "marketplaceItemId": dl.marketplace_item_id,
+        "title": dl.title,
+        "contentType": dl.content_type,
+        "status": dl.status,
+        "stageLabelPt": dl.stage_label_pt,
+        "bytesDownloaded": dl.bytes_downloaded,
+        "totalBytes": dl.total_bytes,
+        "speedBytesPerSec": dl.speed_bytes_per_sec,
+        "progressPercent": dl.progress_percent,
+        "resumable": dl.resumable,
+        "attemptCount": dl.attempt_count,
+        "integrityVerified": dl.integrity_verified,
+        "actualSha256": dl.actual_sha256,
+        "installedPath": sanitize_console_path(dl.installed_path.as_deref()),
+        "errorMessage": dl.error_message,
+        "startedAt": dl.started_at,
+        "updatedAt": dl.updated_at,
+        "completedAt": dl.completed_at,
+    })
+}
+
+fn item_has_real_stfs_thumbnail(item: &MarketplaceItemRecord) -> bool {
+    if item.source_origin == "user_local_source" && !item.download_url.starts_with("http://") {
+        let p = std::path::Path::new(&item.download_url);
+        if p.is_file() {
+            return extract_package_thumbnail_png(p).is_some();
+        }
+    }
+    false
+}
+
+fn to_epix_marketplace_item(item: &MarketplaceItemRecord) -> EpixMarketplaceItem {
+    EpixMarketplaceItem {
+        id: item.id.clone(),
+        slug: item.slug.clone(),
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        category: item.category.clone(),
+        content_type: item.content_type.as_str().to_string(),
+        title_id_hex: item.title_id_hex.clone(),
+        media_id_hex: item.media_id_hex.clone(),
+        version: item.version.clone(),
+        file_size_bytes: item.file_size_bytes,
+        owned: item.owned_by_active_profile,
+        installed: item.installed_version.is_some(),
+        has_real_thumb: item_has_real_stfs_thumbnail(item),
     }
 }
 
@@ -1243,22 +1447,24 @@ fn dispatch_request(
     server: &ServerInner,
     console_downloader: Option<&ConsoleMarketplaceDownloadFn>,
     lan_bridge: Option<&dyn XboxLanBridge>,
+    marketplace_bridge: Option<&dyn XboxMarketplaceBridge>,
 ) -> HttpResponse {
     let port = server.addr.port();
     let live_repo = XboxLiveRepository::new(db.clone());
     let connected_repo = XboxConnectedRepository::new(db.clone());
     let lan_repo = XboxLanRepository::new(db.clone());
 
-    let console_auth_verified = if req.path.starts_with("/api/v1/console/")
+    let authed_profile_id = if req.path.starts_with("/api/v1/console/")
         || req.path.starts_with("/api/v1/universal-live/")
     {
         match verify_console_auth(req, &connected_repo) {
-            Ok(verified) => verified,
+            Ok(pid) => pid,
             Err(resp) => return resp,
         }
     } else {
-        false
+        None
     };
+    let console_auth_verified = authed_profile_id.is_some();
 
     match (req.method.as_str(), req.path.as_str()) {
         // =====================================================================
@@ -2275,16 +2481,258 @@ fn dispatch_request(
         ("GET", "/api/v1/console/marketplace") => {
             let xuid_q = req.query_param("xuid");
             let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
-            match connected_repo.list_marketplace_items(
-                profile.as_ref().map(|p| p.id.as_str()),
-                None,
-                None,
-            ) {
-                Ok(items) => HttpResponse::ok_json(&serde_json::json!({
-                    "xuid": profile.as_ref().map(|p| p.xuid.clone()),
-                    "totalCount": items.len(),
-                    "items": items,
+            let ct_filter = req
+                .query_param("contentType")
+                .and_then(|s| MarketplaceContentType::parse(&s).ok());
+            let search_q = req.query_param("search");
+            let title_filter = req
+                .query_param("titleId")
+                .and_then(|t| validate_xbox_title_id(&t).ok());
+            let category_filter = req.query_param("category");
+            if let Some(mkt) = marketplace_bridge {
+                let _ = mkt.sync_local_packages();
+            }
+            let items_res = if let Some(tid) = title_filter.as_deref() {
+                connected_repo.list_marketplace_items_for_title(
+                    profile.as_ref().map(|p| p.id.as_str()),
+                    tid,
+                )
+            } else {
+                connected_repo.list_marketplace_items(
+                    profile.as_ref().map(|p| p.id.as_str()),
+                    ct_filter,
+                    search_q.as_deref(),
+                )
+            };
+            let xenia_root = resolve_xenia_root(db, None);
+            let avatar_catalog_count = build_avatar_store_catalog(&xenia_root).len();
+            match items_res {
+                Ok(raw_items) => {
+                    let filtered: Vec<serde_json::Value> = raw_items
+                        .iter()
+                        .filter(|it| {
+                            category_filter.as_deref().is_none_or(|c| {
+                                c.is_empty()
+                                    || it.category.to_ascii_lowercase().contains(&c.to_ascii_lowercase())
+                            })
+                        })
+                        .map(|it| marketplace_item_to_console_json(it, port))
+                        .collect();
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "xuid": profile.as_ref().map(|p| p.xuid.clone()),
+                        "allFree": true,
+                        "pricePoints": 0,
+                        "priceText": "Grátis",
+                        "totalCount": filtered.len(),
+                        "avatarStoreCount": avatar_catalog_count,
+                        "items": filtered,
+                        "officialMicrosoftLive": false,
+                    }))
+                }
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/marketplace/acquire") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para aquisição");
+            };
+            let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
+            let Some(item_key) = payload
+                .get("itemId")
+                .or_else(|| payload.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HttpResponse::error(400, "Bad Request", "itemId ou slug obrigatório");
+            };
+            let source = payload
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("universal_live_marketplace");
+            let items = connected_repo
+                .list_marketplace_items(Some(&profile.id), None, None)
+                .unwrap_or_default();
+            let Some(item) = items
+                .into_iter()
+                .find(|i| i.id == item_key || i.slug.eq_ignore_ascii_case(item_key))
+            else {
+                return HttpResponse::error(404, "Not Found", "item do catálogo não encontrado");
+            };
+            if !item.is_available {
+                return HttpResponse::error(
+                    409,
+                    "Conflict",
+                    "item não está disponível para aquisição no momento",
+                );
+            }
+            let acquired_res = if let Some(mkt) = marketplace_bridge {
+                mkt.acquire_free(&profile.id, &item.id, source)
+            } else {
+                connected_repo
+                    .acquire_entitlement(&profile.id, &item.id)
+                    .and_then(|_| {
+                        let _ = connected_repo.record_acquisition(&RecordAcquisitionInput {
+                            profile_id: profile.id.clone(),
+                            item_key: format!("mkt:{}", item.id),
+                            marketplace_item_id: Some(item.id.clone()),
+                            avatar_offer_id_hex: item.avatar_offer_id_hex.clone(),
+                            title: item.title.clone(),
+                            content_type: item.content_type,
+                            category: item.category.clone(),
+                            title_id_hex: item.title_id_hex.clone(),
+                            media_id_hex: item.media_id_hex.clone(),
+                            acquisition_source: source.to_string(),
+                            install_status: "acquired".to_string(),
+                            installed_path: None,
+                            sha256_verified: None,
+                        });
+                        connected_repo.get_marketplace_item(&item.id, Some(&profile.id))
+                    })
+            };
+            match acquired_res {
+                Ok(updated) => HttpResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "pricePoints": 0,
+                    "priceText": "Grátis",
+                    "charged": false,
+                    "item": marketplace_item_to_console_json(&updated, port),
+                    "toast": format!("Adquirido (Gratis): {}", updated.title),
+                    "officialMicrosoftLive": false,
                 })),
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/marketplace/history") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
+            let acqs = connected_repo
+                .list_acquisitions(&profile.id)
+                .unwrap_or_default();
+            let entries: Vec<serde_json::Value> = acqs
+                .into_iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id,
+                        "itemKey": a.item_key,
+                        "marketplaceItemId": a.marketplace_item_id,
+                        "avatarOfferIdHex": a.avatar_offer_id_hex,
+                        "title": a.title,
+                        "contentType": a.content_type,
+                        "category": a.category,
+                        "titleIdHex": a.title_id_hex,
+                        "mediaIdHex": a.media_id_hex,
+                        "pricePoints": a.price_points,
+                        "priceLabel": a.price_label,
+                        "acquisitionSource": a.acquisition_source,
+                        "installStatus": a.install_status,
+                        "installedPath": sanitize_console_path(a.installed_path.as_deref()),
+                        "sha256Verified": a.sha256_verified,
+                        "acquiredAt": a.acquired_at,
+                        "updatedAt": a.updated_at,
+                    })
+                })
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "xuid": profile.xuid,
+                "gamertag": profile.gamertag,
+                "totalCount": entries.len(),
+                "allFree": true,
+                "entries": entries,
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("GET", "/api/v1/console/marketplace/installed") => {
+            let tid_q = req.query_param("titleId");
+            if let Some(mkt) = marketplace_bridge {
+                let _ = mkt.sync_local_packages();
+            }
+            match connected_repo.list_installed_packages(tid_q.as_deref()) {
+                Ok(pkgs) => {
+                    let entries: Vec<serde_json::Value> = pkgs
+                        .into_iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "id": p.id,
+                                "titleIdHex": p.title_id_hex,
+                                "mediaIdHex": p.media_id_hex,
+                                "contentIdHex": p.content_id_hex,
+                                "stfsContentTypeHex": p.stfs_content_type_hex,
+                                "displayName": p.display_name,
+                                "publisher": p.publisher,
+                                "originalFilename": p.original_filename,
+                                "installedPath": sanitize_console_path(Some(&p.installed_path)),
+                                "fileSizeBytes": p.file_size_bytes,
+                                "sha256": p.sha256,
+                                "signatureKind": p.signature_kind,
+                                "recognitionStatus": p.recognition_status,
+                                "recognitionDetail": p.recognition_detail,
+                                "installedAt": p.installed_at,
+                                "verifiedAt": p.verified_at,
+                            })
+                        })
+                        .collect();
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "totalCount": entries.len(),
+                        "packages": entries,
+                        "officialMicrosoftLive": false,
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/downloads") => {
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            if let Some(ref p) = profile {
+                if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), p) {
+                    return resp;
+                }
+            }
+            match connected_repo.list_downloads(profile.as_ref().map(|p| p.id.as_str())) {
+                Ok(list) => {
+                    let active_count = list
+                        .iter()
+                        .filter(|d| {
+                            matches!(
+                                d.status,
+                                DownloadStatus::Queued
+                                    | DownloadStatus::Preparing
+                                    | DownloadStatus::Downloading
+                                    | DownloadStatus::Paused
+                                    | DownloadStatus::Verifying
+                                    | DownloadStatus::Installing
+                            )
+                        })
+                        .count();
+                    let items: Vec<serde_json::Value> =
+                        list.iter().map(download_to_console_json).collect();
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "xuid": profile.as_ref().map(|p| p.xuid.clone()),
+                        "activeCount": active_count,
+                        "totalCount": items.len(),
+                        "downloads": items,
+                        "officialMicrosoftLive": false,
+                    }))
+                }
                 Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
             }
         }
@@ -2297,12 +2745,19 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
                 return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let item_key = payload
                 .get("itemId")
                 .or_else(|| payload.get("slug"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let auto_install = payload
+                .get("autoInstall")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let items = connected_repo
                 .list_marketplace_items(Some(&profile.id), None, None)
                 .unwrap_or_default();
@@ -2315,8 +2770,43 @@ fn dispatch_request(
             let Some(item) = target else {
                 return HttpResponse::error(404, "Not Found", "item do catálogo não encontrado");
             };
+            if !item.is_available {
+                return HttpResponse::error(
+                    409,
+                    "Conflict",
+                    "item não está disponível para download",
+                );
+            }
 
-            if let Some(cb) = console_downloader {
+            if let Some(mkt) = marketplace_bridge {
+                match mkt.start_download(&profile.id, &item.id) {
+                    Ok(dl) => {
+                        let final_dl = if auto_install
+                            && dl.status == DownloadStatus::Completed
+                            && dl.integrity_verified
+                        {
+                            mkt.install_download(&dl.id).unwrap_or(dl)
+                        } else {
+                            dl
+                        };
+                        HttpResponse::ok_json(&serde_json::json!({
+                            "ok": true,
+                            "downloadId": final_dl.id,
+                            "itemId": item.id,
+                            "slug": item.slug,
+                            "title": final_dl.title,
+                            "status": final_dl.status,
+                            "stageLabelPt": final_dl.stage_label_pt,
+                            "integrityVerified": final_dl.integrity_verified,
+                            "sha256": final_dl.actual_sha256,
+                            "installedPath": sanitize_console_path(final_dl.installed_path.as_deref()),
+                            "download": download_to_console_json(&final_dl),
+                            "toast": format!("Download concluido: {}", final_dl.title),
+                        }))
+                    }
+                    Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+                }
+            } else if let Some(cb) = console_downloader {
                 match cb(&profile.id, &item.id) {
                     Ok(result_json) => HttpResponse::ok_json(&result_json),
                     Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
@@ -3863,6 +4353,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let inst_id = lan_repo
                 .get_or_init_identity()
                 .map(|i| i.installation_id)
@@ -3887,6 +4380,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             let party_id = payload
                 .get("partyId")
@@ -3930,6 +4426,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             match phase7_repo.kick_party_member(party_id, &profile.xuid, target_xuid) {
                 Ok(party) => {
@@ -3959,6 +4458,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             match phase7_repo.transfer_party_leader(party_id, &profile.xuid, new_leader_xuid) {
                 Ok(party) => {
@@ -3980,6 +4482,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let recipient_gt = payload
                 .get("recipientGamertag")
                 .and_then(|v| v.as_str())
@@ -4088,6 +4593,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             match phase7_repo.respond_party_invite(invite_id, accept) {
                 Ok(inv) => {
@@ -4250,6 +4758,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let offer_hex = payload
                 .get("offerIdHex")
                 .or_else(|| payload.get("assetGuid"))
@@ -4309,6 +4820,21 @@ fn dispatch_request(
                             profile.gamertag, item.name_pt_br
                         ),
                     });
+                    let _ = connected_repo.record_acquisition(&RecordAcquisitionInput {
+                        profile_id: profile.id.clone(),
+                        item_key: format!("avatar:{}", item.offer_id_hex),
+                        marketplace_item_id: None,
+                        avatar_offer_id_hex: Some(item.offer_id_hex.clone()),
+                        title: item.name_pt_br.clone(),
+                        content_type: MarketplaceContentType::AvatarItem,
+                        category: item.category_label_pt.clone(),
+                        title_id_hex: Some(item.title_id_hex.clone()),
+                        media_id_hex: None,
+                        acquisition_source: "retail_avatar_editor".to_string(),
+                        install_status: "installed".to_string(),
+                        installed_path: installed_stfs_path.clone(),
+                        sha256_verified: None,
+                    });
                     HttpResponse::ok_json(&serde_json::json!({
                         "ok": true,
                         "pricePoints": 0,
@@ -4316,7 +4842,7 @@ fn dispatch_request(
                         "item": saved,
                         "name": item.name_pt_br,
                         "assetGuid": item.asset_guid,
-                        "installedStfsPath": installed_stfs_path,
+                        "installedStfsPath": sanitize_console_path(installed_stfs_path.as_deref()),
                         "toast": format!("Adquirido (Grátis): {}", item.name_pt_br),
                         "officialMicrosoftLive": false,
                     }))
@@ -4381,6 +4907,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             let xenia_root =
                 resolve_xenia_root(db, payload.get("xeniaRoot").and_then(|v| v.as_str()));
@@ -4542,6 +5071,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             let title_id_hex = payload
                 .get("titleIdHex")
@@ -4606,6 +5138,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let asset_id_hex = payload
                 .get("assetIdHex")
                 .and_then(|v| v.as_str())
@@ -4654,6 +5189,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             let inst_id = lan_repo
                 .get_or_init_identity()
@@ -4702,6 +5240,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let phase7_repo = XboxPhase7Repository::new(db.clone());
             match phase7_repo.clear_active_beacons(&profile.xuid) {
                 Ok(cleared) => {
@@ -4738,6 +5279,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let target_xuid = payload
                 .get("targetXuid")
                 .and_then(|v| v.as_str())
@@ -4768,6 +5312,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let target_xuid = payload
                 .get("targetXuid")
                 .and_then(|v| v.as_str())
@@ -4796,6 +5343,9 @@ fn dispatch_request(
             let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
             let inst = lan_repo.get_or_init_identity().ok();
             let inst_id = inst
                 .as_ref()
@@ -5307,6 +5857,8 @@ fn dispatch_request(
                 &phase7_repo,
                 server,
                 console_auth_verified,
+                authed_profile_id.as_deref(),
+                marketplace_bridge,
             )
         }
     }
@@ -5322,7 +5874,161 @@ fn dispatch_dynamic_route(
     phase7_repo: &XboxPhase7Repository,
     server: &ServerInner,
     console_auth_verified: bool,
+    authed_profile_id: Option<&str>,
+    marketplace_bridge: Option<&dyn XboxMarketplaceBridge>,
 ) -> HttpResponse {
+    // =========================================================================
+    // Phase C Dynamic Console Marketplace & Active Downloads Control Routes
+    // =========================================================================
+    let port = server.addr.port();
+    if req.method == "GET" {
+        if let Some(raw_key) = req.path.strip_prefix("/api/v1/console/marketplace/item/") {
+            let key = raw_key.trim_matches('/');
+            if key.is_empty() || key.contains("..") || key.contains('/') || key.contains('\\') {
+                return HttpResponse::error(400, "Bad Request", "identificador de item inválido");
+            }
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(live_repo, xuid_q.as_deref());
+            let pid = profile.as_ref().map(|p| p.id.as_str());
+            let found = connected_repo
+                .get_marketplace_item(key, pid)
+                .ok()
+                .or_else(|| {
+                    connected_repo
+                        .get_marketplace_item_by_slug(key, pid)
+                        .ok()
+                        .flatten()
+                });
+            let Some(item) = found else {
+                return HttpResponse::error(404, "Not Found", "item do catálogo não encontrado");
+            };
+            let active_dl = pid
+                .and_then(|p| connected_repo.find_active_download(p, &item.id).ok().flatten())
+                .map(|d| download_to_console_json(&d));
+            return HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "item": marketplace_item_to_console_json(&item, port),
+                "activeDownload": active_dl,
+                "officialMicrosoftLive": false,
+            }));
+        }
+
+        if let Some(raw_tid) = req.path.strip_prefix("/api/v1/console/marketplace/title/") {
+            let tid_clean = raw_tid.trim_matches('/');
+            let Ok(valid_tid) = validate_xbox_title_id(tid_clean) else {
+                return HttpResponse::error(400, "Bad Request", "Title ID deve ter 8 caracteres hex");
+            };
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(live_repo, xuid_q.as_deref());
+            let pid = profile.as_ref().map(|p| p.id.as_str());
+            let items: Vec<serde_json::Value> = connected_repo
+                .list_marketplace_items_for_title(pid, &valid_tid)
+                .unwrap_or_default()
+                .iter()
+                .map(|it| marketplace_item_to_console_json(it, port))
+                .collect();
+            let installed: Vec<serde_json::Value> = connected_repo
+                .list_installed_packages(Some(&valid_tid))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "titleIdHex": p.title_id_hex,
+                        "mediaIdHex": p.media_id_hex,
+                        "contentIdHex": p.content_id_hex,
+                        "stfsContentTypeHex": p.stfs_content_type_hex,
+                        "displayName": p.display_name,
+                        "originalFilename": p.original_filename,
+                        "installedPath": sanitize_console_path(Some(&p.installed_path)),
+                        "signatureKind": p.signature_kind,
+                        "recognitionStatus": p.recognition_status,
+                        "recognitionDetail": p.recognition_detail,
+                    })
+                })
+                .collect();
+            let xenia_root = resolve_xenia_root(db, None);
+            let avatar_items: Vec<serde_json::Value> = build_avatar_store_catalog(&xenia_root)
+                .into_iter()
+                .filter(|a| a.title_id_hex.eq_ignore_ascii_case(&valid_tid))
+                .map(|a| {
+                    serde_json::json!({
+                        "offerIdHex": a.offer_id_hex,
+                        "assetGuid": a.asset_guid,
+                        "name": a.name_pt_br,
+                        "category": a.category,
+                        "pricePoints": 0,
+                        "priceText": "Grátis",
+                    })
+                })
+                .collect();
+            return HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "titleIdHex": valid_tid,
+                "marketplaceItems": items,
+                "installedPackages": installed,
+                "avatarItems": avatar_items,
+                "officialMicrosoftLive": false,
+            }));
+        }
+    }
+
+    if req.method == "POST" {
+        if let Some(rest) = req.path.strip_prefix("/api/v1/console/downloads/") {
+            let parts: Vec<&str> = rest.trim_matches('/').split('/').collect();
+            if parts.len() == 2 {
+                let download_id = parts[0];
+                let action = parts[1];
+                if download_id.is_empty()
+                    || download_id.contains("..")
+                    || download_id.contains('\\')
+                {
+                    return HttpResponse::error(400, "Bad Request", "downloadId inválido");
+                }
+                let Ok(dl) = connected_repo.get_download(download_id) else {
+                    return HttpResponse::error(404, "Not Found", "download não encontrado");
+                };
+                if let Some(auth_pid) = authed_profile_id {
+                    if auth_pid != dl.profile_id {
+                        return HttpResponse::error(
+                            403,
+                            "Forbidden",
+                            "token Bearer autenticado não pertence ao dono deste download",
+                        );
+                    }
+                }
+                let Some(mkt) = marketplace_bridge else {
+                    return HttpResponse::error(
+                        503,
+                        "Service Unavailable",
+                        "gerenciador de downloads do Hub não inicializado",
+                    );
+                };
+                let res = match action {
+                    "pause" => mkt.pause_download(download_id),
+                    "resume" => mkt.resume_download(download_id),
+                    "cancel" => mkt.cancel_download(download_id),
+                    "install" => mkt.install_download(download_id),
+                    _ => {
+                        return HttpResponse::error(
+                            404,
+                            "Not Found",
+                            "ação de download desconhecida",
+                        );
+                    }
+                };
+                return match res {
+                    Ok(updated) => HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "action": action,
+                        "download": download_to_console_json(&updated),
+                        "toast": format!("{}: {}", updated.stage_label_pt, updated.title),
+                    })),
+                    Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+                };
+            }
+        }
+    }
     // =========================================================================
     // Retail 17559 AvatarEditor.xex Avatar Marketplace (Catalog.asmx / history.asmx)
     // Accepts BOTH GET and POST (both direct and via /api/v1/universal-live/proxy/...)
@@ -5452,6 +6158,50 @@ fn dispatch_dynamic_route(
                 }
                 return HttpResponse::error(404, "Not Found", "capa do jogo não encontrada");
             }
+            // Marketplace item real STFS thumbnail PNG (or clean studio category fallback)
+            if let Some(thumb_rest) = clean.strip_prefix("marketplace/thumb/") {
+                let raw_key = thumb_rest
+                    .trim_matches('/')
+                    .trim_end_matches(".png")
+                    .trim_end_matches(".jpg");
+                if raw_key.is_empty()
+                    || raw_key.contains("..")
+                    || raw_key.contains('/')
+                    || raw_key.contains('\\')
+                {
+                    return HttpResponse::error(400, "Bad Request", "identificador de imagem inválido");
+                }
+                let found = connected_repo
+                    .get_marketplace_item(raw_key, None)
+                    .ok()
+                    .or_else(|| {
+                        connected_repo
+                            .get_marketplace_item_by_slug(raw_key, None)
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(item) = found {
+                    if item.source_origin == "user_local_source"
+                        && !item.download_url.starts_with("http://")
+                    {
+                        if let Some(png) =
+                            extract_package_thumbnail_png(std::path::Path::new(&item.download_url))
+                        {
+                            return HttpResponse::png(png, head_only);
+                        }
+                    }
+                    let fallback = match item.content_type {
+                        MarketplaceContentType::Theme => "home-promo.png",
+                        MarketplaceContentType::AvatarItem => "social-live.png",
+                        _ => "marketplace-live.png",
+                    };
+                    return HttpResponse::png(render_dynamic_tile_png(fallback, &snap), head_only);
+                }
+                return HttpResponse::png(
+                    render_dynamic_tile_png("marketplace-live.png", &snap),
+                    head_only,
+                );
+            }
             if let Some(asset_name) = clean.strip_prefix("assets/") {
                 let png = render_dynamic_tile_png(asset_name, &snap);
                 return HttpResponse::png(png, head_only);
@@ -5459,6 +6209,198 @@ fn dispatch_dynamic_route(
             if clean.starts_with("epix/") || clean.ends_with(".xml") {
                 if clean.ends_with("marketplace.xml") {
                     return HttpResponse::xml(build_marketplace_submanifest_xml(&snap), head_only);
+                }
+                if let Some(mkt_rest) = clean.strip_prefix("epix/marketplace/") {
+                    let profile = resolve_console_profile(live_repo, xuid_q.as_deref());
+                    let pid = profile.as_ref().map(|p| p.id.as_str());
+                    if let Some(mkt) = marketplace_bridge {
+                        let _ = mkt.sync_local_packages();
+                    }
+                    let all_items = connected_repo
+                        .list_marketplace_items(pid, None, None)
+                        .unwrap_or_default();
+
+                    let add_no_cache = |resp: &mut HttpResponse| {
+                        resp.extra_headers.push((
+                            "Cache-Control".to_string(),
+                            "no-store, no-cache, must-revalidate".to_string(),
+                        ));
+                        resp.extra_headers
+                            .push(("Pragma".to_string(), "no-cache".to_string()));
+                    };
+
+                    if mkt_rest == "active-downloads.xml" {
+                        let mut resp = HttpResponse::xml(
+                            build_marketplace_submanifest_xml(&snap),
+                            head_only,
+                        );
+                        add_no_cache(&mut resp);
+                        resp.extra_headers.push((
+                            "X-UCH-Trigger-Blade".to_string(),
+                            "active-downloads".to_string(),
+                        ));
+                        return resp;
+                    }
+                    if mkt_rest == "purchase-history.xml" {
+                        let mut resp = HttpResponse::xml(
+                            build_marketplace_submanifest_xml(&snap),
+                            head_only,
+                        );
+                        add_no_cache(&mut resp);
+                        resp.extra_headers.push((
+                            "X-UCH-Trigger-Blade".to_string(),
+                            "purchase-history".to_string(),
+                        ));
+                        return resp;
+                    }
+                    if let Some(item_xml) = mkt_rest.strip_prefix("item/") {
+                        let item_id = item_xml.trim_end_matches(".xml");
+                        if let Some(item) = all_items
+                            .iter()
+                            .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
+                        {
+                            let epix_it = to_epix_marketplace_item(item);
+                            let mut resp = HttpResponse::xml(
+                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap),
+                                head_only,
+                            );
+                            add_no_cache(&mut resp);
+                            return resp;
+                        }
+                        let mut resp = HttpResponse::xml(
+                            build_marketplace_submanifest_xml(&snap),
+                            head_only,
+                        );
+                        add_no_cache(&mut resp);
+                        return resp;
+                    }
+                    if let Some(acq_xml) = mkt_rest.strip_prefix("action-acquire/") {
+                        let item_id = acq_xml.trim_end_matches(".xml");
+                        let xml = all_items
+                            .iter()
+                            .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
+                            .map(|it| {
+                                let epix_it = to_epix_marketplace_item(it);
+                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap)
+                            })
+                            .unwrap_or_else(|| build_marketplace_submanifest_xml(&snap));
+                        let mut resp = HttpResponse::xml(xml, head_only);
+                        add_no_cache(&mut resp);
+                        resp.extra_headers.push((
+                            "X-UCH-Trigger-Blade".to_string(),
+                            format!("marketplace-acquire:{item_id}"),
+                        ));
+                        return resp;
+                    }
+                    if let Some(det_xml) = mkt_rest.strip_prefix("action-details/") {
+                        let item_id = det_xml.trim_end_matches(".xml");
+                        let xml = all_items
+                            .iter()
+                            .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
+                            .map(|it| {
+                                let epix_it = to_epix_marketplace_item(it);
+                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap)
+                            })
+                            .unwrap_or_else(|| build_marketplace_submanifest_xml(&snap));
+                        let mut resp = HttpResponse::xml(xml, head_only);
+                        add_no_cache(&mut resp);
+                        resp.extra_headers.push((
+                            "X-UCH-Trigger-Blade".to_string(),
+                            format!("marketplace-details:{item_id}"),
+                        ));
+                        return resp;
+                    }
+                    if mkt_rest.starts_with("action-browse-") {
+                        let mut resp = HttpResponse::xml(
+                            build_marketplace_submanifest_xml(&snap),
+                            head_only,
+                        );
+                        add_no_cache(&mut resp);
+                        resp.extra_headers.push((
+                            "X-UCH-Trigger-Blade".to_string(),
+                            "marketplace-browse".to_string(),
+                        ));
+                        return resp;
+                    }
+
+                    // Authentic category filtering: ONLY real user-supplied / executable packages
+                    // (exclude metadata-only Hub guide docs so empty categories are shown honestly!)
+                    let real_pkg_items: Vec<&MarketplaceItemRecord> = all_items
+                        .iter()
+                        .filter(|i| i.is_available && i.install_target_kind != "metadata_only")
+                        .collect();
+                    let (cat_id, cat_title, matched): (&str, &str, Vec<EpixMarketplaceItem>) =
+                        match mkt_rest {
+                            "cat-games.xml" => (
+                                "games",
+                                "Jogos e Demonstracoes",
+                                real_pkg_items
+                                    .iter()
+                                    .filter(|i| i.content_type == MarketplaceContentType::Game)
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                            "cat-dlc.xml" => (
+                                "dlc",
+                                "Complementos e DLC",
+                                real_pkg_items
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(
+                                            i.content_type,
+                                            MarketplaceContentType::Dlc
+                                                | MarketplaceContentType::Addon
+                                        )
+                                    })
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                            "cat-tu.xml" => (
+                                "tu",
+                                "Atualizacoes (Title Updates)",
+                                real_pkg_items
+                                    .iter()
+                                    .filter(|i| {
+                                        i.content_type == MarketplaceContentType::TitleUpdate
+                                    })
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                            "cat-themes.xml" => (
+                                "themes",
+                                "Temas e Personalizacao",
+                                real_pkg_items
+                                    .iter()
+                                    .filter(|i| i.content_type == MarketplaceContentType::Theme)
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                            "cat-avatar.xml" => (
+                                "avatar",
+                                "Loja Xbox Avatar (Gratis)",
+                                real_pkg_items
+                                    .iter()
+                                    .filter(|i| {
+                                        i.content_type == MarketplaceContentType::AvatarItem
+                                    })
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                            _ => (
+                                "all",
+                                "Loja Xbox",
+                                real_pkg_items
+                                    .iter()
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect(),
+                            ),
+                        };
+                    let mut resp = HttpResponse::xml(
+                        build_marketplace_category_manifest_xml(cat_id, cat_title, &matched, &snap),
+                        head_only,
+                    );
+                    add_no_cache(&mut resp);
+                    return resp;
                 }
                 if clean.ends_with("lan.xml") {
                     return HttpResponse::xml(build_lan_submanifest_xml(&snap), head_only);
@@ -5486,10 +6428,58 @@ fn dispatch_dynamic_route(
             }
         }
 
-        // GET/HEAD /api/v1/marketplace/files/<slug> with full HTTP Range: bytes=<start>-[<end>] support
-        if let Some(slug) = req.path.strip_prefix("/api/v1/marketplace/files/") {
-            let clean_slug = slug.trim_matches('/');
-            let Some((filename, bytes)) = build_hub_catalog_payload(clean_slug) else {
+        // GET/HEAD /api/v1/marketplace/files/<id_or_slug> with strict access control
+        // (zero arbitrary file reads or path traversal) + full HTTP Range: bytes=<start>-[<end>]
+        if let Some(raw_slug) = req.path.strip_prefix("/api/v1/marketplace/files/") {
+            let clean_key = raw_slug.trim_matches('/');
+            if clean_key.is_empty()
+                || clean_key.len() > 96
+                || clean_key.contains("..")
+                || clean_key.contains('/')
+                || clean_key.contains('\\')
+                || clean_key.contains('%')
+                || clean_key.contains('\0')
+                || !clean_key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "identificador de arquivo do Marketplace inválido ou bloqueado por segurança",
+                );
+            }
+            let payload_opt: Option<(String, Vec<u8>)> = build_hub_catalog_payload(clean_key)
+                .or_else(|| {
+                    let item = connected_repo
+                        .get_marketplace_item(clean_key, None)
+                        .ok()
+                        .or_else(|| {
+                            connected_repo
+                                .get_marketplace_item_by_slug(clean_key, None)
+                                .ok()
+                                .flatten()
+                        })?;
+                    if !item.is_available || item.source_origin != "user_local_source" {
+                        return None;
+                    }
+                    let valid_file = SecurityManager::validate_existing_file(
+                        std::path::Path::new(&item.download_url),
+                    )
+                    .ok()?;
+                    // Cap in-memory HTTP read to 128 MB to prevent OOM on giant discs
+                    let meta = std::fs::metadata(&valid_file).ok()?;
+                    if meta.len() > 128 * 1024 * 1024 {
+                        return None;
+                    }
+                    let bytes = std::fs::read(&valid_file).ok()?;
+                    let fname = item
+                        .original_filename
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.pkg", item.slug));
+                    Some((fname, bytes))
+                });
+            let Some((filename, bytes)) = payload_opt else {
                 return HttpResponse::error(404, "Not Found", "arquivo de catálogo não encontrado");
             };
             let total_len = bytes.len();

@@ -15,22 +15,29 @@ use crate::domain::error::DomainError;
 use crate::domain::player::now_utc_rfc3339;
 use crate::domain::session::{ActiveSessionPhase, ActiveSessionSnapshot};
 use crate::domain::xbox_connected::{
-    ConnectedFeatureMatrixItem, ConnectedFeatureStatus, DownloadStatus, IssuedXboxAuthTokenDto,
-    MarketplaceContentType, MarketplaceItemRecord, NetworkLayerKind, NetworkLayerProbe,
-    XboxAchievementComparisonDto, XboxAuthSessionRecord, XboxAvatarProfileRecord,
-    XboxConnectedEcosystemDto, XboxDownloadRecord, XboxFriendRequestRecord, XboxNetworkStatusDto,
-    XboxProfileFavoriteTitle, XboxProfilePrivacyRecord,
+    ConnectedFeatureMatrixItem, ConnectedFeatureStatus, DownloadStatus, InstalledXboxPackageRecord,
+    IssuedXboxAuthTokenDto, MarketplaceAcquisitionRecord, MarketplaceContentType,
+    MarketplaceItemRecord, NetworkLayerKind, NetworkLayerProbe, XboxAchievementComparisonDto,
+    XboxAuthSessionRecord, XboxAvatarProfileRecord, XboxConnectedEcosystemDto, XboxDownloadRecord,
+    XboxFriendRequestRecord, XboxNetworkStatusDto, XboxProfileFavoriteTitle,
+    XboxProfilePrivacyRecord,
 };
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::repositories::SqliteRepositories;
 use crate::infrastructure::db::xbox_connected_repo::{
-    CreateXboxDownloadInput, RegisterMarketplaceItemInput, SaveXboxAvatarInput,
-    SaveXboxPrivacyInput, XboxConnectedRepository,
+    CreateXboxDownloadInput, RecordAcquisitionInput, RecordInstalledPackageInput,
+    RegisterMarketplaceItemInput, SaveXboxAvatarInput, SaveXboxPrivacyInput,
+    XboxConnectedRepository,
 };
 use crate::infrastructure::db::xbox_live_repo::XboxLiveRepository;
+use crate::infrastructure::db::xbox_phase7_repo::{UpsertAvatarItemInput, XboxPhase7Repository};
 use crate::infrastructure::system::security::SecurityManager;
 use crate::infrastructure::system::xbox_live_http_server::{
-    XboxLanBridge, XboxLiveHttpServer, DEFAULT_XBOX_LIVE_HTTP_PORT,
+    XboxLanBridge, XboxLiveHttpServer, XboxMarketplaceBridge, DEFAULT_XBOX_LIVE_HTTP_PORT,
+};
+use crate::infrastructure::system::xbox_package_inspector::{
+    inspect_xbox_package_file, is_safe_xbox_package_filename, resolve_hdd_subdir_for_target,
+    scan_local_xbox360_packages,
 };
 
 use super::theme_service::ThemePackageService;
@@ -122,6 +129,7 @@ impl XboxConnectedService {
     ) -> Self {
         let connected_repo = XboxConnectedRepository::new(db.clone());
         let _ = connected_repo.seed_default_hub_catalog();
+        let _ = connected_repo.recover_interrupted_downloads();
         let http_server: Arc<Mutex<Option<XboxLiveHttpServer>>> = Arc::new(Mutex::new(None));
         let download_controls: Arc<Mutex<HashMap<String, Arc<AtomicU8>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -135,7 +143,9 @@ impl XboxConnectedService {
             download_controls,
             lan_bridge: lan_bridge.clone(),
         };
+        let _ = svc.sync_local_xbox360_packages();
         let svc_for_console = svc.clone();
+        let svc_for_mkt: Arc<dyn XboxMarketplaceBridge> = Arc::new(svc.clone());
         let console_dl_cb: crate::infrastructure::system::xbox_live_http_server::ConsoleMarketplaceDownloadFn =
             Arc::new(move |profile_id: &str, item_id: &str| {
                 let dl = svc_for_console.start_download(profile_id, item_id)?;
@@ -149,9 +159,9 @@ impl XboxConnectedService {
                     "downloadId": final_dl.id,
                     "title": final_dl.title,
                     "status": final_dl.status,
+                    "stageLabelPt": final_dl.stage_label_pt,
                     "integrityVerified": final_dl.integrity_verified,
                     "sha256": final_dl.actual_sha256,
-                    "installedPath": final_dl.installed_path,
                     "toast": format!("Download concluido: {}", final_dl.title),
                 }))
             });
@@ -160,11 +170,12 @@ impl XboxConnectedService {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .filter(|&p| p >= 1024)
             .unwrap_or(DEFAULT_XBOX_LIVE_HTTP_PORT);
-        let server = XboxLiveHttpServer::start_with_console_downloader_and_lan(
+        let server = XboxLiveHttpServer::start_with_bridges(
             db,
             preferred_port,
             Some(console_dl_cb),
             lan_bridge,
+            Some(svc_for_mkt),
         )
         .ok();
         if let Ok(mut guard) = svc.http_server.lock() {
@@ -819,6 +830,7 @@ impl XboxConnectedService {
             ));
         }
 
+        let mut inspected_stfs = None;
         let (source_origin, normalized_url, size_bytes, computed_sha) =
             if raw_url.starts_with("http://") {
                 (
@@ -838,6 +850,7 @@ impl XboxConnectedService {
                 let candidate = raw_url.strip_prefix("file://").unwrap_or(raw_url);
                 let valid = SecurityManager::validate_existing_file(Path::new(candidate))?;
                 let (sha, len) = SecurityManager::compute_sha256_streaming(&valid)?;
+                inspected_stfs = inspect_xbox_package_file(&valid);
                 let expected = req
                     .sha256_expected
                     .as_deref()
@@ -853,34 +866,235 @@ impl XboxConnectedService {
                 )
             };
 
+        let effective_title_id = req
+            .title_id_hex
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                inspected_stfs
+                    .as_ref()
+                    .and_then(|m| m.title_id_hex.clone())
+            });
+        let media_id_hex = inspected_stfs.as_ref().and_then(|m| m.media_id_hex.clone());
+        let content_id_hex = inspected_stfs
+            .as_ref()
+            .map(|m| m.content_id_hex.clone())
+            .filter(|s| !s.is_empty());
+        let stfs_content_type_hex = inspected_stfs
+            .as_ref()
+            .map(|m| m.content_type_hex.clone());
+        let original_filename = inspected_stfs
+            .as_ref()
+            .map(|m| m.original_filename.clone())
+            .filter(|n| is_safe_xbox_package_filename(n));
+        let compatibility_status = inspected_stfs
+            .as_ref()
+            .map(|m| m.compatibility_status.clone())
+            .unwrap_or_else(|| "compatible_hub".to_string());
+        let compat_note = req
+            .xenia_compatibility_note
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| inspected_stfs.as_ref().map(|m| m.compatibility_note.clone()))
+            .unwrap_or_else(|| {
+                "Conteúdo autorizado fornecido pelo usuário, verificado via SHA-256.".to_string()
+            });
+        let version = req
+            .version
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| inspected_stfs.as_ref().map(|m| m.version.clone()))
+            .unwrap_or_else(|| "1.0.0".to_string());
+        let publisher = req
+            .publisher
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| inspected_stfs.as_ref().and_then(|m| m.publisher.clone()))
+            .unwrap_or_else(|| "Fonte Autorizada do Usuário".to_string());
+        let dependencies = match effective_title_id.as_deref() {
+            Some(tid) if matches!(
+                req.content_type,
+                MarketplaceContentType::Dlc | MarketplaceContentType::TitleUpdate
+            ) =>
+            {
+                vec![format!("Jogo base Xbox 360 Title ID {tid}")]
+            }
+            _ => Vec::new(),
+        };
+
         self.connected_repo
             .register_marketplace_item(&RegisterMarketplaceItemInput {
                 slug: req.slug,
                 title: req.title,
                 subtitle: req.subtitle.unwrap_or_default(),
                 description: req.description.unwrap_or_default(),
-                publisher: req
-                    .publisher
-                    .unwrap_or_else(|| "Fonte Autorizada do Usuário".to_string()),
+                publisher,
                 content_type: req.content_type,
                 category: req.category.unwrap_or_else(|| "Autorizado".to_string()),
-                title_id_hex: req.title_id_hex,
-                version: req.version.unwrap_or_else(|| "1.0.0".to_string()),
-                price_label: "Autorizado pelo Usuário".to_string(),
+                title_id_hex: effective_title_id,
+                media_id_hex,
+                content_id_hex,
+                stfs_content_type_hex,
+                original_filename,
+                dependencies,
+                compatibility_status,
+                avatar_offer_id_hex: None,
+                avatar_asset_guid: None,
+                is_available: true,
+                version,
+                price_label: "Grátis (Universal Live)".to_string(),
                 is_free: true,
                 file_size_bytes: size_bytes,
                 sha256_expected: computed_sha,
                 download_url: normalized_url,
                 cover_path: None,
                 screenshots: Vec::new(),
-                xenia_compatibility_note: req.xenia_compatibility_note.unwrap_or_else(|| {
-                    "Conteúdo autorizado fornecido pelo usuário, verificado via SHA-256."
-                        .to_string()
-                }),
+                xenia_compatibility_note: compat_note,
                 install_target_kind: req.install_target_kind,
                 source_origin,
                 payload_metadata_json: "{}".to_string(),
             })
+    }
+
+    /// Scans user-supplied legal Xbox 360 STFS/SVOD packages from `hdd/Partition1/MarketplacePackages/`
+    /// and `hdd/Partition1/Content/0000000000000000/`, indexing real packages into SQLite without
+    /// ever fabricating fictional products or modifying proprietary files.
+    pub fn sync_local_xbox360_packages(&self) -> Result<usize, DomainError> {
+        let (xenia_root_opt, _) = self.resolve_configured_xenia();
+        let Some(xenia_root) = xenia_root_opt else {
+            return Ok(0);
+        };
+        let discovered = scan_local_xbox360_packages(&xenia_root);
+        let mut synced = 0usize;
+        for pkg in discovered {
+            let meta = &pkg.metadata;
+            let Some(tid) = meta.title_id_hex.as_deref() else {
+                continue;
+            };
+            let id_basis = if !meta.content_id_hex.is_empty() {
+                &meta.content_id_hex[..meta.content_id_hex.len().min(12)]
+            } else {
+                &meta.original_filename
+            };
+            let raw_slug = format!(
+                "x360-{}-{}-{}",
+                tid.to_ascii_lowercase(),
+                meta.content_type_hex.to_ascii_lowercase(),
+                id_basis
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+            );
+            let slug = raw_slug.chars().take(72).collect::<String>();
+            let title = meta
+                .display_name
+                .clone()
+                .or_else(|| meta.title_name.clone())
+                .unwrap_or_else(|| meta.original_filename.clone());
+            let subtitle = format!(
+                "{} • Title ID {} • {}",
+                meta.category_pt, tid, meta.magic
+            );
+            let description = meta.description.clone().unwrap_or_else(|| {
+                format!(
+                    "Pacote Xbox 360 real ({} {}, tipo {}) fornecido localmente pelo usuário.",
+                    meta.magic, meta.volume_type, meta.content_type_hex
+                )
+            });
+
+            if pkg.is_installed_on_hdd {
+                let sha = SecurityManager::compute_sha256_streaming(Path::new(&pkg.file_path))
+                    .map(|(h, _)| h)
+                    .unwrap_or_default();
+                let _ = self
+                    .connected_repo
+                    .record_installed_package(&RecordInstalledPackageInput {
+                        profile_id: None,
+                        marketplace_item_id: None,
+                        title_id_hex: tid.to_string(),
+                        media_id_hex: meta.media_id_hex.clone(),
+                        content_id_hex: meta.content_id_hex.clone(),
+                        stfs_content_type_hex: meta.content_type_hex.clone(),
+                        display_name: title.clone(),
+                        publisher: meta.publisher.clone().unwrap_or_default(),
+                        original_filename: meta.original_filename.clone(),
+                        installed_path: pkg.file_path.clone(),
+                        backup_path: None,
+                        file_size_bytes: i64::try_from(meta.file_size_bytes).unwrap_or(0),
+                        sha256: sha,
+                        signature_kind: meta.magic.clone(),
+                        recognition_status: if meta.compatibility_status == "drm_license_required" {
+                            "blocked_by_drm".to_string()
+                        } else {
+                            "installed_unverified".to_string()
+                        },
+                        recognition_detail: meta.compatibility_note.clone(),
+                    });
+            } else if self
+                .connected_repo
+                .get_marketplace_item_by_slug(&slug, None)?
+                .is_none()
+            {
+                let (sha, len) =
+                    SecurityManager::compute_sha256_streaming(Path::new(&pkg.file_path))
+                        .unwrap_or_else(|_| (String::new(), meta.file_size_bytes));
+                let deps = if matches!(
+                    meta.marketplace_content_type,
+                    MarketplaceContentType::Dlc | MarketplaceContentType::TitleUpdate
+                ) {
+                    vec![format!("Jogo base Xbox 360 Title ID {tid}")]
+                } else {
+                    Vec::new()
+                };
+                if self
+                    .connected_repo
+                    .register_marketplace_item(&RegisterMarketplaceItemInput {
+                        slug,
+                        title,
+                        subtitle,
+                        description,
+                        publisher: meta
+                            .publisher
+                            .clone()
+                            .unwrap_or_else(|| "Pacote Legal do Usuário".to_string()),
+                        content_type: meta.marketplace_content_type,
+                        category: meta.category_pt.clone(),
+                        title_id_hex: Some(tid.to_string()),
+                        media_id_hex: meta.media_id_hex.clone(),
+                        content_id_hex: (!meta.content_id_hex.is_empty())
+                            .then(|| meta.content_id_hex.clone()),
+                        stfs_content_type_hex: Some(meta.content_type_hex.clone()),
+                        original_filename: Some(meta.original_filename.clone()),
+                        dependencies: deps,
+                        compatibility_status: meta.compatibility_status.clone(),
+                        avatar_offer_id_hex: None,
+                        avatar_asset_guid: None,
+                        is_available: true,
+                        version: meta.version.clone(),
+                        price_label: "Grátis (Universal Live)".to_string(),
+                        is_free: true,
+                        file_size_bytes: i64::try_from(len).unwrap_or(0),
+                        sha256_expected: sha,
+                        download_url: pkg.file_path.clone(),
+                        cover_path: None,
+                        screenshots: Vec::new(),
+                        xenia_compatibility_note: meta.compatibility_note.clone(),
+                        install_target_kind: meta.install_target_kind.clone(),
+                        source_origin: "user_local_source".to_string(),
+                        payload_metadata_json: serde_json::json!({
+                            "magic": meta.magic,
+                            "volumeType": meta.volume_type,
+                            "stfsContentType": meta.content_type_hex,
+                            "contentIdHex": meta.content_id_hex,
+                            "hasThumbnailPng": meta.has_thumbnail_png,
+                        })
+                        .to_string(),
+                    })
+                    .is_ok()
+                {
+                    synced += 1;
+                }
+            }
+        }
+        Ok(synced)
     }
 
     pub fn acquire_marketplace_item(
@@ -888,13 +1102,99 @@ impl XboxConnectedService {
         profile_id: &str,
         marketplace_item_id: &str,
     ) -> Result<MarketplaceItemRecord, DomainError> {
-        let _ = self
+        self.acquire_marketplace_item_with_source(
+            profile_id,
+            marketplace_item_id,
+            "universal_live_marketplace",
+        )
+    }
+
+    pub fn acquire_marketplace_item_with_source(
+        &self,
+        profile_id: &str,
+        marketplace_item_id: &str,
+        acquisition_source: &str,
+    ) -> Result<MarketplaceItemRecord, DomainError> {
+        let item = self
             .connected_repo
             .get_marketplace_item(marketplace_item_id, Some(profile_id))?;
+        if !item.is_available {
+            return Err(DomainError::Validation(format!(
+                "item '{}' não está disponível para aquisição no momento",
+                item.title
+            )));
+        }
+        // Universal Live strictly enforces $0 / Grátis (0 MSP) — zero billing or payments.
         self.connected_repo
             .acquire_entitlement(profile_id, marketplace_item_id)?;
+        let _ = self
+            .connected_repo
+            .record_acquisition(&RecordAcquisitionInput {
+                profile_id: profile_id.to_string(),
+                item_key: format!("mkt:{}", item.id),
+                marketplace_item_id: Some(item.id.clone()),
+                avatar_offer_id_hex: item.avatar_offer_id_hex.clone(),
+                title: item.title.clone(),
+                content_type: item.content_type,
+                category: item.category.clone(),
+                title_id_hex: item.title_id_hex.clone(),
+                media_id_hex: item.media_id_hex.clone(),
+                acquisition_source: acquisition_source.to_string(),
+                install_status: if item.installed_version.is_some() {
+                    "installed".to_string()
+                } else {
+                    "acquired".to_string()
+                },
+                installed_path: None,
+                sha256_verified: None,
+            });
+        // Unify Avatar Store inventory if this Marketplace item is an Avatar Item
+        if item.content_type == MarketplaceContentType::AvatarItem {
+            if let Some(offer_hex) = item.avatar_offer_id_hex.as_deref() {
+                let phase7_repo = XboxPhase7Repository::new(self.connected_repo_db());
+                let _ = phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                    profile_id: profile_id.to_string(),
+                    asset_id_hex: offer_hex.to_string(),
+                    title_id_hex: item
+                        .title_id_hex
+                        .clone()
+                        .unwrap_or_else(|| "584D07D1".to_string()),
+                    category: "costume".to_string(),
+                    subcategory: "marketplace_unified".to_string(),
+                    name: item.title.clone(),
+                    source_origin: if item.source_origin == "user_local_source" {
+                        "local_stfs_9000".to_string()
+                    } else {
+                        "hub_catalog".to_string()
+                    },
+                    stfs_path: None,
+                    is_equipped: false,
+                });
+            }
+        }
         self.connected_repo
             .get_marketplace_item(marketplace_item_id, Some(profile_id))
+    }
+
+    pub fn list_marketplace_acquisitions(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<MarketplaceAcquisitionRecord>, DomainError> {
+        self.connected_repo.list_acquisitions(profile_id)
+    }
+
+    pub fn list_installed_xbox_packages(
+        &self,
+        title_id_hex: Option<&str>,
+    ) -> Result<Vec<InstalledXboxPackageRecord>, DomainError> {
+        self.connected_repo.list_installed_packages(title_id_hex)
+    }
+
+    pub fn list_downloads(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<XboxDownloadRecord>, DomainError> {
+        self.connected_repo.list_downloads(profile_id)
     }
 
     pub fn start_download(
@@ -905,19 +1205,27 @@ impl XboxConnectedService {
         self.start_download_with_limit(profile_id, marketplace_item_id, None)
     }
 
-    /// Starts a real resumable download. `max_bytes_this_pass` is used by deterministic tests to
-    /// pause cleanly mid-stream and verify HTTP `Range: bytes=<offset>-` resumption.
+    /// Starts a real resumable download with duplicate prevention, `Preparando -> Baixando`
+    /// transitions, transfer speed tracking, and HTTP `Range: bytes=<offset>-` resumption.
     pub fn start_download_with_limit(
         &self,
         profile_id: &str,
         marketplace_item_id: &str,
         max_bytes_this_pass: Option<usize>,
     ) -> Result<XboxDownloadRecord, DomainError> {
-        let item = self
+        let item = self.acquire_marketplace_item(profile_id, marketplace_item_id)?;
+
+        // Duplicate download prevention: reuse any active or paused download for (profile, item)
+        if let Some(existing) = self
             .connected_repo
-            .get_marketplace_item(marketplace_item_id, Some(profile_id))?;
-        self.connected_repo
-            .acquire_entitlement(profile_id, marketplace_item_id)?;
+            .find_active_download(profile_id, marketplace_item_id)?
+        {
+            if existing.status == DownloadStatus::Paused {
+                let _ = self.connected_repo.increment_download_attempt(&existing.id);
+                return self.execute_download_pass(&existing.id, max_bytes_this_pass);
+            }
+            return Ok(existing);
+        }
 
         fs::create_dir_all(&self.downloads_dir).map_err(|e| {
             DomainError::Io(format!(
@@ -956,7 +1264,10 @@ impl XboxConnectedService {
         let rec = self.connected_repo.get_download(download_id)?;
         if matches!(
             rec.status,
-            DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+            DownloadStatus::Queued
+                | DownloadStatus::Preparing
+                | DownloadStatus::Downloading
+                | DownloadStatus::Paused
         ) {
             self.connected_repo
                 .mark_download_status(download_id, DownloadStatus::Paused, None)
@@ -973,6 +1284,12 @@ impl XboxConnectedService {
         ) {
             return Ok(rec);
         }
+        if rec.status == DownloadStatus::Cancelled {
+            return Err(DomainError::Validation(
+                "download cancelado não pode ser retomado — inicie um novo download".to_string(),
+            ));
+        }
+        let _ = self.connected_repo.increment_download_attempt(download_id);
         self.execute_download_pass(download_id, None)
     }
 
@@ -1011,6 +1328,12 @@ impl XboxConnectedService {
         let item = self
             .connected_repo
             .get_marketplace_item(&rec.marketplace_item_id, Some(&rec.profile_id))?;
+
+        let _ = self.connected_repo.mark_download_status(
+            download_id,
+            DownloadStatus::Installing,
+            None,
+        );
 
         let (installed_path, backup_path): (String, Option<String>) =
             match item.install_target_kind.as_str() {
@@ -1069,30 +1392,68 @@ impl XboxConnectedService {
                     )
                     })?;
                     let layout = XeniaCanaryAdapter::resolve_storage_layout(&root);
-                    let tid = item.title_id_hex.as_deref().ok_or_else(|| {
-                        DomainError::Validation(
-                            "Title ID (8 hex) obrigatório para instalar conteúdo na pasta do Xenia"
-                                .to_string(),
-                        )
-                    })?;
-                    let subdir = match item.install_target_kind.as_str() {
-                        "xenia_title_update" => "000B0000",
-                        "xenia_content_package" => "00000002",
-                        _ => "00007000",
-                    };
-                    fs::create_dir_all(&layout.content_dir).map_err(|e| {
+                    let parsed_pkg = inspect_xbox_package_file(&verified_path);
+                    let tid = parsed_pkg
+                        .as_ref()
+                        .and_then(|m| m.title_id_hex.as_deref())
+                        .or(item.title_id_hex.as_deref())
+                        .ok_or_else(|| {
+                            DomainError::Validation(
+                                "Title ID (8 hex) obrigatório para instalar conteúdo na pasta do Xenia"
+                                    .to_string(),
+                            )
+                        })?;
+                    let stfs_ct_hex = parsed_pkg
+                        .as_ref()
+                        .map(|m| m.content_type_hex.as_str())
+                        .or(item.stfs_content_type_hex.as_deref());
+                    let subdir =
+                        resolve_hdd_subdir_for_target(&item.install_target_kind, stfs_ct_hex);
+
+                    // Prefer authentic virtual Xbox 360 HDD (`hdd/Partition1/Content/`) when present
+                    // (LLE xam.xex), falling back to `content/` for standard HLE Xenia setups.
+                    let target_content_root = layout
+                        .virtual_hdd_content_dir
+                        .as_ref()
+                        .filter(|p| p.is_dir())
+                        .unwrap_or(&layout.content_dir);
+
+                    fs::create_dir_all(target_content_root).map_err(|e| {
                         DomainError::Io(format!(
                             "falha ao garantir pasta content do Xenia '{}': {e}",
-                            layout.content_dir.display()
+                            target_content_root.display()
                         ))
                     })?;
-                    let safe_name = sanitize_download_filename(&item.slug, &item.version);
+
+                    // Preserve authentic Xbox 360 package filename / Content ID without blind renaming.
+                    let safe_name = if let Some(ref pkg) = parsed_pkg {
+                        if let Some(orig) = item
+                            .original_filename
+                            .as_deref()
+                            .filter(|n| is_safe_xbox_package_filename(n))
+                        {
+                            orig.to_string()
+                        } else if !pkg.content_id_hex.is_empty() {
+                            pkg.content_id_hex.clone()
+                        } else {
+                            sanitize_download_filename(&item.slug, &item.version)
+                        }
+                    } else if let Some(orig) = item
+                        .original_filename
+                        .as_deref()
+                        .filter(|n| is_safe_xbox_package_filename(n))
+                    {
+                        orig.to_string()
+                    } else {
+                        sanitize_download_filename(&item.slug, &item.version)
+                    };
+
                     let rel_target = PathBuf::from("0000000000000000")
                         .join(tid)
                         .join(subdir)
                         .join(&safe_name);
                     let final_target =
-                        SecurityManager::ensure_within_base(&layout.content_dir, &rel_target)?;
+                        SecurityManager::ensure_within_base(target_content_root, &rel_target)?;
                     if let Some(parent) = final_target.parent() {
                         fs::create_dir_all(parent).map_err(|e| {
                             DomainError::Io(format!(
@@ -1118,13 +1479,92 @@ impl XboxConnectedService {
                     } else {
                         None
                     };
+                    // Byte-for-byte copy preserving original package untouched
                     fs::copy(&verified_path, &final_target).map_err(|e| {
                         DomainError::Io(format!(
                             "falha ao instalar conteúdo verificado em '{}': {e}",
                             final_target.display()
                         ))
                     })?;
-                    (final_target.to_string_lossy().to_string(), backup)
+
+                    let installed_str = final_target.to_string_lossy().to_string();
+                    let final_len = fs::metadata(&final_target).map(|m| m.len()).unwrap_or(0);
+                    let sig_kind = parsed_pkg
+                        .as_ref()
+                        .map(|m| m.magic.clone())
+                        .unwrap_or_else(|| "RAW".to_string());
+                    let rec_status = if parsed_pkg
+                        .as_ref()
+                        .is_some_and(|m| m.compatibility_status == "drm_license_required")
+                    {
+                        "blocked_by_drm".to_string()
+                    } else {
+                        "installed_unverified".to_string()
+                    };
+                    let rec_detail = parsed_pkg
+                        .as_ref()
+                        .map(|m| m.compatibility_note.clone())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Instalado com verificação SHA-256 em Content/0000000000000000/{tid}/{subdir}/{safe_name}"
+                            )
+                        });
+                    let _ = self
+                        .connected_repo
+                        .record_installed_package(&RecordInstalledPackageInput {
+                            profile_id: Some(rec.profile_id.clone()),
+                            marketplace_item_id: Some(item.id.clone()),
+                            title_id_hex: tid.to_string(),
+                            media_id_hex: parsed_pkg
+                                .as_ref()
+                                .and_then(|m| m.media_id_hex.clone())
+                                .or_else(|| item.media_id_hex.clone()),
+                            content_id_hex: parsed_pkg
+                                .as_ref()
+                                .map(|m| m.content_id_hex.clone())
+                                .or_else(|| item.content_id_hex.clone())
+                                .unwrap_or_default(),
+                            stfs_content_type_hex: subdir.to_string(),
+                            display_name: parsed_pkg
+                                .as_ref()
+                                .and_then(|m| m.display_name.clone())
+                                .unwrap_or_else(|| item.title.clone()),
+                            publisher: parsed_pkg
+                                .as_ref()
+                                .and_then(|m| m.publisher.clone())
+                                .unwrap_or_else(|| item.publisher.clone()),
+                            original_filename: safe_name.clone(),
+                            installed_path: installed_str.clone(),
+                            backup_path: backup.clone(),
+                            file_size_bytes: i64::try_from(final_len).unwrap_or(0),
+                            sha256: rec.actual_sha256.clone().unwrap_or_default(),
+                            signature_kind: sig_kind,
+                            recognition_status: rec_status,
+                            recognition_detail: rec_detail,
+                        });
+
+                    // If STFS 0x00009000 Avatar Item, also register in unified Avatar Inventory!
+                    if subdir == "00009000" {
+                        let phase7_repo = XboxPhase7Repository::new(self.connected_repo_db());
+                        let asset_id = parsed_pkg
+                            .as_ref()
+                            .map(|m| m.content_id_hex.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| safe_name.clone());
+                        let _ = phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                            profile_id: rec.profile_id.clone(),
+                            asset_id_hex: asset_id,
+                            title_id_hex: tid.to_string(),
+                            category: "costume".to_string(),
+                            subcategory: "stfs_00009000".to_string(),
+                            name: item.title.clone(),
+                            source_origin: "local_stfs_9000".to_string(),
+                            stfs_path: Some(installed_str.clone()),
+                            is_equipped: false,
+                        });
+                    }
+
+                    (installed_str, backup)
                 }
                 _ => (verified_path.to_string_lossy().to_string(), None),
             };
@@ -1135,11 +1575,32 @@ impl XboxConnectedService {
             &item.version,
             &installed_path,
         )?;
+        let _ = self
+            .connected_repo
+            .record_acquisition(&RecordAcquisitionInput {
+                profile_id: rec.profile_id.clone(),
+                item_key: format!("mkt:{}", item.id),
+                marketplace_item_id: Some(item.id.clone()),
+                avatar_offer_id_hex: item.avatar_offer_id_hex.clone(),
+                title: item.title.clone(),
+                content_type: item.content_type,
+                category: item.category.clone(),
+                title_id_hex: item.title_id_hex.clone(),
+                media_id_hex: item.media_id_hex.clone(),
+                acquisition_source: "universal_live_marketplace".to_string(),
+                install_status: "installed".to_string(),
+                installed_path: Some(installed_path.clone()),
+                sha256_verified: rec.actual_sha256.clone(),
+            });
         self.connected_repo.mark_download_installed(
             download_id,
             &installed_path,
             backup_path.as_deref(),
         )
+    }
+
+    fn connected_repo_db(&self) -> DatabaseManager {
+        self.connected_repo.db_clone()
     }
 
     // -------------------------------------------------------------------------
@@ -1174,11 +1635,23 @@ impl XboxConnectedService {
         let part_path = PathBuf::from(&rec.local_temp_path);
         let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
-        self.connected_repo.update_download_progress(
+        // Stage 1: Preparing (Preparando)
+        self.connected_repo.update_download_progress_with_speed(
+            &rec.id,
+            DownloadStatus::Preparing,
+            i64::try_from(existing_len).unwrap_or(0),
+            rec.total_bytes,
+            0,
+            None,
+        )?;
+
+        // Stage 2: Downloading (Baixando)
+        self.connected_repo.update_download_progress_with_speed(
             &rec.id,
             DownloadStatus::Downloading,
             i64::try_from(existing_len).unwrap_or(0),
             rec.total_bytes,
+            0,
             None,
         )?;
 
@@ -1204,11 +1677,12 @@ impl XboxConnectedService {
 
         match transfer {
             Ok(TransferOutcome::Paused { downloaded, total }) => {
-                self.connected_repo.update_download_progress(
+                self.connected_repo.update_download_progress_with_speed(
                     &rec.id,
                     DownloadStatus::Paused,
                     downloaded,
                     total,
+                    0,
                     None,
                 )?;
                 self.connected_repo.get_download(&rec.id)
@@ -1219,11 +1693,12 @@ impl XboxConnectedService {
                     .mark_download_status(&rec.id, DownloadStatus::Cancelled, None)
             }
             Ok(TransferOutcome::Finished { downloaded, total }) => {
-                self.connected_repo.update_download_progress(
+                self.connected_repo.update_download_progress_with_speed(
                     &rec.id,
                     DownloadStatus::Verifying,
                     downloaded,
                     total,
+                    0,
                     None,
                 )?;
                 let (actual_sha, verified_bytes) =
@@ -1248,11 +1723,12 @@ impl XboxConnectedService {
                     DomainError::Io(format!("falha ao finalizar arquivo verificado: {e}"))
                 })?;
                 let final_str = final_path.to_string_lossy().to_string();
-                self.connected_repo.update_download_progress(
+                self.connected_repo.update_download_progress_with_speed(
                     &rec.id,
                     DownloadStatus::Verifying,
                     i64::try_from(verified_bytes).unwrap_or(downloaded),
                     i64::try_from(verified_bytes).unwrap_or(total),
+                    0,
                     Some(&final_str),
                 )?;
                 self.connected_repo.mark_download_completed(
@@ -1263,6 +1739,19 @@ impl XboxConnectedService {
                 )
             }
             Err(err) => {
+                // Preserve `.part` file on transient network/connection errors so `resume_download`
+                // can recover cleanly via HTTP Range without losing bytes already transferred.
+                let partial_on_disk = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                if partial_on_disk > 0 {
+                    let _ = self.connected_repo.update_download_progress_with_speed(
+                        &rec.id,
+                        DownloadStatus::Failed,
+                        i64::try_from(partial_on_disk).unwrap_or(i64::MAX),
+                        rec.total_bytes.max(i64::try_from(partial_on_disk).unwrap_or(0)),
+                        0,
+                        None,
+                    );
+                }
                 let msg = err.to_string();
                 let _ = self.connected_repo.mark_download_status(
                     &rec.id,
@@ -1364,12 +1853,14 @@ impl XboxConnectedService {
             .or_else(|| content_length.map(|cl| downloaded.saturating_add(cl)))
             .unwrap_or(0);
 
+        let started_at = Instant::now();
         let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
         let mut written_this_pass = 0usize;
         loop {
             match ctrl.load(Ordering::Acquire) {
                 CTRL_CANCEL => return Ok(TransferOutcome::Cancelled),
                 CTRL_PAUSE => {
+                    let _ = file.flush();
                     return Ok(TransferOutcome::Paused {
                         downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
                         total: i64::try_from(total_expected).unwrap_or(i64::MAX),
@@ -1381,6 +1872,7 @@ impl XboxConnectedService {
             let read_cap = if let Some(limit) = max_bytes_this_pass {
                 let rem = limit.saturating_sub(written_this_pass);
                 if rem == 0 {
+                    let _ = file.flush();
                     return Ok(TransferOutcome::Paused {
                         downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
                         total: i64::try_from(total_expected).unwrap_or(i64::MAX),
@@ -1391,9 +1883,10 @@ impl XboxConnectedService {
                 buf.len()
             };
 
-            let n = stream
-                .read(&mut buf[..read_cap])
-                .map_err(|e| DomainError::Io(format!("erro durante download HTTP: {e}")))?;
+            let n = stream.read(&mut buf[..read_cap]).map_err(|e| {
+                let _ = file.flush();
+                DomainError::Io(format!("erro durante download HTTP (conexão interrompida): {e}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -1401,16 +1894,26 @@ impl XboxConnectedService {
                 .map_err(|e| DomainError::Io(format!("erro ao gravar .part: {e}")))?;
             downloaded += n as u64;
             written_this_pass += n;
-            let _ = self.connected_repo.update_download_progress(
+            let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = ((written_this_pass as f64) / elapsed_secs) as i64;
+            let _ = self.connected_repo.update_download_progress_with_speed(
                 download_id,
                 DownloadStatus::Downloading,
                 i64::try_from(downloaded).unwrap_or(i64::MAX),
                 i64::try_from(total_expected.max(downloaded)).unwrap_or(i64::MAX),
+                speed_bps.max(0),
                 None,
             );
         }
         file.flush()
             .map_err(|e| DomainError::Io(format!("erro ao sincronizar .part: {e}")))?;
+
+        // Detect premature connection drop when server declared Content-Length/Content-Range
+        if total_expected > 0 && downloaded < total_expected {
+            return Err(DomainError::Io(format!(
+                "conexão interrompida antes do fim da transferência ({downloaded}/{total_expected} bytes recebidos) — retomável via HTTP Range"
+            )));
+        }
 
         Ok(TransferOutcome::Finished {
             downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
@@ -1449,6 +1952,7 @@ impl XboxConnectedService {
                 .map_err(|e| DomainError::Io(format!("falha criar .part: {e}")))?
         };
 
+        let started_at = Instant::now();
         let mut downloaded = resume_at;
         let mut written_this_pass = 0usize;
         let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
@@ -1456,6 +1960,7 @@ impl XboxConnectedService {
             match ctrl.load(Ordering::Acquire) {
                 CTRL_CANCEL => return Ok(TransferOutcome::Cancelled),
                 CTRL_PAUSE => {
+                    let _ = dst.flush();
                     return Ok(TransferOutcome::Paused {
                         downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
                         total: i64::try_from(total).unwrap_or(i64::MAX),
@@ -1466,6 +1971,7 @@ impl XboxConnectedService {
             let read_cap = if let Some(limit) = max_bytes_this_pass {
                 let rem = limit.saturating_sub(written_this_pass);
                 if rem == 0 {
+                    let _ = dst.flush();
                     return Ok(TransferOutcome::Paused {
                         downloaded: i64::try_from(downloaded).unwrap_or(i64::MAX),
                         total: i64::try_from(total).unwrap_or(i64::MAX),
@@ -1485,11 +1991,14 @@ impl XboxConnectedService {
                 .map_err(|e| DomainError::Io(format!("falha escrita .part: {e}")))?;
             downloaded += n as u64;
             written_this_pass += n;
-            let _ = self.connected_repo.update_download_progress(
+            let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = ((written_this_pass as f64) / elapsed_secs) as i64;
+            let _ = self.connected_repo.update_download_progress_with_speed(
                 download_id,
                 DownloadStatus::Downloading,
                 i64::try_from(downloaded).unwrap_or(i64::MAX),
                 i64::try_from(total).unwrap_or(i64::MAX),
+                speed_bps.max(0),
                 None,
             );
         }
@@ -1516,6 +2025,17 @@ impl XboxConnectedService {
     }
 
     fn resolve_configured_xenia(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        if let Ok(env_root) = std::env::var("UCH_XENIA_ROOT") {
+            let trimmed = env_root.trim();
+            if !trimmed.is_empty() {
+                let root_path = PathBuf::from(trimmed);
+                if root_path.is_dir() {
+                    let exe = root_path.join("xenia_canary.exe");
+                    let exe_opt = if exe.is_file() { Some(exe) } else { None };
+                    return (Some(root_path), exe_opt);
+                }
+            }
+        }
         let exe = self
             .repos
             .list_emulators()
@@ -1661,6 +2181,66 @@ fn parse_http_url(url: &str) -> Result<(String, String), DomainError> {
         format!("{authority}:80")
     };
     Ok((host_port, path.to_string()))
+}
+
+impl XboxMarketplaceBridge for XboxConnectedService {
+    fn acquire_free(
+        &self,
+        profile_id: &str,
+        item_id: &str,
+        source: &str,
+    ) -> Result<MarketplaceItemRecord, DomainError> {
+        self.acquire_marketplace_item_with_source(profile_id, item_id, source)
+    }
+
+    fn start_download(
+        &self,
+        profile_id: &str,
+        item_id: &str,
+    ) -> Result<XboxDownloadRecord, DomainError> {
+        XboxConnectedService::start_download(self, profile_id, item_id)
+    }
+
+    fn pause_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        XboxConnectedService::pause_download(self, download_id)
+    }
+
+    fn resume_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        XboxConnectedService::resume_download(self, download_id)
+    }
+
+    fn cancel_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        XboxConnectedService::cancel_download(self, download_id)
+    }
+
+    fn install_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        XboxConnectedService::install_download(self, download_id)
+    }
+
+    fn list_downloads(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<XboxDownloadRecord>, DomainError> {
+        XboxConnectedService::list_downloads(self, profile_id)
+    }
+
+    fn list_acquisitions(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<MarketplaceAcquisitionRecord>, DomainError> {
+        self.list_marketplace_acquisitions(profile_id)
+    }
+
+    fn list_installed_packages(
+        &self,
+        title_id_hex: Option<&str>,
+    ) -> Result<Vec<InstalledXboxPackageRecord>, DomainError> {
+        self.list_installed_xbox_packages(title_id_hex)
+    }
+
+    fn sync_local_packages(&self) -> Result<usize, DomainError> {
+        self.sync_local_xbox360_packages()
+    }
 }
 
 fn sanitize_download_filename(slug: &str, version: &str) -> String {

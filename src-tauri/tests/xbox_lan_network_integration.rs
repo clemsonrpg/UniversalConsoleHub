@@ -1164,7 +1164,7 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 9, "SQLite must be at schema version 9");
+            assert_eq!(ver, 10, "SQLite must be at schema version 10");
             for tbl in [
                 "xbox_live_avatar_manifests",
                 "xbox_live_avatar_inventory",
@@ -1221,6 +1221,12 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
         .create_auth_session(&p1.id, bearer, "Phase7-Console", 2)
         .expect("auth session");
     let auth_hdr = format!("Bearer {bearer}");
+
+    let bearer_p2 = "uch_xl_phase7_integration_token_p2";
+    connected_repo
+        .create_auth_session(&p2.id, bearer_p2, "Phase7-Console-P2", 2)
+        .expect("auth session p2");
+    let auth_hdr_p2 = format!("Bearer {bearer_p2}");
 
     // 2. Build a real synthetic XDBF FFFE07D1.gpd carrying 0x63E83FFF (1000-byte X_AVATAR_METADATA)
     let mut gpd = Vec::new();
@@ -1347,7 +1353,7 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
         hub.console_http.port(),
         "POST",
         "/api/v1/console/party/invite/respond",
-        &[("Authorization", &auth_hdr)],
+        &[("Authorization", &auth_hdr_p2)],
         Some(
             &serde_json::json!({"xuid": p2.xuid, "inviteId": incoming_id, "accept": true})
                 .to_string(),
@@ -1369,7 +1375,7 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
     let ninth = phase7_repo.join_party(&party_id, "E030000077AD8659", "Member9", "local-hub");
     assert!(ninth.is_err(), "9th party member must be rejected at cap 8");
 
-    // Transfer leader to p2, then kick Member8, then p1 leaves
+    // Transfer leader to p2, then kick Member8 (using p2's own Bearer token!), then p1 leaves
     let (tr_st, tr_resp) = http_call(
         "127.0.0.1",
         hub.console_http.port(),
@@ -1387,7 +1393,7 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
         hub.console_http.port(),
         "POST",
         "/api/v1/console/party/kick",
-        &[("Authorization", &auth_hdr)],
+        &[("Authorization", &auth_hdr_p2)],
         Some(&serde_json::json!({"xuid": p2.xuid, "partyId": party_id, "targetXuid": "E030000077AD8658"}).to_string()),
     );
     assert_eq!(kk_st, 200, "kick member failed: {kk_resp}");

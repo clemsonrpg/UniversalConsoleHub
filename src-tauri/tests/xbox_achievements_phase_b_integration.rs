@@ -208,7 +208,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9, "schema must be v9");
+        assert_eq!(ver, 10, "schema must be v10");
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -219,7 +219,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 59, "expected 59 STRICT tables at v9");
+        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
         for tbl in [
             "xbox_live_achievement_catalog",
             "xbox_live_achievement_sync_events",

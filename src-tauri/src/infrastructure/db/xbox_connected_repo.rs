@@ -8,11 +8,11 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::player::now_utc_rfc3339;
 use crate::domain::xbox_connected::{
-    validate_avatar_choice, validate_hex_color, DownloadStatus, MarketplaceContentType,
-    MarketplaceItemRecord, NetworkLayerKind, XboxAchievementComparisonDto,
-    XboxAchievementComparisonEntry, XboxAuthSessionRecord, XboxAvatarProfileRecord,
-    XboxDownloadRecord, XboxFriendRequestRecord, XboxNetworkLogEntry, XboxProfileFavoriteTitle,
-    XboxProfilePrivacyRecord,
+    validate_avatar_choice, validate_hex_color, DownloadStatus, InstalledXboxPackageRecord,
+    MarketplaceAcquisitionRecord, MarketplaceContentType, MarketplaceItemRecord, NetworkLayerKind,
+    XboxAchievementComparisonDto, XboxAchievementComparisonEntry, XboxAuthSessionRecord,
+    XboxAvatarProfileRecord, XboxDownloadRecord, XboxFriendRequestRecord, XboxNetworkLogEntry,
+    XboxProfileFavoriteTitle, XboxProfilePrivacyRecord,
 };
 use crate::domain::xbox_live::validate_xbox_title_id;
 
@@ -111,6 +111,15 @@ pub struct RegisterMarketplaceItemInput {
     pub content_type: MarketplaceContentType,
     pub category: String,
     pub title_id_hex: Option<String>,
+    pub media_id_hex: Option<String>,
+    pub content_id_hex: Option<String>,
+    pub stfs_content_type_hex: Option<String>,
+    pub original_filename: Option<String>,
+    pub dependencies: Vec<String>,
+    pub compatibility_status: String,
+    pub avatar_offer_id_hex: Option<String>,
+    pub avatar_asset_guid: Option<String>,
+    pub is_available: bool,
     pub version: String,
     pub price_label: String,
     pub is_free: bool,
@@ -123,6 +132,43 @@ pub struct RegisterMarketplaceItemInput {
     pub install_target_kind: String,
     pub source_origin: String,
     pub payload_metadata_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordAcquisitionInput {
+    pub profile_id: String,
+    pub item_key: String,
+    pub marketplace_item_id: Option<String>,
+    pub avatar_offer_id_hex: Option<String>,
+    pub title: String,
+    pub content_type: MarketplaceContentType,
+    pub category: String,
+    pub title_id_hex: Option<String>,
+    pub media_id_hex: Option<String>,
+    pub acquisition_source: String,
+    pub install_status: String,
+    pub installed_path: Option<String>,
+    pub sha256_verified: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordInstalledPackageInput {
+    pub profile_id: Option<String>,
+    pub marketplace_item_id: Option<String>,
+    pub title_id_hex: String,
+    pub media_id_hex: Option<String>,
+    pub content_id_hex: String,
+    pub stfs_content_type_hex: String,
+    pub display_name: String,
+    pub publisher: String,
+    pub original_filename: String,
+    pub installed_path: String,
+    pub backup_path: Option<String>,
+    pub file_size_bytes: i64,
+    pub sha256: String,
+    pub signature_kind: String,
+    pub recognition_status: String,
+    pub recognition_detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +375,10 @@ pub struct XboxConnectedRepository {
 impl XboxConnectedRepository {
     pub fn new(db: DatabaseManager) -> Self {
         Self { db }
+    }
+
+    pub fn db_clone(&self) -> DatabaseManager {
+        self.db.clone()
     }
 
     // -------------------------------------------------------------------------
@@ -1472,6 +1522,31 @@ impl XboxConnectedRepository {
         })
     }
 
+    const MARKETPLACE_SELECT_SQL: &'static str =
+        "SELECT m.id, m.slug, m.title, m.subtitle, m.description, m.publisher,
+                m.content_type, m.category, m.title_id_hex, m.version, m.price_label,
+                m.is_free, m.file_size_bytes, m.sha256_expected, m.download_url,
+                m.cover_path, m.screenshots_json, m.xenia_compatibility_note,
+                m.install_target_kind, m.source_origin, m.payload_metadata_json,
+                m.created_at, m.updated_at,
+                e.marketplace_item_id IS NOT NULL AS owned,
+                e.installed_version,
+                m.media_id_hex, m.content_id_hex, m.stfs_content_type_hex,
+                m.original_filename, m.dependencies_json, m.compatibility_status,
+                m.avatar_offer_id_hex, m.avatar_asset_guid, m.is_available
+         FROM xbox_live_marketplace_items m
+         LEFT JOIN xbox_live_profile_entitlements e
+           ON e.marketplace_item_id = m.id AND e.profile_id = ?1";
+
+    const DOWNLOAD_SELECT_SQL: &'static str =
+        "SELECT id, profile_id, marketplace_item_id, title, content_type,
+                source_url, local_temp_path, installed_path, backup_path,
+                status, bytes_downloaded, total_bytes, expected_sha256,
+                actual_sha256, integrity_verified, error_message,
+                started_at, updated_at, completed_at,
+                speed_bytes_per_sec, stage_label_pt, resumable, attempt_count
+         FROM xbox_live_downloads";
+
     pub fn list_marketplace_items(
         &self,
         active_profile_id: Option<&str>,
@@ -1484,37 +1559,30 @@ impl XboxConnectedRepository {
             .filter(|q| !q.is_empty())
             .map(|q| format!("%{}%", q.to_lowercase()));
 
+        let sql = format!(
+            "{}
+             WHERE (?2 IS NULL OR m.content_type = ?2)
+               AND (?3 IS NULL
+                    OR lower(m.title) LIKE ?3
+                    OR lower(m.subtitle) LIKE ?3
+                    OR lower(m.description) LIKE ?3
+                    OR lower(m.category) LIKE ?3)
+             ORDER BY CASE m.content_type
+                        WHEN 'avatar_item' THEN 0
+                        WHEN 'theme' THEN 1
+                        WHEN 'title_update' THEN 2
+                        WHEN 'dlc' THEN 3
+                        WHEN 'game' THEN 4
+                        WHEN 'addon' THEN 5
+                        ELSE 6
+                      END,
+                      m.title ASC",
+            Self::MARKETPLACE_SELECT_SQL
+        );
+
         self.db.with_connection(|conn| {
             let mut stmt = conn
-                .prepare(
-                    "SELECT m.id, m.slug, m.title, m.subtitle, m.description, m.publisher,
-                            m.content_type, m.category, m.title_id_hex, m.version, m.price_label,
-                            m.is_free, m.file_size_bytes, m.sha256_expected, m.download_url,
-                            m.cover_path, m.screenshots_json, m.xenia_compatibility_note,
-                            m.install_target_kind, m.source_origin, m.payload_metadata_json,
-                            m.created_at, m.updated_at,
-                            e.marketplace_item_id IS NOT NULL AS owned,
-                            e.installed_version
-                     FROM xbox_live_marketplace_items m
-                     LEFT JOIN xbox_live_profile_entitlements e
-                       ON e.marketplace_item_id = m.id AND e.profile_id = ?1
-                     WHERE (?2 IS NULL OR m.content_type = ?2)
-                       AND (?3 IS NULL
-                            OR lower(m.title) LIKE ?3
-                            OR lower(m.subtitle) LIKE ?3
-                            OR lower(m.description) LIKE ?3
-                            OR lower(m.category) LIKE ?3)
-                     ORDER BY CASE m.content_type
-                                WHEN 'avatar_item' THEN 0
-                                WHEN 'theme' THEN 1
-                                WHEN 'title_update' THEN 2
-                                WHEN 'dlc' THEN 3
-                                WHEN 'game' THEN 4
-                                WHEN 'addon' THEN 5
-                                ELSE 6
-                              END,
-                              m.title ASC",
-                )
+                .prepare(&sql)
                 .map_err(|e| DomainError::Database(e.to_string()))?;
 
             let rows = stmt
@@ -1532,26 +1600,46 @@ impl XboxConnectedRepository {
         })
     }
 
+    pub fn list_marketplace_items_for_title(
+        &self,
+        active_profile_id: Option<&str>,
+        title_id_hex: &str,
+    ) -> Result<Vec<MarketplaceItemRecord>, DomainError> {
+        let valid_tid = validate_xbox_title_id(title_id_hex)?;
+        let sql = format!(
+            "{}
+             WHERE upper(m.title_id_hex) = ?2
+             ORDER BY m.content_type ASC, m.title ASC",
+            Self::MARKETPLACE_SELECT_SQL
+        );
+        self.db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    params![active_profile_id.unwrap_or(""), valid_tid],
+                    Self::map_marketplace_row,
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| DomainError::Database(e.to_string()))??);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn get_marketplace_item(
         &self,
         item_id: &str,
         active_profile_id: Option<&str>,
     ) -> Result<MarketplaceItemRecord, DomainError> {
+        let sql = format!("{} WHERE m.id = ?2", Self::MARKETPLACE_SELECT_SQL);
         self.db.with_connection(|conn| {
             conn.query_row(
-                "SELECT m.id, m.slug, m.title, m.subtitle, m.description, m.publisher,
-                        m.content_type, m.category, m.title_id_hex, m.version, m.price_label,
-                        m.is_free, m.file_size_bytes, m.sha256_expected, m.download_url,
-                        m.cover_path, m.screenshots_json, m.xenia_compatibility_note,
-                        m.install_target_kind, m.source_origin, m.payload_metadata_json,
-                        m.created_at, m.updated_at,
-                        e.marketplace_item_id IS NOT NULL AS owned,
-                        e.installed_version
-                 FROM xbox_live_marketplace_items m
-                 LEFT JOIN xbox_live_profile_entitlements e
-                   ON e.marketplace_item_id = m.id AND e.profile_id = ?2
-                 WHERE m.id = ?1",
-                params![item_id, active_profile_id.unwrap_or("")],
+                &sql,
+                params![active_profile_id.unwrap_or(""), item_id],
                 Self::map_marketplace_row,
             )
             .optional()
@@ -1560,6 +1648,27 @@ impl XboxConnectedRepository {
             .ok_or_else(|| {
                 DomainError::NotFound(format!("item de Marketplace '{item_id}' não encontrado"))
             })
+        })
+    }
+
+    pub fn get_marketplace_item_by_slug(
+        &self,
+        slug: &str,
+        active_profile_id: Option<&str>,
+    ) -> Result<Option<MarketplaceItemRecord>, DomainError> {
+        let sql = format!(
+            "{} WHERE lower(m.slug) = lower(?2)",
+            Self::MARKETPLACE_SELECT_SQL
+        );
+        self.db.with_connection(|conn| {
+            conn.query_row(
+                &sql,
+                params![active_profile_id.unwrap_or(""), slug.trim()],
+                Self::map_marketplace_row,
+            )
+            .optional()
+            .map_err(|e| DomainError::Database(e.to_string()))?
+            .transpose()
         })
     }
 
@@ -1594,25 +1703,41 @@ impl XboxConnectedRepository {
             Some(t) if !t.trim().is_empty() => Some(validate_xbox_title_id(t)?),
             _ => None,
         };
+        let valid_mid = match input.media_id_hex.as_deref() {
+            Some(m) if !m.trim().is_empty() => Some(validate_xbox_title_id(m)?),
+            _ => None,
+        };
+        let valid_stfs_ct = match input.stfs_content_type_hex.as_deref() {
+            Some(c) if !c.trim().is_empty() => Some(validate_xbox_title_id(c)?),
+            _ => None,
+        };
         let id = Uuid::new_v4().to_string();
         let now = now_utc_rfc3339();
         let shots_json =
             serde_json::to_string(&input.screenshots).unwrap_or_else(|_| "[]".to_string());
+        let deps_json =
+            serde_json::to_string(&input.dependencies).unwrap_or_else(|_| "[]".to_string());
 
         let final_id = self.db.with_connection_mut(|conn| {
             conn.execute(
                 "INSERT INTO xbox_live_marketplace_items (
                     id, slug, title, subtitle, description, publisher, content_type, category,
-                    title_id_hex, version, price_label, is_free, file_size_bytes,
+                    title_id_hex, media_id_hex, content_id_hex, stfs_content_type_hex,
+                    original_filename, dependencies_json, compatibility_status,
+                    avatar_offer_id_hex, avatar_asset_guid, is_available,
+                    version, price_label, is_free, file_size_bytes,
                     sha256_expected, download_url, cover_path, screenshots_json,
                     xenia_compatibility_note, install_target_kind, source_origin,
                     payload_metadata_json, created_at, updated_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?22
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15,
+                    ?16, ?17, ?18,
+                    ?19, ?20, 1, ?21,
+                    ?22, ?23, ?24, ?25,
+                    ?26, ?27, ?28,
+                    ?29, ?30, ?30
                  )",
                 params![
                     id,
@@ -1632,17 +1757,29 @@ impl XboxConnectedRepository {
                         input.category.trim()
                     },
                     valid_tid,
+                    valid_mid,
+                    input.content_id_hex,
+                    valid_stfs_ct,
+                    input.original_filename,
+                    deps_json,
+                    if input.compatibility_status.trim().is_empty() {
+                        "compatible_hub"
+                    } else {
+                        input.compatibility_status.trim()
+                    },
+                    input.avatar_offer_id_hex,
+                    input.avatar_asset_guid,
+                    i64::from(input.is_available),
                     if input.version.trim().is_empty() {
                         "1.0.0"
                     } else {
                         input.version.trim()
                     },
                     if input.price_label.trim().is_empty() {
-                        "Gratuito (Autorizado)"
+                        "Grátis (Universal Live)"
                     } else {
                         input.price_label.trim()
                     },
-                    i64::from(input.is_free),
                     input.file_size_bytes.max(0),
                     input.sha256_expected.trim().to_ascii_lowercase(),
                     input.download_url.trim(),
@@ -1717,6 +1854,401 @@ impl XboxConnectedRepository {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Unified Free Acquisition / Purchase History ($0 / 0 MSP strictly enforced)
+    // -------------------------------------------------------------------------
+
+    pub fn record_acquisition(
+        &self,
+        input: &RecordAcquisitionInput,
+    ) -> Result<MarketplaceAcquisitionRecord, DomainError> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_utc_rfc3339();
+        let valid_tid = match input.title_id_hex.as_deref() {
+            Some(t) if !t.trim().is_empty() => Some(validate_xbox_title_id(t)?),
+            _ => None,
+        };
+        let valid_mid = match input.media_id_hex.as_deref() {
+            Some(m) if !m.trim().is_empty() => Some(validate_xbox_title_id(m)?),
+            _ => None,
+        };
+        let src = match input.acquisition_source.trim() {
+            "universal_live_marketplace"
+            | "retail_avatar_editor"
+            | "hub_local_import"
+            | "game_marketplace_ui" => input.acquisition_source.trim(),
+            _ => "universal_live_marketplace",
+        };
+        let ist = match input.install_status.trim() {
+            "acquired" | "downloading" | "installed" | "failed" => input.install_status.trim(),
+            _ => "acquired",
+        };
+        self.db.with_connection_mut(|conn| {
+            conn.execute(
+                "INSERT INTO xbox_live_marketplace_acquisitions (
+                    id, profile_id, item_key, marketplace_item_id, avatar_offer_id_hex,
+                    title, content_type, category, title_id_hex, media_id_hex,
+                    price_points, price_label, acquisition_source, install_status,
+                    installed_path, sha256_verified, acquired_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    0, 'Grátis', ?11, ?12,
+                    ?13, ?14, ?15, ?15
+                 )
+                 ON CONFLICT(profile_id, item_key) DO UPDATE SET
+                    marketplace_item_id = COALESCE(excluded.marketplace_item_id, xbox_live_marketplace_acquisitions.marketplace_item_id),
+                    avatar_offer_id_hex = COALESCE(excluded.avatar_offer_id_hex, xbox_live_marketplace_acquisitions.avatar_offer_id_hex),
+                    title = excluded.title,
+                    install_status = CASE
+                        WHEN excluded.install_status = 'installed' THEN 'installed'
+                        WHEN xbox_live_marketplace_acquisitions.install_status = 'installed' THEN 'installed'
+                        ELSE excluded.install_status
+                    END,
+                    installed_path = COALESCE(excluded.installed_path, xbox_live_marketplace_acquisitions.installed_path),
+                    sha256_verified = COALESCE(excluded.sha256_verified, xbox_live_marketplace_acquisitions.sha256_verified),
+                    updated_at = excluded.updated_at",
+                params![
+                    id,
+                    input.profile_id,
+                    input.item_key,
+                    input.marketplace_item_id,
+                    input.avatar_offer_id_hex,
+                    input.title.trim(),
+                    input.content_type.as_str(),
+                    if input.category.trim().is_empty() {
+                        "Geral"
+                    } else {
+                        input.category.trim()
+                    },
+                    valid_tid,
+                    valid_mid,
+                    src,
+                    ist,
+                    input.installed_path,
+                    input.sha256_verified,
+                    now,
+                ],
+            )
+            .map_err(|e| DomainError::Database(format!("record acquisition failed: {e}")))?;
+            Ok(())
+        })?;
+
+        self.list_acquisitions(&input.profile_id)?
+            .into_iter()
+            .find(|a| a.item_key == input.item_key)
+            .ok_or_else(|| DomainError::NotFound("registro de aquisição não encontrado".to_string()))
+    }
+
+    pub fn list_acquisitions(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<MarketplaceAcquisitionRecord>, DomainError> {
+        self.db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, profile_id, item_key, marketplace_item_id, avatar_offer_id_hex,
+                            title, content_type, category, title_id_hex, media_id_hex,
+                            price_points, price_label, acquisition_source, install_status,
+                            installed_path, sha256_verified, acquired_at, updated_at
+                     FROM xbox_live_marketplace_acquisitions
+                     WHERE profile_id = ?1
+                     ORDER BY acquired_at DESC
+                     LIMIT 256",
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![profile_id], |r| {
+                    let ct_raw: String = r.get(6)?;
+                    Ok(MarketplaceContentType::parse(&ct_raw).map(|content_type| {
+                        MarketplaceAcquisitionRecord {
+                            id: r.get(0).unwrap_or_default(),
+                            profile_id: r.get(1).unwrap_or_default(),
+                            item_key: r.get(2).unwrap_or_default(),
+                            marketplace_item_id: r.get(3).unwrap_or(None),
+                            avatar_offer_id_hex: r.get(4).unwrap_or(None),
+                            title: r.get(5).unwrap_or_default(),
+                            content_type,
+                            category: r.get(7).unwrap_or_default(),
+                            title_id_hex: r.get(8).unwrap_or(None),
+                            media_id_hex: r.get(9).unwrap_or(None),
+                            price_points: r.get(10).unwrap_or(0),
+                            price_label: r.get(11).unwrap_or_else(|_| "Grátis".into()),
+                            acquisition_source: r.get(12).unwrap_or_default(),
+                            install_status: r.get(13).unwrap_or_default(),
+                            installed_path: r.get(14).unwrap_or(None),
+                            sha256_verified: r.get(15).unwrap_or(None),
+                            acquired_at: r.get(16).unwrap_or_default(),
+                            updated_at: r.get(17).unwrap_or_default(),
+                        }
+                    }))
+                })
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| DomainError::Database(e.to_string()))??);
+            }
+            Ok(out)
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Verified Installed Xbox 360 Packages Registry
+    // -------------------------------------------------------------------------
+
+    pub fn record_installed_package(
+        &self,
+        input: &RecordInstalledPackageInput,
+    ) -> Result<InstalledXboxPackageRecord, DomainError> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_utc_rfc3339();
+        let valid_tid = validate_xbox_title_id(&input.title_id_hex)?;
+        let valid_mid = match input.media_id_hex.as_deref() {
+            Some(m) if !m.trim().is_empty() => Some(validate_xbox_title_id(m)?),
+            _ => None,
+        };
+        let valid_ct = validate_xbox_title_id(&input.stfs_content_type_hex)?;
+        let sig = match input.signature_kind.as_str() {
+            "CON " | "LIVE" | "PIRS" | "RAW" => input.signature_kind.as_str(),
+            _ => "RAW",
+        };
+        let rec_status = match input.recognition_status.as_str() {
+            "installed_unverified" | "recognized_by_xenia" | "recognized_in_game" | "blocked_by_drm" => {
+                input.recognition_status.as_str()
+            }
+            _ => "installed_unverified",
+        };
+
+        self.db.with_connection_mut(|conn| {
+            conn.execute(
+                "INSERT INTO xbox_live_installed_packages (
+                    id, profile_id, marketplace_item_id, title_id_hex, media_id_hex,
+                    content_id_hex, stfs_content_type_hex, display_name, publisher,
+                    original_filename, installed_path, backup_path, file_size_bytes,
+                    sha256, signature_kind, recognition_status, recognition_detail,
+                    installed_at, verified_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17,
+                    ?18, NULL
+                 )
+                 ON CONFLICT(installed_path) DO UPDATE SET
+                    profile_id = COALESCE(excluded.profile_id, xbox_live_installed_packages.profile_id),
+                    marketplace_item_id = COALESCE(excluded.marketplace_item_id, xbox_live_installed_packages.marketplace_item_id),
+                    content_id_hex = excluded.content_id_hex,
+                    display_name = excluded.display_name,
+                    backup_path = COALESCE(excluded.backup_path, xbox_live_installed_packages.backup_path),
+                    file_size_bytes = excluded.file_size_bytes,
+                    sha256 = excluded.sha256,
+                    signature_kind = excluded.signature_kind,
+                    recognition_status = excluded.recognition_status,
+                    recognition_detail = excluded.recognition_detail,
+                    installed_at = excluded.installed_at",
+                params![
+                    id,
+                    input.profile_id,
+                    input.marketplace_item_id,
+                    valid_tid,
+                    valid_mid,
+                    input.content_id_hex,
+                    valid_ct,
+                    input.display_name,
+                    input.publisher,
+                    input.original_filename,
+                    input.installed_path,
+                    input.backup_path,
+                    input.file_size_bytes.max(0),
+                    input.sha256,
+                    sig,
+                    rec_status,
+                    input.recognition_detail,
+                    now,
+                ],
+            )
+            .map_err(|e| DomainError::Database(format!("record installed package failed: {e}")))?;
+            Ok(())
+        })?;
+
+        self.list_installed_packages(Some(&valid_tid))?
+            .into_iter()
+            .find(|p| p.installed_path == input.installed_path)
+            .ok_or_else(|| DomainError::NotFound("pacote instalado não encontrado".to_string()))
+    }
+
+    pub fn update_installed_package_recognition(
+        &self,
+        installed_path: &str,
+        recognition_status: &str,
+        recognition_detail: &str,
+    ) -> Result<bool, DomainError> {
+        let valid_st = match recognition_status {
+            "installed_unverified" | "recognized_by_xenia" | "recognized_in_game" | "blocked_by_drm" => {
+                recognition_status
+            }
+            other => {
+                return Err(DomainError::Validation(format!(
+                    "status de reconhecimento inválido: '{other}'"
+                )));
+            }
+        };
+        let now = now_utc_rfc3339();
+        self.db.with_connection_mut(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE xbox_live_installed_packages
+                     SET recognition_status = ?1,
+                         recognition_detail = ?2,
+                         verified_at = ?3
+                     WHERE installed_path = ?4",
+                    params![valid_st, recognition_detail, now, installed_path],
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_installed_packages(
+        &self,
+        title_id_hex: Option<&str>,
+    ) -> Result<Vec<InstalledXboxPackageRecord>, DomainError> {
+        let tid_norm = match title_id_hex {
+            Some(t) if !t.trim().is_empty() => Some(validate_xbox_title_id(t)?),
+            _ => None,
+        };
+        self.db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, profile_id, marketplace_item_id, title_id_hex, media_id_hex,
+                            content_id_hex, stfs_content_type_hex, display_name, publisher,
+                            original_filename, installed_path, backup_path, file_size_bytes,
+                            sha256, signature_kind, recognition_status, recognition_detail,
+                            installed_at, verified_at
+                     FROM xbox_live_installed_packages
+                     WHERE (?1 IS NULL OR upper(title_id_hex) = ?1)
+                     ORDER BY installed_at DESC
+                     LIMIT 256",
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![tid_norm], |r| {
+                    Ok(InstalledXboxPackageRecord {
+                        id: r.get(0)?,
+                        profile_id: r.get(1)?,
+                        marketplace_item_id: r.get(2)?,
+                        title_id_hex: r.get(3)?,
+                        media_id_hex: r.get(4)?,
+                        content_id_hex: r.get(5)?,
+                        stfs_content_type_hex: r.get(6)?,
+                        display_name: r.get(7)?,
+                        publisher: r.get(8)?,
+                        original_filename: r.get(9)?,
+                        installed_path: r.get(10)?,
+                        backup_path: r.get(11)?,
+                        file_size_bytes: r.get(12)?,
+                        sha256: r.get(13)?,
+                        signature_kind: r.get(14)?,
+                        recognition_status: r.get(15)?,
+                        recognition_detail: r.get(16)?,
+                        installed_at: r.get(17)?,
+                        verified_at: r.get(18)?,
+                    })
+                })
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| DomainError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Download Manager Queue, Deduplication, Speed & Interrupted Recovery
+    // -------------------------------------------------------------------------
+
+    pub fn find_active_download(
+        &self,
+        profile_id: &str,
+        marketplace_item_id: &str,
+    ) -> Result<Option<XboxDownloadRecord>, DomainError> {
+        let sql = format!(
+            "{}
+             WHERE profile_id = ?1
+               AND marketplace_item_id = ?2
+               AND status IN ('queued', 'preparing', 'downloading', 'paused', 'verifying', 'installing')
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            Self::DOWNLOAD_SELECT_SQL
+        );
+        self.db.with_connection(|conn| {
+            conn.query_row(
+                &sql,
+                params![profile_id, marketplace_item_id],
+                Self::map_download_row,
+            )
+            .optional()
+            .map_err(|e| DomainError::Database(e.to_string()))?
+            .transpose()
+        })
+    }
+
+    /// Recovers any downloads that were mid-flight (`preparing`, `downloading`, `verifying`,
+    /// `installing`) when the Hub restarted, marking them safely `paused` (if `.part` exists
+    /// and is resumable) or `failed` with a clear recovery message.
+    pub fn recover_interrupted_downloads(&self) -> Result<usize, DomainError> {
+        let now = now_utc_rfc3339();
+        let active_rows = self.list_downloads(None)?;
+        let mut recovered = 0usize;
+        for dl in active_rows {
+            if !matches!(
+                dl.status,
+                DownloadStatus::Preparing
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Verifying
+                    | DownloadStatus::Installing
+            ) {
+                continue;
+            }
+            let has_part = !dl.local_temp_path.is_empty()
+                && std::path::Path::new(&dl.local_temp_path).is_file();
+            let (next_status, err_msg) = if has_part && dl.resumable {
+                (
+                    DownloadStatus::Paused,
+                    Some("Download interrompido recuperado após reinício — pronto para retomar."),
+                )
+            } else {
+                (
+                    DownloadStatus::Failed,
+                    Some("Download interrompido antes de gravar dados recuperáveis — inicie novamente."),
+                )
+            };
+            self.db.with_connection_mut(|conn| {
+                conn.execute(
+                    "UPDATE xbox_live_downloads
+                     SET status = ?1,
+                         stage_label_pt = ?2,
+                         speed_bytes_per_sec = 0,
+                         error_message = ?3,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    params![
+                        next_status.as_str(),
+                        next_status.label_pt_br(),
+                        err_msg,
+                        now,
+                        dl.id,
+                    ],
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+                Ok(())
+            })?;
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+
     pub fn create_download(
         &self,
         input: &CreateXboxDownloadInput,
@@ -1728,14 +2260,16 @@ impl XboxConnectedRepository {
                 "INSERT INTO xbox_live_downloads (
                     id, profile_id, marketplace_item_id, title, content_type,
                     source_url, local_temp_path, installed_path, backup_path,
-                    status, bytes_downloaded, total_bytes, expected_sha256,
-                    actual_sha256, integrity_verified, error_message,
+                    status, bytes_downloaded, total_bytes, speed_bytes_per_sec,
+                    stage_label_pt, resumable, attempt_count,
+                    expected_sha256, actual_sha256, integrity_verified, error_message,
                     started_at, updated_at, completed_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, NULL, NULL,
-                    'queued', 0, ?8, ?9,
-                    NULL, 0, NULL,
+                    'queued', 0, ?8, 0,
+                    'Aguardando', 1, 1,
+                    ?9, NULL, 0, NULL,
                     ?10, ?10, NULL
                  )",
                 params![
@@ -1765,25 +2299,63 @@ impl XboxConnectedRepository {
         total_bytes: i64,
         local_temp_path: Option<&str>,
     ) -> Result<(), DomainError> {
+        self.update_download_progress_with_speed(
+            download_id,
+            status,
+            bytes_downloaded,
+            total_bytes,
+            0,
+            local_temp_path,
+        )
+    }
+
+    pub fn update_download_progress_with_speed(
+        &self,
+        download_id: &str,
+        status: DownloadStatus,
+        bytes_downloaded: i64,
+        total_bytes: i64,
+        speed_bytes_per_sec: i64,
+        local_temp_path: Option<&str>,
+    ) -> Result<(), DomainError> {
         let now = now_utc_rfc3339();
         self.db.with_connection_mut(|conn| {
             conn.execute(
                 "UPDATE xbox_live_downloads
                  SET status = ?1,
-                     bytes_downloaded = ?2,
-                     total_bytes = MAX(total_bytes, ?3),
-                     local_temp_path = COALESCE(?4, local_temp_path),
+                     stage_label_pt = ?2,
+                     bytes_downloaded = ?3,
+                     total_bytes = MAX(total_bytes, ?4),
+                     speed_bytes_per_sec = ?5,
+                     local_temp_path = COALESCE(?6, local_temp_path),
                      error_message = NULL,
-                     updated_at = ?5
-                 WHERE id = ?6",
+                     updated_at = ?7
+                 WHERE id = ?8",
                 params![
                     status.as_str(),
+                    status.label_pt_br(),
                     bytes_downloaded.max(0),
                     total_bytes.max(0),
+                    speed_bytes_per_sec.max(0),
                     local_temp_path,
                     now,
                     download_id,
                 ],
+            )
+            .map_err(|e| DomainError::Database(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn increment_download_attempt(&self, download_id: &str) -> Result<(), DomainError> {
+        let now = now_utc_rfc3339();
+        self.db.with_connection_mut(|conn| {
+            conn.execute(
+                "UPDATE xbox_live_downloads
+                 SET attempt_count = attempt_count + 1,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![now, download_id],
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
             Ok(())
@@ -1802,8 +2374,10 @@ impl XboxConnectedRepository {
             conn.execute(
                 "UPDATE xbox_live_downloads
                  SET status = 'completed',
+                     stage_label_pt = 'Concluído',
                      bytes_downloaded = ?1,
                      total_bytes = MAX(total_bytes, ?1),
+                     speed_bytes_per_sec = 0,
                      actual_sha256 = ?2,
                      integrity_verified = ?3,
                      error_message = NULL,
@@ -1835,6 +2409,8 @@ impl XboxConnectedRepository {
             conn.execute(
                 "UPDATE xbox_live_downloads
                  SET status = 'installed',
+                     stage_label_pt = 'Concluído',
+                     speed_bytes_per_sec = 0,
                      installed_path = ?1,
                      backup_path = ?2,
                      error_message = NULL,
@@ -1859,10 +2435,18 @@ impl XboxConnectedRepository {
             conn.execute(
                 "UPDATE xbox_live_downloads
                  SET status = ?1,
-                     error_message = ?2,
-                     updated_at = ?3
-                 WHERE id = ?4",
-                params![status.as_str(), error_message, now, download_id],
+                     stage_label_pt = ?2,
+                     speed_bytes_per_sec = CASE WHEN ?1 IN ('downloading') THEN speed_bytes_per_sec ELSE 0 END,
+                     error_message = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![
+                    status.as_str(),
+                    status.label_pt_br(),
+                    error_message,
+                    now,
+                    download_id,
+                ],
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
             Ok(())
@@ -1871,24 +2455,15 @@ impl XboxConnectedRepository {
     }
 
     pub fn get_download(&self, download_id: &str) -> Result<XboxDownloadRecord, DomainError> {
+        let sql = format!("{} WHERE id = ?1", Self::DOWNLOAD_SELECT_SQL);
         self.db.with_connection(|conn| {
-            conn.query_row(
-                "SELECT id, profile_id, marketplace_item_id, title, content_type,
-                        source_url, local_temp_path, installed_path, backup_path,
-                        status, bytes_downloaded, total_bytes, expected_sha256,
-                        actual_sha256, integrity_verified, error_message,
-                        started_at, updated_at, completed_at
-                 FROM xbox_live_downloads
-                 WHERE id = ?1",
-                params![download_id],
-                Self::map_download_row,
-            )
-            .optional()
-            .map_err(|e| DomainError::Database(e.to_string()))?
-            .transpose()?
-            .ok_or_else(|| {
-                DomainError::NotFound(format!("download '{download_id}' não encontrado"))
-            })
+            conn.query_row(&sql, params![download_id], Self::map_download_row)
+                .optional()
+                .map_err(|e| DomainError::Database(e.to_string()))?
+                .transpose()?
+                .ok_or_else(|| {
+                    DomainError::NotFound(format!("download '{download_id}' não encontrado"))
+                })
         })
     }
 
@@ -1896,19 +2471,16 @@ impl XboxConnectedRepository {
         &self,
         profile_id: Option<&str>,
     ) -> Result<Vec<XboxDownloadRecord>, DomainError> {
+        let sql = format!(
+            "{}
+             WHERE (?1 IS NULL OR profile_id = ?1)
+             ORDER BY updated_at DESC
+             LIMIT 64",
+            Self::DOWNLOAD_SELECT_SQL
+        );
         self.db.with_connection(|conn| {
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, profile_id, marketplace_item_id, title, content_type,
-                            source_url, local_temp_path, installed_path, backup_path,
-                            status, bytes_downloaded, total_bytes, expected_sha256,
-                            actual_sha256, integrity_verified, error_message,
-                            started_at, updated_at, completed_at
-                     FROM xbox_live_downloads
-                     WHERE (?1 IS NULL OR profile_id = ?1)
-                     ORDER BY updated_at DESC
-                     LIMIT 64",
-                )
+                .prepare(&sql)
                 .map_err(|e| DomainError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(params![profile_id], Self::map_download_row)
@@ -2053,6 +2625,8 @@ impl XboxConnectedRepository {
         let ct_raw: String = row.get(6)?;
         let shots_raw: String = row.get(16)?;
         let screenshots: Vec<String> = serde_json::from_str(&shots_raw).unwrap_or_default();
+        let deps_raw: String = row.get(29).unwrap_or_else(|_| "[]".to_string());
+        let dependencies: Vec<String> = serde_json::from_str(&deps_raw).unwrap_or_default();
         Ok(
             MarketplaceContentType::parse(&ct_raw).map(|content_type| MarketplaceItemRecord {
                 id: row.get(0).unwrap_or_default(),
@@ -2064,6 +2638,17 @@ impl XboxConnectedRepository {
                 content_type,
                 category: row.get(7).unwrap_or_default(),
                 title_id_hex: row.get(8).unwrap_or(None),
+                media_id_hex: row.get(25).unwrap_or(None),
+                content_id_hex: row.get(26).unwrap_or(None),
+                stfs_content_type_hex: row.get(27).unwrap_or(None),
+                original_filename: row.get(28).unwrap_or(None),
+                dependencies,
+                compatibility_status: row
+                    .get(30)
+                    .unwrap_or_else(|_| "compatible_hub".to_string()),
+                avatar_offer_id_hex: row.get(31).unwrap_or(None),
+                avatar_asset_guid: row.get(32).unwrap_or(None),
+                is_available: row.get::<_, i64>(33).unwrap_or(1) != 0,
                 version: row.get(9).unwrap_or_default(),
                 price_label: row.get(10).unwrap_or_default(),
                 is_free: row.get::<_, i64>(11).unwrap_or(1) != 0,
@@ -2110,9 +2695,15 @@ impl XboxConnectedRepository {
                 installed_path: row.get(7).unwrap_or(None),
                 backup_path: row.get(8).unwrap_or(None),
                 status,
+                stage_label_pt: row
+                    .get(20)
+                    .unwrap_or_else(|_| status.label_pt_br().to_string()),
                 bytes_downloaded: downloaded,
                 total_bytes: total,
+                speed_bytes_per_sec: row.get(19).unwrap_or(0),
                 progress_percent,
+                resumable: row.get::<_, i64>(21).unwrap_or(1) != 0,
+                attempt_count: row.get(22).unwrap_or(1),
                 expected_sha256: row.get(12).unwrap_or_default(),
                 actual_sha256: row.get(13).unwrap_or(None),
                 integrity_verified: row.get::<_, i64>(14).unwrap_or(0) != 0,

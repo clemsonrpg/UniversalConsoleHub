@@ -1329,9 +1329,11 @@ export type MarketplaceContentType =
 
 export type DownloadStatus =
   | 'queued'
+  | 'preparing'
   | 'downloading'
   | 'paused'
   | 'verifying'
+  | 'installing'
   | 'completed'
   | 'installed'
   | 'failed'

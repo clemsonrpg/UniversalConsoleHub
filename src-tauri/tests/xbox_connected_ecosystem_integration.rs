@@ -97,7 +97,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9);
+        assert_eq!(ver, 10);
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -108,7 +108,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 59, "expected 59 STRICT tables at v9");
+        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
         for t in [
             "xbox_live_auth_sessions",
             "xbox_live_avatar_profiles",

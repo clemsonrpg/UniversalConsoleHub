@@ -614,7 +614,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                         <button>A</button>
                         <action>EpixCmd</action>
                         <cmd>EcNavToEpixManifest</cmd>
-                        <param>{base}/epix/marketplace.xml</param>
+                        <param>{base}/epix/marketplace/cat-dlc.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
@@ -1316,69 +1316,140 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     xml
 }
 
-/// Builds the Universal Marketplace EPIX sub-manifest navigated natively inside Metro 17559.
+/// Lightweight view model for rendering real Marketplace catalog items inside authentic
+/// Retail 17559 `dash.xex` EPIX manifests (strictly real legal items — never fabricated).
+#[derive(Debug, Clone)]
+pub struct EpixMarketplaceItem {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub subtitle: String,
+    pub category: String,
+    pub content_type: String,
+    pub title_id_hex: Option<String>,
+    pub media_id_hex: Option<String>,
+    pub version: String,
+    pub file_size_bytes: i64,
+    pub owned: bool,
+    pub installed: bool,
+    pub has_real_thumb: bool,
+}
+
+/// Builds the authentic Retail 17559 Xbox Games Store / Marketplace root EPIX manifest
+/// (`Template8HD.xur`) preserving native Metro navigation, sounds, focus, and B-button back.
 pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> String {
     let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
-    let item1 = snap
-        .featured_catalog_titles
-        .first()
-        .map(|s| xml_escape(s))
-        .unwrap_or_else(|| "Catalogo Legal Hub".to_string());
-    let item2 = snap
-        .featured_catalog_titles
-        .get(1)
-        .map(|s| xml_escape(s))
-        .unwrap_or_else(|| "Temas &amp; Avatares".to_string());
 
     format!(
         r##"<manifest>
-    <id>universal_marketplace</id>
-    <description>Universal Live Marketplace</description>
+    <id>xbox_games_marketplace</id>
+    <description>Loja Xbox</description>
     <defaultchannelid>MARKETPLACE</defaultchannelid>
     <channel>
         <id>MARKETPLACE</id>
-        <channeldef layouttemplate="epix://Template20HD.xur">
-            <description>Universal Marketplace ({count} itens)</description>
+        <channeldef layouttemplate="epix://Template8HD.xur">
+            <description>Loja Xbox (Gratis)</description>
+
+            <!-- Slot 1 (0,0) 174x130: Jogos e Demos -->
             <slotgroup>
                 <slot>
-                    <name>Abrir Loja</name>
-                    <description>Abrir Catalogo Interativo</description>
-                    <shallowimg>{base}/assets/marketplace-live.png</shallowimg>
+                    <name>Jogos e Demos</name>
+                    <description>Jogos e Demos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gond.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/cat-games.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
+
+            <!-- Slot 2 (178,0) 263x197: Complementos e DLC -->
             <slotgroup>
                 <slot>
-                    <name>Destaque 1</name>
-                    <description>{item1}</description>
-                    <shallowimg>{base}/assets/home-hero.png</shallowimg>
+                    <name>Complementos e DLC</name>
+                    <description>Complementos e DLC</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gameaddon.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcConnectToLive</cmd>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/cat-dlc.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
+
+            <!-- Slot 3 (445,0) 231x130: Loja Xbox Avatar (Catalogo Unificado Gratis) -->
             <slotgroup>
                 <slot>
-                    <name>Destaque 2</name>
-                    <description>{item2}</description>
-                    <shallowimg>{base}/assets/profile-live.png</shallowimg>
+                    <name>Loja de Avatar</name>
+                    <description>Loja Xbox Avatar</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_marketplace.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
-                        <cmd>EcShowGamerCard</cmd>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/cat-avatar.xml</param>
                     </onclick>
                 </slot>
             </slotgroup>
+
+            <!-- Slot 4 (0,134) 174x130: Title Updates -->
+            <slotgroup>
+                <slot>
+                    <name>Title Updates</name>
+                    <description>Atualizacoes (TU)</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_controller.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/cat-tu.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 5 (445,134) 231x130: Temas e Personalizacao -->
+            <slotgroup>
+                <slot>
+                    <name>Temas</name>
+                    <description>Temas e Personalizacao</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_pic.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/cat-themes.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 6 (0,268) 174x130: Voltar -->
             <slotgroup>
                 <slot>
                     <name>Voltar</name>
-                    <description>Voltar para Inicio</description>
+                    <description>Voltar</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1391,11 +1462,458 @@ pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) 
                     </onclick>
                 </slot>
             </slotgroup>
+
+            <!-- Slot 7 (178,201) 263x197: Downloads Ativos -->
+            <slotgroup>
+                <slot>
+                    <name>Downloads Ativos</name>
+                    <description>Downloads Ativos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/active-downloads.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+
+            <!-- Slot 8 (445,268) 231x130: Historico de Aquisicoes -->
+            <slotgroup>
+                <slot>
+                    <name>Historico</name>
+                    <description>Historico de Aquisicoes</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/purchase-history.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+        </channeldef>
+    </channel>
+</manifest>
+"##
+    )
+}
+
+/// Builds a Retail 17559 EPIX category sub-manifest displaying ONLY real legal items for the
+/// requested category — or an honest empty state when no legal local packages are present.
+pub fn build_marketplace_category_manifest_xml(
+    category_id: &str,
+    category_title: &str,
+    items: &[EpixMarketplaceItem],
+    snap: &UniversalLiveDashboardSnapshot,
+) -> String {
+    let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
+    let mut slots_xml = String::new();
+
+    if items.is_empty() {
+        // Honest empty state inside original Metro 17559 EPIX UI — NEVER invent fake products!
+        slots_xml.push_str(&format!(
+            r##"            <slotgroup>
+                <slot>
+                    <name>Categoria Vazia</name>
+                    <description>Nenhum conteudo legal disponivel</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_marketplace.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-browse-{cat}.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <slotgroup>
+                <slot>
+                    <name>Downloads Ativos</name>
+                    <description>Downloads Ativos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/active-downloads.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <slotgroup>
+                <slot>
+                    <name>Historico</name>
+                    <description>Historico de Aquisicoes</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/purchase-history.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <slotgroup>
+                <slot>
+                    <name>Voltar</name>
+                    <description>Voltar para Loja Xbox</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_cancel.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavBack</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>"##,
+            cat = xml_escape(category_id),
+        ));
+    } else {
+        for it in items.iter().take(6) {
+            let status_tag = if it.installed {
+                "Instalado"
+            } else if it.owned {
+                "Adquirido"
+            } else {
+                "Gratis"
+            };
+            let label = format!("{} ({})", it.title, status_tag);
+            let visual_xml = if it.has_real_thumb {
+                format!(
+                    "                    <shallowimg>{base}/marketplace/thumb/{}.png</shallowimg>",
+                    xml_escape(&it.id)
+                )
+            } else {
+                let icon = match it.content_type.as_str() {
+                    "game" => "common://ico_64x_gond.png",
+                    "dlc" | "addon" => "common://ico_64x_gameaddon.png",
+                    "theme" => "common://ico_64x_pic.png",
+                    "avatar_item" => "common://ico_64x_marketplace.png",
+                    _ => "common://ico_64x_controller.png",
+                };
+                format!(
+                    r##"                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>{icon}</param>
+                    </deepasset>"##
+                )
+            };
+            slots_xml.push_str(&format!(
+                r##"            <slotgroup>
+                <slot>
+                    <name>{name}</name>
+                    <description>{desc}</description>
+{visual_xml}
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/item/{item_id}.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+"##,
+                name = xml_escape(&it.slug),
+                desc = xml_escape(&label),
+                item_id = xml_escape(&it.id),
+            ));
+        }
+        slots_xml.push_str(&format!(
+            r##"            <slotgroup>
+                <slot>
+                    <name>Downloads Ativos</name>
+                    <description>Downloads Ativos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/active-downloads.xml</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <slotgroup>
+                <slot>
+                    <name>Voltar</name>
+                    <description>Voltar para Loja Xbox</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_cancel.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavBack</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>"##
+        ));
+    }
+
+    let layout = if items.is_empty() {
+        "epix://Template20HD.xur"
+    } else {
+        "epix://Template8HD.xur"
+    };
+    format!(
+        r##"<manifest>
+    <id>xbox_marketplace_{cat}</id>
+    <description>{title}</description>
+    <defaultchannelid>CATEGORY</defaultchannelid>
+    <channel>
+        <id>CATEGORY</id>
+        <channeldef layouttemplate="{layout}">
+            <description>{title} ({count})</description>
+{slots_xml}
         </channeldef>
     </channel>
 </manifest>
 "##,
-        count = snap.marketplace_items_count,
+        cat = xml_escape(category_id),
+        title = xml_escape(category_title),
+        count = items.len(),
+    )
+}
+
+/// Builds an authentic Retail 17559 EPIX Product Detail page for a real catalog item,
+/// providing `$0 / Grátis` free acquisition, full metadata sheet, Active Downloads queue,
+/// Purchase History, and native B-button Back navigation.
+pub fn build_marketplace_item_detail_manifest_xml(
+    item: &EpixMarketplaceItem,
+    snap: &UniversalLiveDashboardSnapshot,
+) -> String {
+    let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
+    let action_label = if item.installed {
+        "Instalado — Rebaixar (Gratis)"
+    } else if item.owned {
+        "Baixar Novamente (Gratis)"
+    } else {
+        "Adquirir e Baixar (Gratis)"
+    };
+    let size_label = if item.file_size_bytes >= 1024 * 1024 {
+        format!("{:.1} MB", item.file_size_bytes as f64 / (1024.0 * 1024.0))
+    } else if item.file_size_bytes >= 1024 {
+        format!("{} KB", item.file_size_bytes / 1024)
+    } else {
+        format!("{} B", item.file_size_bytes)
+    };
+    let tid_label = item
+        .title_id_hex
+        .as_deref()
+        .map(|t| format!("TID {t}"))
+        .unwrap_or_else(|| "Conteudo Local".to_string());
+    let hero_visual = if item.has_real_thumb {
+        format!(
+            "                    <shallowimg>{base}/marketplace/thumb/{}.png</shallowimg>",
+            xml_escape(&item.id)
+        )
+    } else {
+        r##"                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_marketplace.png</param>
+                    </deepasset>"##
+            .to_string()
+    };
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1);
+    let pub_label = if item.category.trim().is_empty() {
+        "Universal Live".to_string()
+    } else {
+        item.category.clone()
+    };
+
+    format!(
+        r##"<manifest>
+    <id>xbox_marketplace_item_{slug}_{nonce}</id>
+    <description>{title}</description>
+    <defaultchannelid>DETAILS_{nonce}</defaultchannelid>
+    <channel>
+        <id>DETAILS_{nonce}</id>
+        <channeldef layouttemplate="epix://Template8HD.xur">
+            <description>{title} — Gratis (0 MSP)</description>
+            <!-- Slot 1 (0,0) 174x130: Primary Free Acquisition / Download CTA -->
+            <slotgroup>
+                <slot>
+                    <name>Adquirir e Baixar</name>
+                    <description>{action_label}</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_marketplace.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-acquire/{id}.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 2 (178,0) 263x197: Real Embedded STFS Cover Art -->
+            <slotgroup>
+                <slot>
+                    <name>Capa do Produto</name>
+                    <description>{title}</description>
+{hero_visual}
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-acquire/{id}.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 3 (445,0) 231x130: Product Metadata Sheet -->
+            <slotgroup>
+                <slot>
+                    <name>Detalhes</name>
+                    <description>Ficha: {tid_label} | {size_label}</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gameaddon.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-details/{id}.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 4 (0,134) 174x130: Publisher and Version -->
+            <slotgroup>
+                <slot>
+                    <name>Publicador</name>
+                    <description>{pub_label} (v{ver})</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_controller.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-details/{id}.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 5 (445,134) 231x130: Price ($0 / Gratis) -->
+            <slotgroup>
+                <slot>
+                    <name>Preco</name>
+                    <description>Gratis (0 MSP — Universal Live)</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_gond.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/action-acquire/{id}.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 6 (0,268) 174x130: Voltar -->
+            <slotgroup>
+                <slot>
+                    <name>Voltar</name>
+                    <description>Voltar</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_cancel.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavBack</cmd>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 7 (178,201) 263x197: Downloads Ativos -->
+            <slotgroup>
+                <slot>
+                    <name>Downloads Ativos</name>
+                    <description>Downloads Ativos</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_clock.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/active-downloads.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+            <!-- Slot 8 (445,268) 231x130: Historico de Aquisicoes -->
+            <slotgroup>
+                <slot>
+                    <name>Historico</name>
+                    <description>Historico de Aquisicoes</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_overlay_bookmark.png</param>
+                    </deepasset>
+                    <onclick>
+                        <button>A</button>
+                        <action>EpixCmd</action>
+                        <cmd>EcNavToEpixManifest</cmd>
+                        <param>{base}/epix/marketplace/purchase-history.xml?t={nonce}</param>
+                    </onclick>
+                </slot>
+            </slotgroup>
+        </channeldef>
+    </channel>
+</manifest>
+"##,
+        slug = xml_escape(&item.slug),
+        title = xml_escape(&item.title),
+        action_label = xml_escape(action_label),
+        tid_label = xml_escape(&tid_label),
+        size_label = xml_escape(&size_label),
+        pub_label = xml_escape(&pub_label),
+        id = xml_escape(&item.id),
+        ver = xml_escape(&item.version),
     )
 }
 

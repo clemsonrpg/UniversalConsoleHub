@@ -10,3 +10,4 @@ pub mod window_manager;
 pub mod windows_gamepad;
 pub mod xbox_lan_network;
 pub mod xbox_live_http_server;
+pub mod xbox_package_inspector;

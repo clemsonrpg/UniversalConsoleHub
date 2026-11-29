@@ -219,7 +219,7 @@ fn seed_defaults_idempotently_upgrades_xbox360_to_phase_5_live_preserving_v4_sch
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9, "SQLite schema must be at v9 (59 STRICT tables)");
+        assert_eq!(ver, 10, "SQLite schema must be at v10 (61 STRICT tables)");
         Ok(())
     })
     .unwrap();
