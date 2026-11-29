@@ -1514,3 +1514,336 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
 
     hub.shutdown();
 }
+
+/// Real backend Layer 2 integration test for the complete Xbox 360 Avatar System & Free Avatar Store:
+/// - Real SQLite v8 (`xbox_live_avatar_manifests`, `xbox_live_avatar_inventory`)
+/// - Real HTTP/1.1 loopback server (`127.0.0.1`, zero external Microsoft calls)
+/// - Synthetic valid Retail 17559 `AvatarAssetPack.toc`, `FFFE07D1.gpd` (`0x63E80044`, ns=3),
+///   and user-supplied STFS `0x00009000` package with embedded PNG thumbnail (zero proprietary assets).
+#[test]
+fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+
+    let hub = IsolatedHubInstance::start("AvatarStore-Int", 36990, 36991, 36992, 30778);
+    let connected_repo = XboxConnectedRepository::new(hub.db.clone());
+
+    // Create an isolated synthetic Xenia root and point the DB's xenia emulator record to it
+    let xenia_root = hub._dir.path().join("xenia_synth_root");
+    let toc_dir = xenia_root
+        .join("systems")
+        .join("17559")
+        .join("_packages")
+        .join("FFFE07DF00000002");
+    std::fs::create_dir_all(&toc_dir).expect("create synth toc dir");
+    std::fs::write(xenia_root.join("xenia_canary.exe"), b"MZ").expect("touch dummy exe");
+    std::fs::write(
+        xenia_root
+            .join("systems")
+            .join("17559")
+            .join("AvatarEditor.xex"),
+        b"XEX2",
+    )
+    .expect("touch dummy AvatarEditor");
+
+    // Point the isolated SQLite `emulators` Xenia entry to our synthetic Xenia root (thread-safe, no env mutation)
+    let exe_str = xenia_root
+        .join("xenia_canary.exe")
+        .to_string_lossy()
+        .to_string();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    hub.db
+        .with_connection(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE emulators SET executable_path = ?1, updated_at = ?2 WHERE lower(slug) LIKE '%xenia%'",
+                    rusqlite::params![exe_str, now],
+                )
+                .expect("update xenia emulator path");
+            if updated == 0 {
+                let console_id: String = conn
+                    .query_row("SELECT id FROM consoles LIMIT 1", [], |r| r.get(0))
+                    .expect("console_id");
+                conn.execute(
+                    "INSERT INTO emulators (id, slug, name, console_id, executable_path, integration_phase, capabilities_json, updated_at)
+                     VALUES (?1, 'xenia_guide_hud', 'Xenia Synth', ?2, ?3, 'implemented', '{}', ?4)",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), console_id, exe_str, now],
+                )
+                .expect("insert xenia_guide_hud row");
+            }
+            Ok(())
+        })
+        .expect("configure synthetic xenia emulator");
+
+    // 1. Build synthetic valid Retail 17559 AvatarAssetPack.toc (2 wearable STRB entries: pants + shirt)
+    let pack_ts: u64 = 0x01C8_F109_A19C_B2E0;
+    let entry_count: u32 = 2;
+    let tbl_end = 0x28usize + (entry_count as usize) * 0x10C;
+    let mut toc = vec![0u8; tbl_end];
+    toc[0x10..0x18].copy_from_slice(&pack_ts.to_be_bytes());
+    toc[0x1C..0x20].copy_from_slice(&entry_count.to_be_bytes());
+
+    let push_utf16be = |buf: &mut Vec<u8>, s: &str| -> u32 {
+        let off = buf.len() as u32;
+        for u in s.encode_utf16() {
+            buf.extend_from_slice(&u.to_be_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        off
+    };
+
+    let pants_en = push_utf16be(&mut toc, "Cargo Pants");
+    let pants_pt = push_utf16be(&mut toc, "Calça Cargo");
+    let shirt_en = push_utf16be(&mut toc, "Monkey Tee");
+    let shirt_pt = push_utf16be(&mut toc, "Camiseta Macaco");
+
+    let pants_strb_off = toc.len() as u32;
+    let pants_strb = b"STRB\x01\x00SYNTH_PANTS_3D_PAYLOAD_0001";
+    toc.extend_from_slice(pants_strb);
+    let shirt_strb_off = toc.len() as u32;
+    let shirt_strb = b"STRB\x01\x00SYNTH_SHIRT_3D_PAYLOAD_0002";
+    toc.extend_from_slice(shirt_strb);
+
+    // Entry 0: Pants (mask=0x10, body=1)
+    let e0 = 0x28usize;
+    toc[e0..e0 + 4].copy_from_slice(&pants_strb_off.to_be_bytes());
+    toc[e0 + 4..e0 + 8].copy_from_slice(&(pants_strb.len() as u32).to_be_bytes());
+    toc[e0 + 8..e0 + 12].copy_from_slice(&0x0000_0010u32.to_be_bytes());
+    toc[e0 + 12] = 1;
+    toc[e0 + 0xC4..e0 + 0xC8].copy_from_slice(&pants_en.to_be_bytes());
+    toc[e0 + 0xE8..e0 + 0xEC].copy_from_slice(&pants_pt.to_be_bytes());
+
+    // Entry 1: Shirt (mask=0x08, body=3)
+    let e1 = 0x28usize + 0x10C;
+    toc[e1..e1 + 4].copy_from_slice(&shirt_strb_off.to_be_bytes());
+    toc[e1 + 4..e1 + 8].copy_from_slice(&(shirt_strb.len() as u32).to_be_bytes());
+    toc[e1 + 8..e1 + 12].copy_from_slice(&0x0000_0008u32.to_be_bytes());
+    toc[e1 + 12] = 3;
+    toc[e1 + 0xC4..e1 + 0xC8].copy_from_slice(&shirt_en.to_be_bytes());
+    toc[e1 + 0xE8..e1 + 0xEC].copy_from_slice(&shirt_pt.to_be_bytes());
+
+    std::fs::write(toc_dir.join("AvatarAssetPack.toc"), &toc).expect("write synth toc");
+
+    // 2. Create two isolated profiles (Profile A + Profile B)
+    let p_a = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "AvatarTesterA".into(),
+            custom_xuid: Some("E0300000AABBCC01".into()),
+            motto: Some("Avatar Studio".into()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create profile A");
+    let _p_b = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "AvatarTesterB".into(),
+            custom_xuid: Some("E0300000AABBCC02".into()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("create profile B");
+    let bearer = "uch_xl_avatar_store_int_token";
+    connected_repo
+        .create_auth_session(&p_a.id, bearer, "AvatarStoreIntTest", 2)
+        .expect("create bearer session");
+    let auth_hdr = format!("Bearer {bearer}");
+
+    // 3. Write synthetic valid Retail 17559 FFFE07D1.gpd (XDBF ns=3, Setting ID 0x63E80044, 1000B metadata)
+    let gpd_dir = xenia_root
+        .join("hdd")
+        .join("Partition1")
+        .join("Content")
+        .join("E0300000AABBCC01")
+        .join("FFFE07D1")
+        .join("00010000")
+        .join("E0300000AABBCC01.stfs");
+    std::fs::create_dir_all(&gpd_dir).expect("create synth gpd dir");
+    let mut gpd = Vec::new();
+    gpd.extend_from_slice(b"XDBF");
+    gpd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    gpd.extend_from_slice(&1u32.to_be_bytes()); // entry_table_len
+    gpd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    gpd.extend_from_slice(&0u32.to_be_bytes()); // free_table_len
+    gpd.extend_from_slice(&0u32.to_be_bytes()); // free_count
+    gpd.extend_from_slice(&3u16.to_be_bytes()); // ns=3 (Settings)
+    gpd.extend_from_slice(&0x63E8_0044u64.to_be_bytes());
+    gpd.extend_from_slice(&0u32.to_be_bytes()); // offset
+    gpd.extend_from_slice(&1024u32.to_be_bytes()); // 24B setting hdr + 1000B metadata
+    let mut setting_hdr = [0u8; 24];
+    setting_hdr[0..4].copy_from_slice(&0x63E8_0044u32.to_be_bytes());
+    setting_hdr[8] = 6; // X_USER_DATA_TYPE::BINARY
+    setting_hdr[16..20].copy_from_slice(&1000u32.to_be_bytes());
+    gpd.extend_from_slice(&setting_hdr);
+    let mut meta_1000 = vec![0x42u8; 1000];
+    meta_1000[0..4].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    gpd.extend_from_slice(&meta_1000);
+    std::fs::write(gpd_dir.join("FFFE07D1.gpd"), &gpd).expect("write synth gpd");
+
+    // 4. POST /api/v1/console/avatar/sync-gpd -> parses 0x63E80044 & persists to SQLite
+    let (sync_st, sync_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/sync-gpd",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E0300000AABBCC01"}"#),
+    );
+    assert_eq!(sync_st, 200, "sync-gpd failed: {sync_body}");
+    let sync_json: serde_json::Value = serde_json::from_str(&sync_body).unwrap();
+    assert_eq!(sync_json["synced"], true);
+    assert_eq!(sync_json["runtimeAssets"]["wearableCatalogCount"], 2);
+    assert_eq!(
+        sync_json["manifest"]["manifestHex"].as_str().unwrap().len(),
+        2000
+    );
+
+    // 5. GET /api/v1/universal-live/avatar-store/pt-BR/avatarmarketplace.xml (Retail 17559 Epix grammar)
+    let (epix_st, epix_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/avatar-store/pt-BR/avatarmarketplace.xml",
+        &[],
+        None,
+    );
+    assert_eq!(epix_st, 200);
+    assert!(epix_body.contains("<name>AvatarChannelMarker</name>"));
+    assert!(epix_body.contains("<value>true</value>"));
+    assert!(epix_body.contains("<param>AvatarEditor.xex</param>"));
+    assert!(!epix_body.contains("xboxlive.com"));
+    assert!(!epix_body.contains("microsoft.com"));
+
+    // 6. GET /Catalog/Catalog.asmx/Query?methodName=FindGameOffers&CategoryIds=13250 -> $0 / Grátis!
+    let (cat_st, cat_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/Catalog/Catalog.asmx/Query?methodName=FindGameOffers&Names=Locale&Values=pt-BR&Names=AvatarBodyTypes&Values=1&Names=CategoryIds&Values=13250",
+        &[],
+        None,
+    );
+    assert_eq!(cat_st, 200);
+    assert!(cat_body.contains("Calça Cargo"));
+    assert!(cat_body.contains("<price>0</price>"));
+    assert!(cat_body.contains("<priceText>Grátis</priceText>"));
+    assert!(cat_body.contains("00000010-0000-0001-c1c8-f109a19cb2e0"));
+    assert!(!cat_body.contains("xboxlive.com"));
+
+    // 7. GET /global/t.584d07d1/avataritem/<guid>/128 -> valid PNG bytes
+    let (icon_st, icon_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/global/t.584d07d1/avataritem/00000010-0000-0001-c1c8-f109a19cb2e0/128",
+        &[],
+        None,
+    );
+    assert_eq!(icon_st, 200);
+    assert!(icon_body.contains("PNG"), "expected PNG icon response");
+
+    // 8. GET /api/v1/universal-live/avatar-assets/584d07d1/avataritems/<guid>.acp -> raw STRB bytes
+    let (acp_st, acp_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/avatar-assets/584d07d1/avataritems/00000010-0000-0001-c1c8-f109a19cb2e0.acp",
+        &[],
+        None,
+    );
+    assert_eq!(acp_st, 200);
+    assert!(acp_body.starts_with("STRB"));
+    assert!(acp_body.contains("SYNTH_PANTS_3D_PAYLOAD_0001"));
+
+    // 9. POST /api/v1/console/avatar/store/acquire -> $0 free acquisition + PurchaseHistory + Profile Isolation
+    let (acq_st, acp_resp) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/store/acquire",
+        &[("Authorization", &auth_hdr)],
+        Some(r#"{"xuid":"E0300000AABBCC01","offerIdHex":"584D07D100010000"}"#),
+    );
+    assert_eq!(acq_st, 200, "free acquire failed: {acp_resp}");
+    assert!(acp_resp.contains("Grátis") || acp_resp.contains("Calça Cargo"));
+
+    let (hist_st, hist_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/xbos/history.asmx/Query",
+        &[],
+        Some("UserPuid=1&methodName=PurchaseHistory"),
+    );
+    assert_eq!(hist_st, 200);
+    assert!(hist_body.contains("<totalItems>1</totalItems>"));
+
+    // Verify Profile B remains strictly isolated (empty inventory, no manifest leak)
+    let (pb_st, pb_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/avatar?xuid=E0300000AABBCC02",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(pb_st, 200);
+    let pb_json: serde_json::Value = serde_json::from_str(&pb_body).unwrap();
+    assert_eq!(pb_json["hasBinaryManifest"], false);
+    assert_eq!(pb_json["inventory"].as_array().unwrap().len(), 0);
+
+    // 10. POST /api/v1/console/avatar/import-stfs -> legal STFS 0x00009000 import + HDD install
+    let synth_stfs_path = hub._dir.path().join("0000100099990001AABBCCDD");
+    let mut stfs = vec![0u8; 0x2000];
+    stfs[0..4].copy_from_slice(b"LIVE");
+    stfs[0x344..0x348].copy_from_slice(&0x0000_9000u32.to_be_bytes());
+    stfs[0x360..0x364].copy_from_slice(&0x5841_11F7u32.to_be_bytes());
+    for (i, u) in "Jaqueta Homebrew Teste".encode_utf16().enumerate() {
+        let pos = 0x411 + i * 2;
+        stfs[pos..pos + 2].copy_from_slice(&u.to_be_bytes());
+    }
+    let fake_png = b"\x89PNG\r\n\x1a\nFAKE_STFS_THUMB_1234";
+    stfs[0x1712..0x1716].copy_from_slice(&(fake_png.len() as u32).to_be_bytes());
+    stfs[0x171A..0x171A + fake_png.len()].copy_from_slice(fake_png);
+    std::fs::write(&synth_stfs_path, &stfs).expect("write synth STFS");
+
+    let (imp_st, imp_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/import-stfs?xuid=E0300000AABBCC01",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            &serde_json::json!({
+                "sourcePath": synth_stfs_path.to_string_lossy().to_string(),
+                "installToHdd": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(imp_st, 200, "import-stfs failed: {imp_body}");
+    let imp_json: serde_json::Value = serde_json::from_str(&imp_body).unwrap();
+    assert_eq!(imp_json["ok"], true);
+    assert_eq!(imp_json["imported"]["titleIdHex"], "584111F7");
+    assert_eq!(imp_json["imported"]["hasThumbnailPng"], true);
+    assert!(xenia_root
+        .join("hdd")
+        .join("Partition1")
+        .join("Content")
+        .join("0000000000000000")
+        .join("584111F7")
+        .join("00009000")
+        .join("0000100099990001AABBCCDD")
+        .is_file());
+
+    hub.shutdown();
+}

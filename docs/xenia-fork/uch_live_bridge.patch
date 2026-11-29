@@ -57,7 +57,7 @@ index 4551bbe..eb3286d 100644
      xenia-gpu-vulkan
      xenia-ui-vulkan
 diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
-index c8966e1..c0cc35b 100644
+index c8966e1..9aee965 100644
 --- a/src/xenia/app/xenia_main.cc
 +++ b/src/xenia/app/xenia_main.cc
 @@ -57,7 +57,7 @@
@@ -78,6 +78,21 @@ index c8966e1..c0cc35b 100644
    factory.Add<gpu::vulkan::VulkanGraphicsSystem>("vulkan");
  #endif
    std::unique_ptr<gpu::GraphicsSystem> gpu_implementation =
+@@ -753,6 +753,14 @@ void EmulatorApp::SetUpSystemFromUpdatesFolder() {
+   OverrideOtherCvar<std::filesystem::path>("kernel_system_ext_path",
+                 pick->has_sysext ? pick->dir / "_sysext"
+                                  : std::filesystem::path());
++  if (cvars::kernel_system_aux_path.empty()) {
++    const auto aux_dir = pick->dir / "_packages" / "FFFE07DF00000002";
++    std::error_code ec;
++    if (std::filesystem::is_directory(aux_dir, ec)) {
++      OverrideOtherCvar<std::filesystem::path>("kernel_system_aux_path",
++                                               aux_dir);
++    }
++  }
+   if (cvars::guide_hdd_path.empty()) {
+     auto hdd = exe_dir / "hdd" / "Partition1";
+     std::error_code ec;
 diff --git a/src/xenia/emulator.cc b/src/xenia/emulator.cc
 index 01989d2..7c6a04d 100644
 --- a/src/xenia/emulator.cc
@@ -363,10 +378,10 @@ index 7f0d4c0..75171c2 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..2c30fb4
+index 0000000..2ef3668
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,6009 @@
+@@ -0,0 +1,6528 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -2089,6 +2104,102 @@ index 0000000..2c30fb4
 +  }
 +}
 +
++void BroadcastLleNotification(xe::Emulator* emulator, uint32_t notify_id,
++                              uint32_t param) {
++  if (g_stop.load() || !emulator || !emulator->kernel_state()) {
++    return;
++  }
++  auto* ks = emulator->kernel_state();
++  ks->BroadcastNotification(notify_id, param);
++  auto real_xam = ResolveRealXam(ks);
++  const uint32_t fn =
++      real_xam ? real_xam->GetProcAddressByOrdinal(kOrdXNotifyBroadcast) : 0u;
++  if (!fn) {
++    return;
++  }
++  auto t = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
++      ks, 128 * 1024, 0, [ks, fn, notify_id, param]() -> int {
++        auto* ts = kernel::XThread::GetCurrentThread()->thread_state();
++        uint64_t args[] = {notify_id, param};
++        ks->processor()->Execute(ts, fn, args, xe::countof(args));
++        return 0;
++      }));
++  t->set_name("UCH-NotifySys");
++  t->Create();
++}
++
++void RunAvatarStorePurchaseBlade(xe::Emulator* emulator, uint64_t offer_id) {
++  constexpr uint32_t kXnSysUi = 0x00000009u;
++  BroadcastLleNotification(emulator, kXnSysUi, 1u);
++
++  const std::string offer_hex = fmt::format("{:016X}", offer_id);
++  const std::string xuid = ActiveXuidValue();
++  const HttpResult r = HttpRequestLocalHub(
++      "GET",
++      fmt::format("/api/v1/console/avatar/store/offer?offerIdHex={}&xuid={}",
++                  offer_hex, xuid));
++  std::string item_name = fmt::format("Item de Avatar ({})", offer_hex);
++  std::string category = "Loja de Avatar";
++  std::string source_label = "Universal Live";
++  bool already_owned = false;
++  if (r.ok) {
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (!doc.HasParseError() && doc.IsObject()) {
++      item_name = JsonString(doc, "name", item_name);
++      category = JsonString(doc, "categoryLabel", category);
++      source_label = JsonString(doc, "sourceLabel", source_label);
++      already_owned = JsonBool(doc, "ownedByActiveProfile", false);
++    }
++  }
++
++  const std::string body =
++      already_owned
++          ? fmt::format(
++                "{}\n\nCategoria: {}\nOrigem: {}\nPreco: Gratis (0 MSP — Universal Live)\n\n"
++                "Voce ja possui este item no seu perfil. Deseja reinstalar/sincronizar?",
++                item_name, category, source_label)
++          : fmt::format(
++                "{}\n\nCategoria: {}\nOrigem: {}\nPreco: Gratis (0 MSP — Universal Live)\n\n"
++                "Confirmar aquisicao gratuita e instalar este item para seu Avatar 3D?",
++                item_name, category, source_label);
++
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Loja de Avatar — Universal Live", body,
++      {already_owned ? "Sincronizar (Gratis)" : "Adquirir (Gratis)",
++       "Cancelar"});
++  if (btn == 0) {
++    const std::string payload = fmt::format(
++        "{{\"xuid\":{},\"offerIdHex\":{}}}", EscapeJsonString(xuid),
++        EscapeJsonString(offer_hex));
++    const HttpResult acq = HttpRequestLocalHub(
++        "POST", "/api/v1/console/avatar/store/acquire", payload);
++    if (acq.ok) {
++      rapidjson::Document adoc;
++      adoc.Parse(acq.body.c_str(), acq.body.size());
++      const std::string toast = JsonString(
++          adoc, "toast", fmt::format("Adquirido (Gratis): {}", item_name));
++      XELOGI("[UCH-Live] Avatar Store acquired offer={} ('{}') -> OK",
++             offer_hex, item_name);
++      QueueNativeToast(emulator, 3u, toast);
++    } else {
++      XELOGW("[UCH-Live] Avatar Store acquire offer={} failed (http={})",
++             offer_hex, acq.status);
++      QueueNativeToast(emulator, 12u,
++                       "Falha ao adquirir item na Universal Live");
++    }
++  }
++
++  BroadcastLleNotification(emulator, kXnSysUi, 0u);
++}
++
++std::atomic<uint64_t> g_pending_avatar_offer_id{0};
++std::atomic<bool> g_avatar_editor_conn_notify_pending{false};
++
++void RunPendingAvatarStorePurchaseBlade(xe::Emulator* emulator) {
++  RunAvatarStorePurchaseBlade(emulator, g_pending_avatar_offer_id.load());
++}
++
 +void RunMarketplaceBlade(xe::Emulator* emulator) {
 +  const HttpResult r = HttpRequestLocalHub(
 +      "GET", "/api/v1/console/marketplace" + ActiveXuidQuery());
@@ -3017,6 +3128,13 @@ index 0000000..2c30fb4
 +  kXHttpBridgeDispatch,
 +  kQueryLiveHiveW,
 +  kQueryLiveHiveA,
++  kGetLiveHiveValueW,
++  kGetLiveHiveValueA,
++  kGetOnlineCountryFromXuid,
++  kAvatarUserProfileSync,
++  kAvatarSetManifest,
++  kAvatarGetAssetBinary,
++  kAvatarGetAssetIcon,
 +  kRequestToken,
 +  kFreeToken,
 +  kVerifyLocalManifestSignature,
@@ -3029,9 +3147,11 @@ index 0000000..2c30fb4
 +struct ThunkHookSlot {
 +  HookKind kind = HookKind::kNone;
 +  uint32_t real_addr = 0;
++  uint32_t thunk_va = 0;
 +  uint32_t ordinal = 0;
 +  bool is_hud_module = false;
 +  bool is_dash_module = false;
++  bool is_avatar_editor = false;
 +  bool is_game_module = false;
 +  std::string mod_name;
 +  std::string name;
@@ -3042,7 +3162,7 @@ index 0000000..2c30fb4
 +  if (slot->is_hud_module) {
 +    return IsOnlineForGuide();
 +  }
-+  if (slot->is_dash_module) {
++  if (slot->is_dash_module || slot->is_avatar_editor) {
 +    return cvars::uch_live_dash_online_mode && IsOnlineForGuide();
 +  }
 +  if (slot->is_game_module) {
@@ -3051,7 +3171,7 @@ index 0000000..2c30fb4
 +  return cvars::uch_live_override_signin_state && IsOnlineForGuide();
 +}
 +
-+constexpr size_t kMaxHookSlots = 768;
++constexpr size_t kMaxHookSlots = 1024;
 +ThunkHookSlot g_slots[kMaxHookSlots];
 +std::atomic<size_t> g_slots_used{0};
 +
@@ -3087,12 +3207,27 @@ index 0000000..2c30fb4
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +
-+    case HookKind::kShowMarketplaceUI:
++    case HookKind::kShowMarketplaceUI: {
++      if (slot->is_avatar_editor) {
++        const bool is_nui = (slot->name == "XamShowNuiMarketplaceUI");
++        const uint32_t entry_pt =
++            static_cast<uint32_t>(is_nui ? ctx->r[5] : ctx->r[4]);
++        const uint64_t offer_id = is_nui ? ctx->r[6] : ctx->r[5];
++        XELOGI(
++            "[UCH-Live] AvatarEditor {} (entry={}, offerId={:016X}) -> "
++            "Universal Live $0 free acquisition blade",
++            slot->name, entry_pt, offer_id);
++        g_pending_avatar_offer_id.store(offer_id);
++        SpawnConsoleBlade(&RunPendingAvatarStorePurchaseBlade, false);
++        ctx->r[3] = kXErrorSuccess;
++        return;
++      }
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Marketplace",
 +             slot->name);
 +      SpawnConsoleBlade(&RunMarketplaceBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
++    }
 +
 +    case HookKind::kShowPartyUI: {
 +      if (slot->is_dash_module && slot->name == "XamShowPartyInviteUI") {
@@ -3111,7 +3246,36 @@ index 0000000..2c30fb4
 +    }
 +
 +    case HookKind::kLaunchAvatarEditor: {
-+      XELOGI("[UCH-Live] Retail Social tab -> Avatar Store tile -> launching authentic Retail AvatarEditor.xex");
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t flags = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t param_ptr = static_cast<uint32_t>(ctx->r[5]);
++      std::string param_str;
++      if (param_ptr && ks && ks->memory()) {
++        const auto* wptr =
++            ks->memory()->TranslateVirtual<const uint16_t*>(param_ptr);
++        if (wptr) {
++          for (int i = 0; i < 128; ++i) {
++            const uint16_t ch = xe::byte_swap(wptr[i]);
++            if (ch == 0) break;
++            param_str.push_back(ch < 128 ? static_cast<char>(ch) : '?');
++          }
++        }
++      }
++      XELOGI(
++          "[UCH-Live] Retail XamLaunchAvatarEditor(user={}, flags=0x{:08X}, "
++          "param='{}') -> pass-through to REAL LLE xam.xex",
++          user_idx, flags, param_str);
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++        const uint32_t res = static_cast<uint32_t>(ctx->r[3]);
++        XELOGI("[UCH-Live] Real LLE XamLaunchAvatarEditor -> {:08X}", res);
++        if (res == 0u) {
++          return;
++        }
++      }
 +      xe::Emulator* emu = nullptr;
 +      {
 +        std::lock_guard<std::mutex> lock(g_state.mu);
@@ -4060,6 +4224,37 @@ index 0000000..2c30fb4
 +          }
 +          return;
 +        }
++        if (slot->is_avatar_editor &&
++            (msg_id == 0x00058004u || msg_id == 0x00058007u ||
++             msg_id == 0x00058032u)) {
++          if (msg_id == 0x00058004u && buf_ptr && ks && ks->memory()) {
++            xe::store_and_swap<uint32_t>(ks->memory()->TranslateVirtual(buf_ptr),
++                                         1u);
++          } else if (msg_id == 0x00058007u && buf_len >= 0x00010000u && ks &&
++                     ks->memory()) {
++            // XNetLogonGetServiceInfo(dwServiceId=buf_ptr, pServiceInfo=buf_len):
++            // 12-byte XONLINE_SERVICE_INFO (verified at AvatarEditor 0x922BE2C0):
++            //   +0x00: be32 dwServiceID
++            //   +0x04: u8[4] IPv4 (127.0.0.1 -> Universal Live local loopback)
++            //   +0x08: be16 wServicePort (hub_port)
++            //   +0x0A: be16 wReserved (0x0001 = direct HTTP without XAuth STS)
++            auto* svc = ks->memory()->TranslateVirtual<uint8_t*>(buf_len);
++            if (svc) {
++              const uint16_t hub_port = uch_xhttp::GetConfiguredHubPort();
++              xe::store_and_swap<uint32_t>(svc + 0, buf_ptr);
++              svc[4] = 127;
++              svc[5] = 0;
++              svc[6] = 0;
++              svc[7] = 1;
++              xe::store_and_swap<uint16_t>(svc + 8, hub_port);
++              xe::store_and_swap<uint16_t>(svc + 10, 1u);
++            }
++          }
++          XELOGI("[UCH-Live] AvatarEditor XMsgInProcessCall(FC, {:X}, buf={:X}, len={:X}) -> S_OK (127.0.0.1:{})",
++                 msg_id, buf_ptr, buf_len, uch_xhttp::GetConfiguredHubPort());
++          ctx->r[3] = kXErrorSuccess;
++          return;
++        }
 +        if (msg_id == 0x00058006u && buf_ptr && buf_len >= 4u && ks &&
 +            ks->memory()) {
 +          // XLiveBaseGetNatType -> NAT Open
@@ -4352,21 +4547,24 @@ index 0000000..2c30fb4
 +      return;
 +    }
 +
-+    case HookKind::kQueryLiveHiveW: {
++    case HookKind::kQueryLiveHiveW:
++    case HookKind::kGetLiveHiveValueW: {
 +      // XamQueryLiveHiveW(pwszKey=r3, pwszValOut=r4, cchValBuf=r5, pOvl=r6)
++      // XamGetLiveHiveValueW(pwszKey=r3, pwszValOut=r4, cchValBuf=r5, unk=r6, pOvl=r7)
 +      const uint32_t key_ptr = static_cast<uint32_t>(ctx->r[3]);
 +      const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[4]);
 +      const uint32_t cch_cap = static_cast<uint32_t>(ctx->r[5]);
-+      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(
++          slot->kind == HookKind::kGetLiveHiveValueW ? ctx->r[7] : ctx->r[6]);
 +      const std::string key =
 +          (ks && ks->memory()) ? ReadGuestUtf16(ks->memory(), key_ptr, 128) : "";
 +      if (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole() &&
 +          val_ptr && cch_cap > 0 && ks && ks->memory()) {
 +        std::string val_utf8;
 +        const bool matched = ResolveLiveHiveValue(key, &val_utf8);
-+        if (!matched && cvars::uch_live_trace_dash) {
-+          XELOGI("[UCH-DASH-TRACE] LiveHiveW('{}') -> unmatched (not logged on)",
-+                 key);
++        if (!matched && (cvars::uch_live_trace_dash || slot->is_avatar_editor)) {
++          XELOGI("[UCH-Live] {}('{}', mod='{}') -> unmatched (not logged on)",
++                 slot->name, key, slot->mod_name);
 +        }
 +        if (matched) {
 +          const std::u16string u16 = xe::to_utf16(val_utf8);
@@ -4377,9 +4575,10 @@ index 0000000..2c30fb4
 +                                         static_cast<uint16_t>(u16[i]));
 +          }
 +          xe::store_and_swap<uint16_t>(dst + n * 2u, 0u);
-+          XELOGI("[UCH-Live] LiveHiveW('{}') -> '{}' (Universal Live)", key,
-+                 val_utf8);
-+          if (key == "EpixReportingEnabled" && cvars::uch_live_trace_dash) {
++          XELOGI("[UCH-Live] {}('{}', mod='{}') -> '{}' (Universal Live)",
++                 slot->name, key, slot->mod_name, val_utf8);
++          if (key == "EpixReportingEnabled" && slot->is_dash_module &&
++              cvars::uch_live_trace_dash) {
 +            auto* mem = ks->memory();
 +            auto read_wstr_obj = [mem](uint32_t va) -> std::string {
 +              auto* p = mem->TranslateVirtual<uint8_t*>(va);
@@ -4430,12 +4629,15 @@ index 0000000..2c30fb4
 +      return;
 +    }
 +
-+    case HookKind::kQueryLiveHiveA: {
++    case HookKind::kQueryLiveHiveA:
++    case HookKind::kGetLiveHiveValueA: {
 +      // XamQueryLiveHiveA(pszKey=r3, pszValOut=r4, cbValBuf=r5, pOvl=r6)
++      // XamGetLiveHiveValueA(pszKey=r3, pszValOut=r4, cbValBuf=r5, unk=r6, pOvl=r7)
 +      const uint32_t key_ptr = static_cast<uint32_t>(ctx->r[3]);
 +      const uint32_t val_ptr = static_cast<uint32_t>(ctx->r[4]);
 +      const uint32_t cb_cap = static_cast<uint32_t>(ctx->r[5]);
-+      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(
++          slot->kind == HookKind::kGetLiveHiveValueA ? ctx->r[7] : ctx->r[6]);
 +      std::string key;
 +      if (key_ptr && ks && ks->memory()) {
 +        const char* s = ks->memory()->TranslateVirtual<const char*>(key_ptr);
@@ -4445,13 +4647,17 @@ index 0000000..2c30fb4
 +          val_ptr && cb_cap > 0 && ks && ks->memory()) {
 +        std::string val;
 +        const bool matched = ResolveLiveHiveValue(key, &val);
++        if (!matched && slot->is_avatar_editor) {
++          XELOGI("[UCH-Live] {}('{}', mod='{}') -> unmatched", slot->name, key,
++                 slot->mod_name);
++        }
 +        if (matched) {
 +          const size_t n = std::min<size_t>(val.size(), cb_cap - 1u);
 +          auto* dst = ks->memory()->TranslateVirtual<char*>(val_ptr);
 +          if (n > 0) std::memcpy(dst, val.data(), n);
 +          dst[n] = '\0';
-+          XELOGI("[UCH-Live] LiveHiveA('{}') -> '{}' (Universal Live)", key,
-+                 val);
++          XELOGI("[UCH-Live] {}('{}', mod='{}') -> '{}' (Universal Live)",
++                 slot->name, key, slot->mod_name, val);
 +          if (ovl_ptr) {
 +            ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
 +            ctx->r[3] = kXErrorIoPending;
@@ -4466,6 +4672,232 @@ index 0000000..2c30fb4
 +        ctx->r[3] = kXErrorIoPending;
 +      } else {
 +        ctx->r[3] = kXOnlineNotLoggedOn;
++      }
++      return;
++    }
++
++    case HookKind::kGetOnlineCountryFromXuid: {
++      const uint64_t qx = ctx->r[3];
++      if (ShouldExposeOnlineForSlot(slot) && ks) {
++        const uint64_t ox = GetActiveOnlineXuid();
++        const uint64_t lx = GetActiveLocalXuid();
++        if (qx == 0ull || qx == ox || qx == lx) {
++          const bool use_pt_br =
++              xe::utf8::equal_case(cvars::uch_console_locale, "pt-BR") ||
++              (ks->xconfig() &&
++               ks->xconfig()->ReadSetting<uint32_t>(
++                   XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE) ==
++                   static_cast<uint32_t>(XLanguage::kPortuguese));
++          // XONLINE_COUNTRY_BRAZIL = 14, XONLINE_COUNTRY_UNITED_STATES = 103
++          ctx->r[3] = use_pt_br ? 14u : 103u;
++          return;
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kAvatarUserProfileSync: {
++      // XamUserProfileSync(dwUserIndex=r3, dwFlags=r4, pOverlapped=r5)
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[5]);
++      XELOGI("[UCH-Live] AvatarEditor XamUserProfileSync -> local Universal Live sync");
++      TriggerAvatarGpdSyncAsync();
++      if (ovl_ptr && ks) {
++        ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++        ctx->r[3] = kXErrorIoPending;
++      } else {
++        ctx->r[3] = kXErrorSuccess;
++      }
++      return;
++    }
++
++    case HookKind::kAvatarSetManifest: {
++      // XamAvatarSetManifest(dwUserIndex=r3, pManifest=r4, pOverlapped=r5)
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t manifest_ptr = static_cast<uint32_t>(ctx->r[4]);
++      std::string manifest_hex;
++      if (manifest_ptr && ks && ks->memory()) {
++        const auto* raw =
++            ks->memory()->TranslateVirtual<const uint8_t*>(manifest_ptr);
++        if (raw) {
++          static constexpr char kHex[] = "0123456789ABCDEF";
++          manifest_hex.reserve(2000u);
++          for (size_t i = 0; i < 1000u; ++i) {
++            manifest_hex.push_back(kHex[(raw[i] >> 4) & 0xF]);
++            manifest_hex.push_back(kHex[raw[i] & 0xF]);
++          }
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      const uint32_t res = static_cast<uint32_t>(ctx->r[3]);
++      XELOGI("[UCH-Live] XamAvatarSetManifest(user={}) -> {:08X}", user_idx,
++             res);
++      if ((res == 0u || res == kXErrorIoPending) && manifest_hex.size() == 2000u) {
++        std::thread([manifest_hex]() {
++          WorkerGuard wg;
++          const std::string pay = fmt::format(
++              "{{\"xuid\":{},\"manifestHex\":{},\"source\":\"retail_avatar_editor\"}}",
++              EscapeJsonString(ActiveXuidValue()),
++              EscapeJsonString(manifest_hex));
++          const HttpResult r =
++              HttpRequestLocalHub("POST", "/api/v1/console/avatar/sync-gpd", pay);
++          if (r.ok) {
++            XELOGI("[UCH-Live] Real 1000B XamAvatarSetManifest synced to SQLite");
++          }
++        }).detach();
++      }
++      return;
++    }
++
++    case HookKind::kAvatarGetAssetBinary: {
++      // HRESULT XamAvatarGetAssetBinary(const XAVATAR_ASSET_ID* pAssetId=r3,
++      //     DWORD dwFlags=r4, DWORD* pcbBuffer=r5, VOID* pvBuffer=r6,
++      //     PXOVERLAPPED pOverlapped=r7)
++      // Note: bit 0x00400000 = LOCAL_ONLY; 0x00000000 = ALLOW_ONLINE.
++      const uint32_t guid_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t dw_flags = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t pcb_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[7]);
++      std::string guid_str;
++      bool is_stock_toc = false;
++      if (guid_ptr && ks && ks->memory()) {
++        const auto* g =
++            ks->memory()->TranslateVirtual<const uint8_t*>(guid_ptr);
++        if (g) {
++          const uint32_t d1 = xe::load_and_swap<uint32_t>(g + 0);
++          const uint16_t d2 = xe::load_and_swap<uint16_t>(g + 4);
++          const uint16_t d3 = xe::load_and_swap<uint16_t>(g + 6);
++          is_stock_toc = ((g[8] & 0xC0u) == 0xC0u);
++          guid_str = fmt::format(
++              "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-"
++              "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
++              d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
++        }
++      }
++
++      // Stock AvatarAssetPack.toc items: real LLE xam.xex resolves authentic
++      // 3D STRB directly from local TOC! Non-stock (Marketplace/STFS) items:
++      // fetch preview binary from local Universal Live Hub.
++      if (!is_stock_toc && !guid_str.empty() && pcb_ptr && buf_ptr && ks &&
++          ks->memory()) {
++        const HttpResult r = HttpRequestLocalHub(
++            "GET",
++            "/api/v1/universal-live/avatar-assets/584d07d1/avataritems/" +
++                guid_str + ".acp");
++        if (r.ok && !r.body.empty()) {
++          auto* mem = ks->memory();
++          const uint32_t cap =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(pcb_ptr));
++          const uint32_t sz = static_cast<uint32_t>(r.body.size());
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(pcb_ptr), sz);
++          if (sz <= cap) {
++            std::memcpy(mem->TranslateVirtual(buf_ptr), r.body.data(), sz);
++            if (ovl_ptr) {
++              ks->CompleteOverlappedImmediateEx(ovl_ptr, kXErrorSuccess,
++                                                kXErrorSuccess, sz);
++            }
++            ctx->r[3] = kXErrorSuccess;
++            static std::atomic<int> bin_hub_cnt{0};
++            if (bin_hub_cnt.fetch_add(1) < 20) {
++              XELOGI(
++                  "[UCH-Live] AvatarEditor XamAvatarGetAssetBinary(guid={}) "
++                  "-> {}B STRB (Universal Live Hub)",
++                  guid_str, sz);
++            }
++            return;
++          }
++          ctx->r[3] = 0x8007007Au;
++          return;
++        }
++      }
++
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++        static std::atomic<int> bin_lle_cnt{0};
++        if (bin_lle_cnt.fetch_add(1) < 16) {
++          XELOGI(
++              "[UCH-Live] AvatarEditor XamAvatarGetAssetBinary(guid={}, "
++              "flags={:08X}, stock={}) -> LLE {:08X}",
++              guid_str, dw_flags, is_stock_toc ? 1 : 0,
++              static_cast<uint32_t>(ctx->r[3]));
++        }
++      }
++      return;
++    }
++
++    case HookKind::kAvatarGetAssetIcon: {
++      // HRESULT XamAvatarGetAssetIcon(const XAVATAR_ASSET_ID* pAssetId=r3,
++      //     DWORD dwFlags=r4, DWORD* pcbBuffer=r5, VOID* pvBuffer=r6,
++      //     PXOVERLAPPED pOverlapped=r7)
++      // Retail 17559 AvatarEditor Marketplace tiles call this expecting a
++      // 128x128 PNG (stock AvatarAssetPack.toc has only STRB icons, no PNG,
++      // and xam.xex has no XHttp/LiveHive hooks for Microsoft CDN fallback).
++      const uint32_t guid_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t dw_flags = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t pcb_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[7]);
++      std::string guid_str;
++      if (guid_ptr && ks && ks->memory()) {
++        const auto* g =
++            ks->memory()->TranslateVirtual<const uint8_t*>(guid_ptr);
++        if (g) {
++          const uint32_t d1 = xe::load_and_swap<uint32_t>(g + 0);
++          const uint16_t d2 = xe::load_and_swap<uint16_t>(g + 4);
++          const uint16_t d3 = xe::load_and_swap<uint16_t>(g + 6);
++          guid_str = fmt::format(
++              "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-"
++              "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
++              d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
++        }
++      }
++
++      if (!guid_str.empty() && pcb_ptr && ks && ks->memory()) {
++        const HttpResult r = HttpRequestLocalHub(
++            "GET", "/global/t.584d07d1/avataritem/" + guid_str + "/128");
++        if (r.ok && !r.body.empty()) {
++          auto* mem = ks->memory();
++          const uint32_t cap =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(pcb_ptr));
++          const uint32_t sz = static_cast<uint32_t>(r.body.size());
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(pcb_ptr), sz);
++          if (buf_ptr && sz <= cap) {
++            std::memcpy(mem->TranslateVirtual(buf_ptr), r.body.data(), sz);
++            if (ovl_ptr) {
++              ks->CompleteOverlappedImmediateEx(ovl_ptr, kXErrorSuccess,
++                                                kXErrorSuccess, sz);
++            }
++            ctx->r[3] = kXErrorSuccess;
++            static std::atomic<int> icon_hub_cnt{0};
++            if (icon_hub_cnt.fetch_add(1) < 20) {
++              XELOGI(
++                  "[UCH-Live] AvatarEditor XamAvatarGetAssetIcon(guid={}, "
++                  "flags={:08X}) -> {}B PNG (Universal Live)",
++                  guid_str, dw_flags, sz);
++            }
++            return;
++          }
++          ctx->r[3] = 0x8007007Au;  // E_INSUFFICIENT_BUFFER
++          return;
++        }
++      }
++
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
 +      }
 +      return;
 +    }
@@ -4688,6 +5120,24 @@ index 0000000..2c30fb4
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +      }
++      if (ctx->r[3] == 0u && slot->is_avatar_editor && id_ptr && param_ptr &&
++          ks && ks->memory() && cvars::uch_live_dash_online_mode &&
++          IsHubOnlineForConsole() && g_user0_signed_in.load()) {
++        bool expected = true;
++        if (g_avatar_editor_conn_notify_pending.compare_exchange_strong(
++                expected, false)) {
++          auto* mem = ks->memory();
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(id_ptr),
++                                       kXnLiveConnectionChanged);
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(param_ptr),
++                                       kXOnlineLogonConnectionEstablished);
++          ctx->r[3] = 1u;
++          XELOGI(
++              "[UCH-Live] XNotifyGetNext(AvatarEditor): delivered "
++              "XN_LIVE_CONNECTIONCHANGED(001510F0 ONLINE) for Universal Live");
++          return;
++        }
++      }
 +      if (ctx->r[3] != 0u && id_ptr && param_ptr && ks && ks->memory()) {
 +        auto* mem = ks->memory();
 +        const uint32_t nid =
@@ -4695,7 +5145,7 @@ index 0000000..2c30fb4
 +        const uint32_t nparam =
 +            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(param_ptr));
 +        const bool online =
-+            slot->is_dash_module
++            (slot->is_dash_module || slot->is_avatar_editor)
 +                ? (cvars::uch_live_dash_online_mode && IsHubOnlineForConsole())
 +                : IsOnlineForGuide();
 +        if (nid == kXnLiveConnectionChanged &&
@@ -4749,7 +5199,7 @@ index 0000000..2c30fb4
 +    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
 +
 +HookKind ClassifyXamExport(const std::string& name, bool is_game, bool is_hud,
-+                           bool is_dash) {
++                           bool is_dash, bool is_avatar_editor) {
 +  if (is_hud && (name == "XamUserLogon" || name == "XamUserLogonEx")) {
 +    return HookKind::kHudUserLogon;
 +  }
@@ -4759,11 +5209,17 @@ index 0000000..2c30fb4
 +  if (uch_xhttp::IsXHttpOrDnsExport(name)) {
 +    return HookKind::kXHttpBridgeDispatch;
 +  }
-+  if (is_dash && name == "XamQueryLiveHiveW") {
++  if ((is_dash || is_avatar_editor) && name == "XamQueryLiveHiveW") {
 +    return HookKind::kQueryLiveHiveW;
 +  }
-+  if (is_dash && name == "XamQueryLiveHiveA") {
++  if ((is_dash || is_avatar_editor) && name == "XamQueryLiveHiveA") {
 +    return HookKind::kQueryLiveHiveA;
++  }
++  if ((is_dash || is_avatar_editor) && name == "XamGetLiveHiveValueW") {
++    return HookKind::kGetLiveHiveValueW;
++  }
++  if ((is_dash || is_avatar_editor) && name == "XamGetLiveHiveValueA") {
++    return HookKind::kGetLiveHiveValueA;
 +  }
 +  if (is_dash && name == "XamRequestToken") {
 +    return HookKind::kRequestToken;
@@ -4771,19 +5227,34 @@ index 0000000..2c30fb4
 +  if (is_dash && name == "XamFreeToken") {
 +    return HookKind::kFreeToken;
 +  }
-+  if (is_dash && name == "XamVerifyXSignerSignature") {
++  if ((is_dash || is_avatar_editor) && name == "XamVerifyXSignerSignature") {
 +    return HookKind::kVerifyLocalManifestSignature;
 +  }
-+  if ((is_dash || is_hud) && name == "XNotifyGetNext") {
++  if ((is_dash || is_hud || is_avatar_editor) && name == "XNotifyGetNext") {
 +    return HookKind::kNotifyGetNext;
 +  }
-+  if ((is_dash || is_hud || is_game) &&
++  if ((is_dash || is_hud || is_game || is_avatar_editor) &&
 +      (name == "XNetLogonGetExtendedStatus" ||
 +       name == "NetDll_XnpLogonGetStatus" ||
 +       name == "XNetLogonGetMachineID" ||
 +       name == "XamUserGetOnlineXUIDFromOfflineXUID" ||
 +       (is_dash && name == "NetDll_XNetGetTitleXnAddr"))) {
 +    return HookKind::kXNetLogonAdapter;
++  }
++  if (is_avatar_editor && name == "XamUserGetOnlineCountryFromXUID") {
++    return HookKind::kGetOnlineCountryFromXuid;
++  }
++  if (is_avatar_editor && name == "XamUserProfileSync") {
++    return HookKind::kAvatarUserProfileSync;
++  }
++  if (is_avatar_editor && name == "XamAvatarSetManifest") {
++    return HookKind::kAvatarSetManifest;
++  }
++  if (is_avatar_editor && name == "XamAvatarGetAssetBinary") {
++    return HookKind::kAvatarGetAssetBinary;
++  }
++  if (is_avatar_editor && name == "XamAvatarGetAssetIcon") {
++    return HookKind::kAvatarGetAssetIcon;
 +  }
 +  if (name == "XamShowFriendsUI" || name == "XamShowFriendsUIp" ||
 +      name == "XamShowSocialPostUI") {
@@ -4800,6 +5271,7 @@ index 0000000..2c30fb4
 +    return HookKind::kShowMessageComposeUI;
 +  }
 +  if (name == "XamShowMarketplaceUIEx" || name == "XamShowMarketplaceUI" ||
++      name == "XamShowNuiMarketplaceUI" ||
 +      name == "XamShowMarketplaceDownloadItemsUI") {
 +    return HookKind::kShowMarketplaceUI;
 +  }
@@ -4852,7 +5324,7 @@ index 0000000..2c30fb4
 +  if (is_dash && name == "XamUserGetUsersMissingAvatars") {
 +    return HookKind::kGetUsersMissingAvatars;
 +  }
-+  if (is_dash && name == "XamProfileGetLiveLegalLocale") {
++  if ((is_dash || is_avatar_editor) && name == "XamProfileGetLiveLegalLocale") {
 +    return HookKind::kGetLiveLegalLocale;
 +  }
 +  if ((is_dash || is_hud) && name == "XamGetLanguageTypefacePatch") {
@@ -4879,8 +5351,9 @@ index 0000000..2c30fb4
 +  if (name == "XamUserGetSigninInfo") {
 +    return HookKind::kGetSigninInfo;
 +  }
-+  if ((is_hud || is_game || (is_dash && (cvars::uch_live_dash_online_mode ||
-+                                          cvars::uch_live_trace_dash))) &&
++  if ((is_hud || is_game || is_avatar_editor ||
++       (is_dash && (cvars::uch_live_dash_online_mode ||
++                    cvars::uch_live_trace_dash))) &&
 +      name == "XMsgInProcessCall") {
 +    return HookKind::kXMsgInProcessCall;
 +  }
@@ -4933,10 +5406,16 @@ index 0000000..2c30fb4
 +         xe::utf8::equal_case(name, "hud.xex");
 +}
 +
++bool IsAvatarEditorModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "AvatarEditor") ||
++         xe::utf8::equal_case(name, "AvatarEditor.xex");
++}
++
 +bool IsTargetSystemModule(const std::string& name) {
 +  return xe::utf8::equal_case(name, "dash") ||
 +         xe::utf8::equal_case(name, "dash.xex") ||
 +         IsHudSystemModule(name) ||
++         IsAvatarEditorModule(name) ||
 +         xe::utf8::equal_case(name, "gamerprofile") ||
 +         xe::utf8::equal_case(name, "gamerprofile.xex") ||
 +         xe::utf8::equal_case(name, "Xam.Community") ||
@@ -4966,7 +5445,6 @@ index 0000000..2c30fb4
 +      "mfgbootlauncher", "mfgbootlauncher.xex",
 +      "Title.Zune",   "Title.Zune.xex",
 +      "Xna_TitleLauncher", "Xna_TitleLauncher.xex",
-+      "AvatarEditor", "AvatarEditor.xex",
 +  };
 +  for (const char* ex : kExcluded) {
 +    if (xe::utf8::equal_case(name, ex)) {
@@ -5190,12 +5668,47 @@ index 0000000..2c30fb4
 +bool ResolveLiveHiveValue(const std::string& key, std::string* out_value) {
 +  if (!out_value) return false;
 +  const uint16_t hub_port = uch_xhttp::GetConfiguredHubPort();
-+  if (key == "EpixXManUriRoot" || key == "EpixXManPreviewUriRoot") {
++  if (key == "EpixXManUriRoot" || key == "EpixXManPreviewUriRoot" ||
++      key == "EpixUriRoot" || key == "EpixPreviewUriRoot") {
 +    *out_value = fmt::format("http://127.0.0.1:{}", hub_port);
 +    return true;
 +  }
 +  if (key == "EpixXManManifestUriPath") {
 +    *out_value = "/api/v1/universal-live/epix/$locale/";
++    return true;
++  }
++  if (key == "EpixManifestUriPath") {
++    *out_value = "/api/v1/universal-live/avatar-store/$locale/";
++    return true;
++  }
++  if (key == "AvatarMarketplaceManifest") {
++    *out_value = "avatarmarketplace.xml";
++    return true;
++  }
++  if (key == "AvatarMarketplaceEnabled" || key == "AvatarPhotoBoothEnabled") {
++    *out_value = "1";
++    return true;
++  }
++  if (key == "AvatarAssetUriRoot") {
++    *out_value = fmt::format(
++        "http://127.0.0.1:{}/api/v1/universal-live/avatar-assets", hub_port);
++    return true;
++  }
++  if (key == "AvatarPictureUriRoot") {
++    *out_value = "http://127.0.0.1";
++    return true;
++  }
++  if (key == "AvatarPictureUriPort" || key == "CatalogCDNUriPort" ||
++      key == "CatalogUriPort") {
++    *out_value = std::to_string(hub_port);
++    return true;
++  }
++  if (key == "CatalogCDNUriRoot" || key == "CatalogUriRoot") {
++    *out_value = "127.0.0.1";
++    return true;
++  }
++  if (key == "AvatarAssetRefreshFrequency") {
++    *out_value = "86400";
 +    return true;
 +  }
 +  if (key == "EpixFailSafeEnabled") {
@@ -5491,6 +6004,9 @@ index 0000000..2c30fb4
 +  const uint32_t prev_tid = g_last_title_id.exchange(title_id);
 +  const bool is_dash = (title_id == kDashboardTitleId || title_id == 0u);
 +  const bool is_avatar_editor = (title_id == kAvatarEditorTitleId);
++  if (is_avatar_editor) {
++    g_avatar_editor_conn_notify_pending.store(true);
++  }
 +  g_in_game.store(!is_dash);
 +  const std::string clean_title =
 +      is_dash
@@ -5593,6 +6109,11 @@ index 0000000..2c30fb4
 +  const bool is_dash = xe::utf8::equal_case(mod_name, "dash") ||
 +                       xe::utf8::equal_case(mod_name, "dash.xex") ||
 +                       xe::utf8::equal_case(bound_name, "dash.xex");
++  const bool is_avatar_editor =
++      IsAvatarEditorModule(mod_name) || IsAvatarEditorModule(bound_name);
++  if (is_avatar_editor) {
++    g_avatar_editor_conn_notify_pending.store(true);
++  }
 +  if (xe::utf8::equal_case(mod_name, "hud") ||
 +      xe::utf8::equal_case(mod_name, "hud.xex") ||
 +      xe::utf8::equal_case(bound_name, "hud.xex")) {
@@ -5618,8 +6139,8 @@ index 0000000..2c30fb4
 +      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
 +      if (!ex || !ex->name) continue;
 +      const std::string exp_name(ex->name);
-+      const HookKind kind =
-+          ClassifyXamExport(exp_name, is_game, is_hud, is_dash);
++      const HookKind kind = ClassifyXamExport(exp_name, is_game, is_hud,
++                                              is_dash, is_avatar_editor);
 +      if (kind == HookKind::kNone) continue;
 +
 +      const uint32_t w0 = xe::load_and_swap<uint32_t>(
@@ -5638,14 +6159,27 @@ index 0000000..2c30fb4
 +                     : nullptr;
 +      if (!gf) continue;
 +
-+      const size_t slot_idx = g_slots_used.fetch_add(1);
++      size_t slot_idx = kMaxHookSlots;
++      const size_t used_now = g_slots_used.load();
++      for (size_t s = 0; s < used_now && s < kMaxHookSlots; ++s) {
++        if (g_slots[s].thunk_va == fn.thunk_address &&
++            g_slots[s].mod_name == mod_name && g_slots[s].name == exp_name) {
++          slot_idx = s;
++          break;
++        }
++      }
++      if (slot_idx == kMaxHookSlots) {
++        slot_idx = g_slots_used.fetch_add(1);
++      }
 +      if (slot_idx >= kMaxHookSlots) break;
 +
 +      g_slots[slot_idx].kind = kind;
 +      g_slots[slot_idx].real_addr = real_addr;
++      g_slots[slot_idx].thunk_va = fn.thunk_address;
 +      g_slots[slot_idx].ordinal = fn.ordinal;
 +      g_slots[slot_idx].is_hud_module = is_hud;
 +      g_slots[slot_idx].is_dash_module = is_dash;
++      g_slots[slot_idx].is_avatar_editor = is_avatar_editor;
 +      g_slots[slot_idx].is_game_module = is_game;
 +      g_slots[slot_idx].mod_name = mod_name;
 +      g_slots[slot_idx].name = exp_name;
@@ -6520,10 +7054,10 @@ index 0000000..7381b11
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
 diff --git a/src/xenia/kernel/uch_xhttp_bridge.cc b/src/xenia/kernel/uch_xhttp_bridge.cc
 new file mode 100644
-index 0000000..01c220d
+index 0000000..9603cd9
 --- /dev/null
 +++ b/src/xenia/kernel/uch_xhttp_bridge.cc
-@@ -0,0 +1,1410 @@
+@@ -0,0 +1,1483 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — Universal Live XHttp Local Redirector & Isolation
@@ -6657,7 +7191,11 @@ index 0000000..01c220d
 +  // Request / Response state
 +  std::string verb = "GET";
 +  std::string object_path = "/";
++  std::string request_content_type;
 +  std::vector<uint8_t> request_body;
++  uint32_t expected_total_body_len = 0;
++  bool deferred_send = false;
++  bool send_dispatched = false;
 +  bool request_done = false;
 +  bool request_failed = false;
 +  uint32_t http_status = 0;
@@ -6869,12 +7407,15 @@ index 0000000..01c220d
 +  if (h == "127.0.0.1" || h == "localhost" || h == "::1") {
 +    return HostPolicy::kAllowedLocalHub;
 +  }
-+  // Legacy Xbox 360 Dashboard EPIX / Catalog / Tiles / Avatar hosts ->
++  // Legacy Xbox 360 Dashboard EPIX / Catalog / Tiles / Avatar Store hosts ->
 +  // transparently redirected to Universal Live local loopback Hub!
-+  if (h == "epix.xbox.com" || EndsWithAscii(h, ".epix.xbox.com") ||
-+      h == "epix-origin.xbox.com" || h == "manifest.xboxlive.com" ||
-+      h == "catalog.xboxlive.com" || h == "download.xbox.com" ||
-+      h == "tiles.xbox.com" || h == "avatar.xboxlive.com") {
++  if (h == "live" || h == "epix.xbox.com" ||
++      EndsWithAscii(h, ".epix.xbox.com") || h == "epix-origin.xbox.com" ||
++      h == "manifest.xboxlive.com" || h == "catalog.xboxlive.com" ||
++      h == "marketplace.xboxlive.com" || h == "xeas.xboxlive.com" ||
++      h == "download.xbox.com" || h == "download.xboxlive.com" ||
++      h == "tiles.xbox.com" || h == "avatar.xboxlive.com" ||
++      h == "images.xboxlive.com") {
 +    return HostPolicy::kRedirectedUniversalLive;
 +  }
 +  // Official Microsoft authentication, billing, telemetry, speech, and Xbox Live
@@ -7381,36 +7922,9 @@ index 0000000..01c220d
 +    return true;
 +  }
 +
-+  if (name == "NetDll_XHttpSendRequest") {
-+    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
-+    const uint32_t opt_ptr = static_cast<uint32_t>(ctx->r[7]);
-+    const uint32_t opt_len = static_cast<uint32_t>(ctx->r[8]);
-+    const uint32_t ctx_val = static_cast<uint32_t>(ctx->r[10]);
-+
-+    std::shared_ptr<XHttpHandleObj> req;
-+    {
-+      std::lock_guard<std::mutex> lock(g_mu);
-+      auto it = g_handles.find(h_req);
-+      if (it != g_handles.end()) {
-+        req = it->second;
-+        if (ctx_val != 0) req->context_value = ctx_val;
-+        if (opt_ptr && opt_len > 0 && opt_len <= 256 * 1024) {
-+          const auto* p = mem->TranslateVirtual<const uint8_t*>(opt_ptr);
-+          if (p) {
-+            req->request_body.assign(p, p + opt_len);
-+          }
-+        }
-+      }
-+    }
-+    if (!req) {
-+      XThread::SetLastError(kErrInvalidHandle);
-+      ctx->r[3] = 0u;
-+      return true;
-+    }
-+
-+    // Perform loopback HTTP request asynchronously on a worker thread and queue
-+    // XHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE (or REQUEST_ERROR if Hub offline).
-+    std::thread([req]() {
++  auto dispatch_loopback_async = [](std::shared_ptr<XHttpHandleObj> req,
++                                    bool queue_send_complete) {
++    std::thread([req, queue_send_complete]() {
 +      if (g_shutdown.load()) return;
 +      uint32_t status = 0;
 +      std::string st_text;
@@ -7421,8 +7935,8 @@ index 0000000..01c220d
 +      bool ok = false;
 +#if XE_PLATFORM_WIN32
 +      ok = WinHttpLoopbackCall(req->target_port, req->verb, req->object_path,
-+                               req->request_body, "", &status, &st_text, &ct,
-+                               &raw_hdrs, &hdrs, &body);
++                               req->request_body, req->request_content_type,
++                               &status, &st_text, &ct, &raw_hdrs, &hdrs, &body);
 +#endif
 +      std::lock_guard<std::mutex> lock(g_mu);
 +      req->request_done = true;
@@ -7435,29 +7949,112 @@ index 0000000..01c220d
 +      req->response_body = std::move(body);
 +      req->read_offset = 0;
 +
-+      PendingCallback cb;
-+      cb.handle = req->handle;
-+      cb.callback_va = req->callback_va;
-+      if (!cb.callback_va) {
-+        auto sit = g_handles.find(req->session_handle);
-+        if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
-+      }
-+      cb.context = req->context_value;
 +      if (ok) {
-+        cb.status = kXHttpStatusSendRequestComplete;
-+        XELOGI("[UCH-XHttp] Completed {} {} -> HTTP {} ({} bytes, ct='{}')",
-+               req->verb, req->object_path, status, req->response_body.size(),
-+               req->content_type);
++        XELOGI("[UCH-XHttp] Completed {} {} (req_body={}B) -> HTTP {} ({}B, ct='{}')",
++               req->verb, req->object_path, req->request_body.size(), status,
++               req->response_body.size(), req->content_type);
 +      } else {
-+        cb.status = kXHttpStatusRequestError;
-+        cb.is_async_error = true;
-+        cb.error_api = 5u;  // API_SEND_REQUEST
-+        cb.error_code = kErrCannotConnect;
 +        XELOGW("[UCH-XHttp] Loopback request {} {} failed (Hub offline?)",
 +               req->verb, req->object_path);
 +      }
-+      QueueCallbackLocked(req->session_handle, cb);
++
++      if (queue_send_complete) {
++        PendingCallback cb;
++        cb.handle = req->handle;
++        cb.callback_va = req->callback_va;
++        if (!cb.callback_va) {
++          auto sit = g_handles.find(req->session_handle);
++          if (sit != g_handles.end()) cb.callback_va = sit->second->callback_va;
++        }
++        cb.context = req->context_value;
++        if (ok) {
++          cb.status = kXHttpStatusSendRequestComplete;
++        } else {
++          cb.status = kXHttpStatusRequestError;
++          cb.is_async_error = true;
++          cb.error_api = 5u;  // API_SEND_REQUEST
++          cb.error_code = kErrCannotConnect;
++        }
++        QueueCallbackLocked(req->session_handle, cb);
++      }
 +    }).detach();
++  };
++
++  if (name == "NetDll_XHttpSendRequest") {
++    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
++    const uint32_t hdr_ptr = static_cast<uint32_t>(ctx->r[5]);
++    const uint32_t hdr_len = static_cast<uint32_t>(ctx->r[6]);
++    const uint32_t opt_ptr = static_cast<uint32_t>(ctx->r[7]);
++    const uint32_t opt_len = static_cast<uint32_t>(ctx->r[8]);
++    const uint32_t total_len = static_cast<uint32_t>(ctx->r[9]);
++    const uint32_t ctx_val = static_cast<uint32_t>(ctx->r[10]);
++
++    std::shared_ptr<XHttpHandleObj> req;
++    bool defer_for_write = false;
++    {
++      std::lock_guard<std::mutex> lock(g_mu);
++      auto it = g_handles.find(h_req);
++      if (it != g_handles.end()) {
++        req = it->second;
++        if (ctx_val != 0) req->context_value = ctx_val;
++        if (hdr_ptr) {
++          const size_t lim =
++              (hdr_len != 0u && hdr_len != 0xFFFFFFFFu && hdr_len <= 1024u)
++                  ? hdr_len
++                  : 512u;
++          const std::string hdrs = ReadGuestAnsi(mem, hdr_ptr, lim);
++          const std::string low = ToLowerAscii(hdrs);
++          const size_t pos = low.find("content-type:");
++          if (pos != std::string::npos) {
++            size_t vs = pos + 13;
++            while (vs < hdrs.size() && (hdrs[vs] == ' ' || hdrs[vs] == '\t')) {
++              ++vs;
++            }
++            size_t ve = hdrs.find_first_of("\r\n", vs);
++            req->request_content_type =
++                hdrs.substr(vs, ve == std::string::npos ? std::string::npos
++                                                        : ve - vs);
++          }
++        }
++        req->request_body.clear();
++        if (opt_ptr && opt_len > 0 && opt_len <= 256 * 1024) {
++          const auto* p = mem->TranslateVirtual<const uint8_t*>(opt_ptr);
++          if (p) {
++            req->request_body.assign(p, p + opt_len);
++          }
++        }
++        req->expected_total_body_len = total_len;
++        if (total_len > opt_len && total_len <= 512 * 1024) {
++          req->deferred_send = true;
++          req->send_dispatched = false;
++          defer_for_write = true;
++          PendingCallback cb;
++          cb.handle = req->handle;
++          cb.callback_va = req->callback_va;
++          if (!cb.callback_va) {
++            auto sit = g_handles.find(req->session_handle);
++            if (sit != g_handles.end()) {
++              cb.callback_va = sit->second->callback_va;
++            }
++          }
++          cb.context = req->context_value;
++          cb.status = kXHttpStatusSendRequestComplete;
++          QueueCallbackLocked(req->session_handle, cb);
++        } else {
++          req->deferred_send = false;
++          req->send_dispatched = true;
++        }
++      }
++    }
++    if (!req) {
++      XThread::SetLastError(kErrInvalidHandle);
++      ctx->r[3] = 0u;
++      return true;
++    }
++
++    if (!defer_for_write) {
++      dispatch_loopback_async(req, true);
++    }
 +
 +    ctx->r[3] = 1u;
 +    return true;
@@ -7466,18 +8063,28 @@ index 0000000..01c220d
 +  if (name == "NetDll_XHttpReceiveResponse") {
 +    const uint32_t h_req = static_cast<uint32_t>(ctx->r[4]);
 +    std::shared_ptr<XHttpHandleObj> req;
++    bool need_dispatch = false;
 +    {
 +      std::lock_guard<std::mutex> lock(g_mu);
 +      auto it = g_handles.find(h_req);
-+      if (it != g_handles.end()) req = it->second;
++      if (it != g_handles.end()) {
++        req = it->second;
++        if (req->deferred_send && !req->send_dispatched) {
++          req->send_dispatched = true;
++          need_dispatch = true;
++        }
++      }
 +    }
 +    if (!req) {
 +      XThread::SetLastError(kErrInvalidHandle);
 +      ctx->r[3] = 0u;
 +      return true;
 +    }
++    if (need_dispatch) {
++      dispatch_loopback_async(req, false);
++    }
 +    // Wait briefly if worker hasn't finished yet (loopback is ~1-2ms)
-+    for (int i = 0; i < 60 && !g_shutdown.load(); ++i) {
++    for (int i = 0; i < 100 && !g_shutdown.load(); ++i) {
 +      bool done = false;
 +      {
 +        std::lock_guard<std::mutex> lock(g_mu);
@@ -12173,6 +12780,91 @@ index 94ca0c2..86e7b92 100644
          result = X_ERROR_NOT_LOGGED_ON;
        } else {
          // No friends!
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
+index bbfaff2..7e77306 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
+@@ -874,17 +874,55 @@ bool VerifyWithKey(const uint8_t* hash, const uint8_t* sig,
+ dword_result_t XeKeysVerifyRSASignature_entry(dword_t key_type,
+                                               lpvoid_t hash_ptr,
+                                               lpvoid_t sig_ptr) {
+-  if (cvars::kernel_hv_image_path.empty()) {
+-    // Unchanged from before this export existed: an undefined extern returns
+-    // with r3 as it was (the key type).
+-    return uint32_t(key_type);
+-  }
+-  LoadHvKeys();
+   if (key_type > 3 || !hash_ptr || !sig_ptr) return 0;
+-  static const int kPrimary[4] = {0, 1, 2, 3};
+-  static const int kAlternate[4] = {4, 5, 5, 6};
+   const uint8_t* hash = hash_ptr.as<uint8_t*>();
+   const uint8_t* sig = sig_ptr.as<uint8_t*>();
++  bool has_hv_keys = false;
++  if (!cvars::kernel_hv_image_path.empty()) {
++    LoadHvKeys();
++    for (const auto& k : g_hv_keys) {
++      if (!k.empty()) {
++        has_hv_keys = true;
++        break;
++      }
++    }
++  }
++  if (!has_hv_keys) {
++    // HOST-SIDE HLE fallback matching XeKeysConsoleSignatureVerification
++    // (kernel_accept_console_signatures), XeCryptBnQwBeSigVerify, and
++    // XeCryptBnDwLePkcs1Verify: when no user-supplied HV image is present,
++    // accept structurally valid non-zero hashes/signatures without embedding
++    // any proprietary RSA keys so user-supplied retail SystemUpdate manifests
++    // and AvatarAssetPack packages can mount natively.
++    if (!cvars::kernel_accept_console_signatures) {
++      return cvars::kernel_hv_image_path.empty() ? uint32_t(key_type) : 0u;
++    }
++    bool hash_nonzero = false;
++    for (int i = 0; i < 0x14; ++i) {
++      if (hash[i] != 0) {
++        hash_nonzero = true;
++        break;
++      }
++    }
++    bool sig_nonzero = false;
++    for (int i = 0; i < 0x100; ++i) {
++      if (sig[i] != 0) {
++        sig_nonzero = true;
++        break;
++      }
++    }
++    const bool ok = hash_nonzero && sig_nonzero;
++    static std::atomic<uint32_t> host_logs{0};
++    if (++host_logs <= 32) {
++      XELOGI(
++          "XeKeysVerifyRSASignature(type {}) -> {} (HOST-SIDE: no HV image, "
++          "structural check only)",
++          uint32_t(key_type), ok ? "TRUE" : "FALSE");
++    }
++    return ok ? 1 : 0;
++  }
++  static const int kPrimary[4] = {0, 1, 2, 3};
++  static const int kAlternate[4] = {4, 5, 5, 6};
+   bool ok = VerifyWithKey(hash, sig, g_hv_keys[kPrimary[key_type]]);
+   if (!ok) {
+     const auto& alt = g_hv_keys[kAlternate[key_type]];
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h b/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
+index e496fa1..1c7a56a 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
+@@ -84,7 +84,11 @@ class StackArgList : public ArgList {
+   StackArgList(PPCContext* ppc_context, int32_t index)
+       : ppc_context(ppc_context), index_(index) {}
+ 
+-  uint32_t get32() { return (uint32_t)get64(); }
++  // On Xbox 360 big-endian PPC ABI, 32-bit variadic arguments spilled past
++  // r3..r10 are stored with `stw` at offset +0 of each 8-byte stack slot
++  // (e.g. `stw r9, 0x54(r1)` in Retail 17559 AvatarEditor.xex `_snwprintf`).
++  // Truncating `get64()` reads the trailing +4 bytes (stack garbage/fault).
++  uint32_t get32() { return util::get_arg_32(ppc_context, index_++); }
+ 
+   uint64_t get64() { return util::get_arg_64(ppc_context, index_++); }
+ 
 diff --git a/src/xenia/kernel/xconfig.cc b/src/xenia/kernel/xconfig.cc
 index 7065017..a7c4629 100644
 --- a/src/xenia/kernel/xconfig.cc

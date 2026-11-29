@@ -4,6 +4,7 @@ pub mod logging;
 pub mod process_manager;
 pub mod security;
 pub mod universal_live_avatar;
+pub mod universal_live_avatar_store;
 pub mod universal_live_epix;
 pub mod window_manager;
 pub mod windows_gamepad;

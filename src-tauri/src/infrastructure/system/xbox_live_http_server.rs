@@ -34,8 +34,13 @@ use crate::infrastructure::db::xbox_phase7_repo::{
 };
 use crate::infrastructure::system::cover_cache::CoverCache;
 use crate::infrastructure::system::universal_live_avatar::{
-    find_profile_dashboard_gpd, inspect_avatar_runtime_assets,
+    find_profile_dashboard_gpd, import_user_stfs_avatar_package, inspect_avatar_runtime_assets,
     parse_avatar_manifest_from_gpd_bytes, X_AVATAR_METADATA_SIZE,
+};
+use crate::infrastructure::system::universal_live_avatar_store::{
+    build_avatar_store_catalog, build_avatar_storefront_manifest_xml, build_catalog_query_xml,
+    build_purchase_history_xml, find_catalog_item_by_offer, parse_xbox_catalog_params,
+    render_avatar_store_artwork_png, resolve_avatar_preview_binary,
 };
 use crate::infrastructure::system::universal_live_epix::{
     build_dashhome_manifest_xml, build_lan_submanifest_xml, build_marketplace_submanifest_xml,
@@ -587,6 +592,73 @@ fn resolve_console_profile(
             .ok()
             .and_then(|v| v.into_iter().next())
     })
+}
+
+fn resolve_xenia_root(db: &DatabaseManager, override_path: Option<&str>) -> std::path::PathBuf {
+    if let Some(p) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(p);
+    }
+    if let Ok(env_root) = std::env::var("UCH_XENIA_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    // Check SQLite emulators table (configured Xenia Guide HUD / Canary executable parent dir)
+    if let Ok(Some(exe_str)) = db.with_connection(|conn| {
+        let stmt = conn.prepare(
+            "SELECT executable_path FROM emulators
+             WHERE executable_path IS NOT NULL AND trim(executable_path) != ''
+               AND (lower(slug) LIKE '%xenia%' OR lower(executable_path) LIKE '%xenia%')
+             ORDER BY CASE WHEN lower(executable_path) LIKE '%xenia_guide_hud%' THEN 0 ELSE 1 END
+             LIMIT 1",
+        );
+        let Ok(mut st) = stmt else {
+            return Ok(None);
+        };
+        let mut rows = match st.query([]) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if let Ok(Some(row)) = rows.next() {
+            let path_s: String = row.get(0).unwrap_or_default();
+            if !path_s.trim().is_empty() {
+                return Ok(Some(path_s));
+            }
+        }
+        Ok(None)
+    }) {
+        let exe_path = std::path::PathBuf::from(&exe_str);
+        if let Some(parent) = exe_path.parent() {
+            if parent.join("systems").join("17559").is_dir() || parent.is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    // Walk up from current_dir and current_exe looking for emulators/XENIA_GUIDE_HUD
+    for mut cur in [
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for _ in 0..6 {
+            let candidate = cur.join("emulators").join("XENIA_GUIDE_HUD");
+            if candidate.join("systems").join("17559").is_dir() || candidate.is_dir() {
+                return candidate;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_default()
+        .join("emulators")
+        .join("XENIA_GUIDE_HUD")
 }
 
 fn format_avatar_summary(av: &XboxAvatarProfileRecord) -> String {
@@ -3627,15 +3699,7 @@ fn dispatch_request(
             let inventory = phase7_repo
                 .list_avatar_inventory(&profile.id)
                 .unwrap_or_default();
-            let xenia_root = std::env::var("UCH_XENIA_ROOT")
-                .ok()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::current_dir()
-                        .unwrap_or_default()
-                        .join("emulators")
-                        .join("XENIA_GUIDE_HUD")
-                });
+            let xenia_root = resolve_xenia_root(db, None);
             let runtime_report = inspect_avatar_runtime_assets(&xenia_root);
             let avatar_style = connected_repo
                 .get_or_default_avatar(
@@ -3656,6 +3720,226 @@ fn dispatch_request(
             }))
         }
 
+        ("GET", "/api/v1/console/avatar/store/catalog") => {
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let owned_ids: std::collections::HashSet<String> = profile
+                .as_ref()
+                .map(|p| {
+                    phase7_repo
+                        .list_avatar_inventory(&p.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|i| i.asset_id_hex.to_ascii_uppercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let xenia_root = resolve_xenia_root(db, None);
+            let catalog = build_avatar_store_catalog(&xenia_root);
+            let cat_filter = req.query_param("category");
+            let items: Vec<serde_json::Value> = catalog
+                .into_iter()
+                .filter(|it| {
+                    cat_filter
+                        .as_deref()
+                        .is_none_or(|c| c.is_empty() || it.category.eq_ignore_ascii_case(c))
+                })
+                .map(|it| {
+                    let owned = owned_ids.contains(&it.offer_id_hex)
+                        || owned_ids.contains(&it.asset_guid.to_ascii_uppercase());
+                    let mut v = serde_json::to_value(&it).unwrap_or_default();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "ownedByActiveProfile".into(),
+                            serde_json::Value::Bool(owned),
+                        );
+                    }
+                    v
+                })
+                .collect();
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "count": items.len(),
+                "allFree": true,
+                "pricePoints": 0,
+                "priceText": "Grátis",
+                "items": items,
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("GET", "/api/v1/console/avatar/store/offer") => {
+            let offer_hex = req.query_param("offerIdHex").unwrap_or_default();
+            let xuid_q = req.query_param("xuid");
+            let profile = resolve_console_profile(&live_repo, xuid_q.as_deref());
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            let xenia_root = resolve_xenia_root(db, None);
+            let catalog = build_avatar_store_catalog(&xenia_root);
+            let Some(item) = find_catalog_item_by_offer(&catalog, &offer_hex) else {
+                return HttpResponse::error(404, "Not Found", "Oferta de avatar não encontrada");
+            };
+            let owned = profile.as_ref().is_some_and(|p| {
+                phase7_repo
+                    .list_avatar_inventory(&p.id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|inv| {
+                        inv.asset_id_hex.eq_ignore_ascii_case(&item.offer_id_hex)
+                            || inv.asset_id_hex.eq_ignore_ascii_case(&item.asset_guid)
+                    })
+            });
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "offerIdHex": item.offer_id_hex,
+                "offerGuid": item.offer_guid,
+                "assetGuid": item.asset_guid,
+                "titleIdHex": item.title_id_hex,
+                "name": item.name_pt_br,
+                "nameEn": item.name_en,
+                "category": item.category,
+                "categoryLabel": item.category_label_pt,
+                "sourceOrigin": item.source_origin,
+                "sourceLabel": item.source_label,
+                "pricePoints": 0,
+                "priceText": "Grátis",
+                "ownedByActiveProfile": owned,
+                "officialMicrosoftLive": false,
+            }))
+        }
+
+        ("POST", "/api/v1/console/avatar/store/acquire") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
+            };
+            let offer_hex = payload
+                .get("offerIdHex")
+                .or_else(|| payload.get("assetGuid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let xenia_root = resolve_xenia_root(db, None);
+            let catalog = build_avatar_store_catalog(&xenia_root);
+            let Some(item) = find_catalog_item_by_offer(&catalog, offer_hex) else {
+                return HttpResponse::error(
+                    404,
+                    "Not Found",
+                    "Item não encontrado no catálogo local da Loja de Avatar",
+                );
+            };
+
+            // If backed by a user-supplied STFS 0x00009000 package in AvatarStorePackages,
+            // install it cleanly into hdd/Partition1/Content/0000000000000000/<TitleID>/00009000/
+            let mut installed_stfs_path = item.stfs_path.clone();
+            if let Some(src_path_str) = &item.stfs_path {
+                if let Ok(installed) = import_user_stfs_avatar_package(
+                    &xenia_root,
+                    std::path::Path::new(src_path_str),
+                    true,
+                ) {
+                    installed_stfs_path = Some(installed.file_path);
+                }
+            }
+
+            let phase7_repo = XboxPhase7Repository::new(db.clone());
+            match phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                profile_id: profile.id.clone(),
+                asset_id_hex: item.offer_id_hex.clone(),
+                title_id_hex: item.title_id_hex.clone(),
+                category: item.category.clone(),
+                subcategory: format!("store_{}", item.store_category_id),
+                name: item.name_pt_br.clone(),
+                source_origin: item.source_origin.clone(),
+                stfs_path: installed_stfs_path.clone(),
+                is_equipped: false,
+            }) {
+                Ok(saved) => {
+                    let inst_id = lan_repo
+                        .get_or_init_identity()
+                        .map(|i| i.installation_id)
+                        .unwrap_or_else(|_| "local-hub".to_string());
+                    let _ = phase7_repo.record_beacon_or_activity(&RecordBeaconActivityInput {
+                        id: None,
+                        profile_id: Some(profile.id.clone()),
+                        author_xuid: profile.xuid.clone(),
+                        author_gamertag: profile.gamertag.clone(),
+                        installation_id: inst_id,
+                        kind: "avatar_updated".to_string(),
+                        title_id_hex: Some(item.title_id_hex.clone()),
+                        title_name: "Loja de Avatar".to_string(),
+                        message: format!(
+                            "{} adquiriu gratuitamente '{}' na Loja de Avatar",
+                            profile.gamertag, item.name_pt_br
+                        ),
+                    });
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "pricePoints": 0,
+                        "priceText": "Grátis",
+                        "item": saved,
+                        "name": item.name_pt_br,
+                        "assetGuid": item.asset_guid,
+                        "installedStfsPath": installed_stfs_path,
+                        "toast": format!("Adquirido (Grátis): {}", item.name_pt_br),
+                        "officialMicrosoftLive": false,
+                    }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/avatar/import-stfs") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido");
+            };
+            let source_path = payload
+                .get("sourcePath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let install_to_hdd = payload
+                .get("installToHdd")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let xenia_root = resolve_xenia_root(db, None);
+            match import_user_stfs_avatar_package(
+                &xenia_root,
+                std::path::Path::new(source_path),
+                install_to_hdd,
+            ) {
+                Ok(imported) => {
+                    if let Some(profile) =
+                        resolve_console_profile(&live_repo, req.query_param("xuid").as_deref())
+                    {
+                        let phase7_repo = XboxPhase7Repository::new(db.clone());
+                        let _ = phase7_repo.upsert_avatar_inventory_item(&UpsertAvatarItemInput {
+                            profile_id: profile.id,
+                            asset_id_hex: imported.asset_id_hex.clone(),
+                            title_id_hex: imported.title_id_hex.clone(),
+                            category: "costume".to_string(),
+                            subcategory: "stfs_00009000".to_string(),
+                            name: imported.display_name.clone(),
+                            source_origin: "local_stfs_9000".to_string(),
+                            stfs_path: Some(imported.file_path.clone()),
+                            is_equipped: false,
+                        });
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "imported": imported,
+                        "officialMicrosoftLive": false,
+                    }))
+                }
+                Err(e) => HttpResponse::error(400, "Bad Request", &e),
+            }
+        }
+
         ("POST", "/api/v1/console/avatar/sync-gpd") => {
             let payload: serde_json::Value =
                 serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}));
@@ -3668,21 +3952,8 @@ fn dispatch_request(
                 return HttpResponse::error(404, "Not Found", "Perfil não encontrado");
             };
             let phase7_repo = XboxPhase7Repository::new(db.clone());
-            let xenia_root = payload
-                .get("xeniaRoot")
-                .and_then(|v| v.as_str())
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var("UCH_XENIA_ROOT")
-                        .ok()
-                        .map(std::path::PathBuf::from)
-                })
-                .unwrap_or_else(|| {
-                    std::env::current_dir()
-                        .unwrap_or_default()
-                        .join("emulators")
-                        .join("XENIA_GUIDE_HUD")
-                });
+            let xenia_root =
+                resolve_xenia_root(db, payload.get("xeniaRoot").and_then(|v| v.as_str()));
             let runtime_report = inspect_avatar_runtime_assets(&xenia_root);
 
             // Support either direct manifestHex (exact 1000 bytes / 2000 hex) or reading real FFFE07D1.gpd
@@ -4609,17 +4880,96 @@ fn dispatch_dynamic_route(
     server: &ServerInner,
     console_auth_verified: bool,
 ) -> HttpResponse {
+    // =========================================================================
+    // Retail 17559 AvatarEditor.xex Avatar Marketplace (Catalog.asmx / history.asmx)
+    // Accepts BOTH GET and POST (both direct and via /api/v1/universal-live/proxy/...)
+    // Strictly local 127.0.0.1 — ALL items $0 / Grátis!
+    // =========================================================================
+    let normalized_path = req
+        .path
+        .strip_prefix("/api/v1/universal-live/proxy")
+        .unwrap_or(req.path.as_str());
+    let norm_lower = normalized_path.to_ascii_lowercase();
+    if matches!(req.method.as_str(), "GET" | "POST" | "HEAD")
+        && (norm_lower == "/catalog/catalog.asmx/query" || norm_lower == "/xbos/history.asmx/query")
+    {
+        server
+            .redirected_requests_count
+            .fetch_add(1, Ordering::Relaxed);
+        let head_only = req.method == "HEAD";
+        let xenia_root = resolve_xenia_root(db, None);
+        let catalog = build_avatar_store_catalog(&xenia_root);
+        let body_str = String::from_utf8_lossy(&req.body);
+        let params = parse_xbox_catalog_params(&req.query, &body_str);
+        if norm_lower == "/xbos/history.asmx/query" {
+            let inventory = resolve_console_profile(live_repo, None)
+                .map(|p| phase7_repo.list_avatar_inventory(&p.id).unwrap_or_default())
+                .unwrap_or_default();
+            return HttpResponse::xml(build_purchase_history_xml(&inventory, &catalog), head_only);
+        }
+        return HttpResponse::xml(
+            build_catalog_query_xml(server.addr.port(), &params, &catalog),
+            head_only,
+        );
+    }
+
     if matches!(req.method.as_str(), "GET" | "HEAD") {
         let head_only = req.method == "HEAD";
 
+        // Retail 17559 AvatarEditor.xex + xam.xex avatar item icons & 3D .acp/.bin previews
+        if norm_lower.starts_with("/global/t.") && norm_lower.contains("/avataritem/") {
+            let xenia_root = resolve_xenia_root(db, None);
+            let parts: Vec<&str> = normalized_path.split('/').collect();
+            let guid_key = parts.get(4).copied().unwrap_or("popular");
+            let png = render_avatar_store_artwork_png(&xenia_root, guid_key);
+            return HttpResponse::png(png, head_only);
+        }
+
         // =====================================================================
-        // Phase 6: Universal Live EPIX Manifests & Dynamic Metro 17559 Assets
-        // Strictly local 127.0.0.1 — feeds real SQLite state directly to dash.xex!
+        // Phase 6 & Avatar Store: Universal Live EPIX Manifests & Assets
+        // Strictly local 127.0.0.1 — feeds real SQLite state directly to dash.xex
+        // and AvatarEditor.xex!
         // =====================================================================
         if let Some(rest) = req.path.strip_prefix("/api/v1/universal-live/") {
             server
                 .redirected_requests_count
                 .fetch_add(1, Ordering::Relaxed);
+            let clean = rest.trim_matches('/');
+
+            // Avatar Storefront EPIX XML (`avatarmarketplace.xml`) & artwork PNGs
+            if let Some(store_rest) = clean.strip_prefix("avatar-store/") {
+                if let Some(img_name) = store_rest.strip_prefix("img/") {
+                    let xenia_root = resolve_xenia_root(db, None);
+                    let png = render_avatar_store_artwork_png(&xenia_root, img_name);
+                    return HttpResponse::png(png, head_only);
+                }
+                let locale = store_rest.split('/').next().unwrap_or("pt-BR");
+                return HttpResponse::xml(
+                    build_avatar_storefront_manifest_xml(server.addr.port(), locale),
+                    head_only,
+                );
+            }
+
+            // Live 3D Avatar preview binaries: `/avatar-assets/<tid>/avataritems/<guid>.acp`
+            if let Some(av_rest) = clean.strip_prefix("avatar-assets/") {
+                let xenia_root = resolve_xenia_root(db, None);
+                let file_seg = av_rest.rsplit('/').next().unwrap_or("");
+                if let Some(bin) = resolve_avatar_preview_binary(&xenia_root, file_seg) {
+                    return HttpResponse {
+                        status: 200,
+                        reason: "OK",
+                        content_type: "application/octet-stream",
+                        extra_headers: vec![(
+                            "X-Universal-Live-Avatar".to_string(),
+                            "1".to_string(),
+                        )],
+                        body: bin,
+                        head_only,
+                    };
+                }
+                return HttpResponse::error(404, "Not Found", "asset 3D de avatar não encontrado");
+            }
+
             let xuid_q = req.query_param("xuid");
             let snap = build_dashboard_snapshot(
                 db,
@@ -4631,7 +4981,6 @@ fn dispatch_dynamic_route(
                 console_auth_verified,
                 xuid_q.as_deref(),
             );
-            let clean = rest.trim_matches('/');
             if let Some(cover_req) = clean.strip_prefix("covers/") {
                 let stem = cover_req
                     .split('.')
