@@ -1139,6 +1139,14 @@ impl XboxLiveRepository {
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
 
+            let _ = tx.execute(
+                "UPDATE xbox_live_friends
+                 SET gamerscore = ?1
+                 WHERE friend_profile_id = ?2
+                    OR upper(friend_xuid) = (SELECT upper(xuid) FROM xbox_live_profiles WHERE id = ?2)",
+                params![total_gs, profile_id],
+            );
+
             tx.commit()
                 .map_err(|e| DomainError::Database(e.to_string()))?;
             Ok(total_gs)

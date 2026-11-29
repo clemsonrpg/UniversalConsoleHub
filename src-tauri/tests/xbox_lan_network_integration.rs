@@ -1158,13 +1158,13 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
     let connected_repo = XboxConnectedRepository::new(hub.db.clone());
     let phase7_repo = XboxPhase7Repository::new(hub.db.clone());
 
-    // 1. Verify SQLite v8 schema with all 56 STRICT tables including 7 new Phase 7 tables
+    // 1. Verify SQLite v9 schema with all 59 STRICT tables including Phase 7 + Phase B tables
     hub.db
         .with_connection(|conn| {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 8, "SQLite must be at schema version 8");
+            assert_eq!(ver, 9, "SQLite must be at schema version 9");
             for tbl in [
                 "xbox_live_avatar_manifests",
                 "xbox_live_avatar_inventory",

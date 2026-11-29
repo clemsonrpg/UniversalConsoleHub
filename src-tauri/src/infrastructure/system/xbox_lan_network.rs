@@ -1901,6 +1901,58 @@ fn route_lan_request(
             }
         }
 
+        // Phase B — Signed Hub-to-Hub Achievement Sync (real unlocked/locked progress for friend comparison)
+        ("POST", "/api/v1/lan/sync/achievements") => {
+            let peer_auth = match verify_signed_lan_peer(&lan_repo, req) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": "JSON inválido para conquistas LAN" }),
+                );
+            };
+            let remote_xuid = body
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&peer_auth.peer.active_profile_xuid);
+            let remote_gt = body
+                .get("gamertag")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&peer_auth.peer.active_gamertag);
+            let remote_gs = body.get("gamerscore").and_then(|v| v.as_i64());
+            let items: Vec<
+                crate::infrastructure::db::xbox_achievements_repo::RemotePeerAchievementInput,
+            > = body
+                .get("achievements")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let ach_repo =
+                crate::infrastructure::db::xbox_achievements_repo::XboxAchievementsRepository::new(
+                    db.clone(),
+                );
+            match ach_repo.upsert_remote_peer_achievements(
+                &peer_auth.peer.installation_id,
+                remote_xuid,
+                remote_gt,
+                remote_gs,
+                &items,
+            ) {
+                Ok(synced_cnt) => (
+                    200,
+                    "OK",
+                    serde_json::json!({ "ok": true, "syncedAchievements": synced_cnt }),
+                ),
+                Err(e) => (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+
         // Signed pull-reconciliation snapshot on reconnect/restart
         ("GET", "/api/v1/lan/sync/state") => {
             if let Err(resp) = verify_signed_lan_peer(&lan_repo, req) {
@@ -1919,6 +1971,37 @@ fn route_lan_request(
                             .is_some_and(|id| s.host_installation_id == id.installation_id)
                 })
                 .collect();
+            let shareable_achievements: Vec<serde_json::Value> = my_active
+                .as_ref()
+                .and_then(|p| {
+                    let allow = XboxConnectedRepository::new(db.clone())
+                        .get_or_default_privacy(&p.id)
+                        .map(|pr| pr.achievements_visibility != "nobody")
+                        .unwrap_or(true);
+                    if !allow {
+                        return None;
+                    }
+                    live_repo
+                        .list_profile_achievements(&p.id, None)
+                        .ok()
+                        .map(|rows| {
+                            rows.into_iter()
+                                .take(200)
+                                .map(|a| {
+                                    serde_json::json!({
+                                        "titleIdHex": a.title_id_hex,
+                                        "titleName": a.title_name,
+                                        "achievementId": a.achievement_id,
+                                        "name": a.name,
+                                        "gamerscore": a.gamerscore,
+                                        "isUnlocked": a.is_unlocked,
+                                        "unlockedAt": a.unlocked_at,
+                                    })
+                                })
+                                .collect()
+                        })
+                })
+                .unwrap_or_default();
             (
                 200,
                 "OK",
@@ -1934,6 +2017,7 @@ fn route_lan_request(
                         "activityText": p.presence_activity_text,
                     })),
                     "openSessions": sessions,
+                    "recentAchievements": shareable_achievements,
                 }),
             )
         }

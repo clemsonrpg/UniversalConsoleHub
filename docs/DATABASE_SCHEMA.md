@@ -283,6 +283,14 @@ CREATE INDEX IF NOT EXISTS idx_trophies_set ON trophies(trophy_set_id) WHERE tro
   - `#41 xbox_live_downloads` — Fila e histórico de downloads resumíveis (bytes, status, `expected_sha256`, `actual_sha256`, `integrity_verified`, `installed_path`, `backup_path`).
   - `#42 xbox_live_network_logs` — Log auditável (limitado às 200 entradas mais recentes) das 4 camadas de conectividade e tráfego HTTP local.
 
+- **Migration `0007`–`0009` (`v6 → v9`, 42 → 59 tabelas `STRICT`)**:
+  - **Migration `0007_xbox_lan_network.sql` (`v6 → v7`, 42 → 50 tabelas `STRICT`)**: rede Hub-to-Hub LAN (descoberta, pareamento por PIN com HMAC-SHA256, anti-replay, amigos/mensagens/sessões remotas e telemetria System Link).
+  - **Migration `0008_xbox_phase7_complete_ecosystem.sql` (`v7 → v8`, 50 → 56 tabelas `STRICT`)**: Party até 8 jogadores, convites de Party, Beacons & Activity Feed, bloqueio de usuários, inventário de Avatar/Awards e manifestos binários 3D `0x63E80044`/`0x63E83FFF`.
+  - **Migration `0009_xbox_achievements_system.sql` (`v8 → v9`, 56 → 59 tabelas `STRICT`, Fase B Conquistas Xbox 360)**:
+    - `#57 xbox_live_achievement_catalog` — Catálogo canônico por `(title_id_hex, achievement_id)` extraído exclusivamente de SPA (`default.xex`) e GPD (`<TitleID>.gpd`), incluindo `gamerscore`, descrições, `is_secret`, `image_id`, `icon_path` (cacheado no `CoverCache`), `catalog_complete` e `source_kind`.
+    - `#58 xbox_live_achievement_sync_events` — Log idempotente de eventos de desbloqueio por `event_key` (`<xuid>:<titleIdHex>:<achievementId>`), registrando `validation_status` (`verified_spa`, `verified_gpd`, `unverified_no_metadata`, `rejected_unknown_achievement`), `gamerscore_applied`, `sync_status` e `lan_propagated_at`.
+    - `#59 xbox_live_remote_peer_achievements` — Conquistas reais recebidas via sync LAN assinado (HMAC-SHA256) de peers pareados (respeitando `achievements_visibility`), habilitando comparação entre amigos em múltiplos Hubs.
+
 ---
 
 ## Protocolo Seguro de Backup e Restauração no Windows

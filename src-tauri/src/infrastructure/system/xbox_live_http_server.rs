@@ -21,6 +21,9 @@ use crate::domain::xbox_live::{
     XboxPresenceState, XboxSessionMode,
 };
 use crate::infrastructure::db::manager::DatabaseManager;
+use crate::infrastructure::db::xbox_achievements_repo::{
+    UpsertCatalogAchievementInput, ValidatedUnlockInput, XboxAchievementsRepository,
+};
 use crate::infrastructure::db::xbox_connected_repo::{
     build_hub_catalog_payload, sha256_hex, XboxConnectedRepository,
 };
@@ -49,7 +52,7 @@ use crate::infrastructure::system::universal_live_epix::{
 
 pub const DEFAULT_XBOX_LIVE_HTTP_PORT: u16 = 36090;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Callback invoked when the Xbox 360 console triggers a Marketplace download/install
@@ -107,6 +110,7 @@ pub trait XboxLanBridge: Send + Sync {
         title_id_hex: Option<&str>,
         game_title: &str,
     );
+    fn broadcast_achievements_to_paired_peers(&self, _profile_id: &str) {}
     #[allow(clippy::too_many_arguments)]
     fn create_lan_session(
         &self,
@@ -1272,7 +1276,28 @@ fn dispatch_request(
                 console_auth_verified,
                 xuid_q.as_deref(),
             );
-            HttpResponse::ok_json(&serde_json::to_value(state).unwrap_or_default())
+            let mut val = serde_json::to_value(&state).unwrap_or_default();
+            if let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) {
+                let titles_cnt = live_repo
+                    .list_profile_titles(&profile.id)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "gamerscore".to_string(),
+                        serde_json::json!(profile.gamerscore),
+                    );
+                    obj.insert(
+                        "titlesPlayedCount".to_string(),
+                        serde_json::json!(titles_cnt),
+                    );
+                    obj.insert(
+                        "achievementsUnlockedCount".to_string(),
+                        serde_json::json!(profile.achievements_unlocked_count),
+                    );
+                }
+            }
+            HttpResponse::ok_json(&val)
         }
 
         ("GET", "/api/v1/console/bootstrap") => {
@@ -2691,6 +2716,164 @@ fn dispatch_request(
             }
         }
 
+        ("POST", "/api/v1/console/achievements/catalog") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido para catálogo");
+            };
+            let title_id_raw = payload
+                .get("titleIdHex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("00000000");
+            let Ok(title_id_hex) = validate_xbox_title_id(title_id_raw) else {
+                return HttpResponse::error(400, "Bad Request", "titleIdHex inválido");
+            };
+            if title_id_hex == "00000000" {
+                return HttpResponse::error(400, "Bad Request", "titleIdHex 00000000 inválido");
+            }
+            let title_name = payload
+                .get("titleName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Titulo Xbox 360")
+                .to_string();
+            let source = match payload
+                .get("metadataSource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("spa")
+            {
+                "gpd" => "gpd",
+                _ => "spa",
+            };
+            let cache_dir = resolve_cover_cache_dir(db);
+            let title_icon_path = payload
+                .get("titleIconPngBase64")
+                .and_then(|v| v.as_str())
+                .and_then(|b64| try_cache_base64_png_icon(b64, cache_dir.as_deref()));
+
+            let Some(arr) = payload.get("achievements").and_then(|v| v.as_array()) else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "campo 'achievements' obrigatório para catálogo",
+                );
+            };
+            let mut entries = Vec::with_capacity(arr.len());
+            let mut total_gs = 0i64;
+            for item in arr.iter().take(256) {
+                let ach_id = item
+                    .get("achievementId")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !(1..=65_535).contains(&ach_id) || name.is_empty() {
+                    continue;
+                }
+                let gs = item
+                    .get("gamerscore")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .clamp(0, 1000);
+                total_gs += gs;
+                let unlocked_desc = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let locked_desc = item
+                    .get("lockedDescription")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&unlocked_desc)
+                    .to_string();
+                let image_id = item.get("imageId").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_secret = item
+                    .get("isSecret")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let icon_path = item
+                    .get("iconPngBase64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b64| try_cache_base64_png_icon(b64, cache_dir.as_deref()));
+                entries.push(UpsertCatalogAchievementInput {
+                    title_id_hex: title_id_hex.clone(),
+                    achievement_id: ach_id,
+                    title_name: title_name.clone(),
+                    name: name.to_string(),
+                    unlocked_description: unlocked_desc,
+                    locked_description: locked_desc,
+                    gamerscore: gs,
+                    image_id,
+                    is_secret,
+                    icon_path,
+                    metadata_source: source.to_string(),
+                    title_total_achievements: 0,
+                    title_total_gamerscore: 0,
+                });
+            }
+            let total_cnt = entries.len() as i64;
+            for e in &mut entries {
+                e.title_total_achievements = total_cnt;
+                e.title_total_gamerscore = total_gs;
+            }
+
+            let ach_repo = XboxAchievementsRepository::new(db.clone());
+            match ach_repo.upsert_catalog_entries(&entries) {
+                Ok(upserted) => {
+                    // Optionally seed locked achievement rows for active profile (never overwrites unlocks)
+                    let xuid_q = payload.get("xuid").and_then(|v| v.as_str());
+                    if let Some(profile) = resolve_console_profile(&live_repo, xuid_q) {
+                        let _ = live_repo.upsert_profile_title(
+                            &crate::infrastructure::db::xbox_live_repo::UpsertXboxTitleInput {
+                                profile_id: profile.id.clone(),
+                                title_id_hex: title_id_hex.clone(),
+                                game_id: None,
+                                title_name: title_name.clone(),
+                                icon_path: title_icon_path,
+                                achievements_unlocked: 0,
+                                achievements_total: total_cnt,
+                                gamerscore_earned: 0,
+                                gamerscore_possible: total_gs,
+                                playtime_seconds: 0,
+                                last_played_at: Some(now_utc_rfc3339()),
+                                source_origin: XboxAchievementOrigin::Emulator,
+                            },
+                        );
+                        for e in &entries {
+                            let _ =
+                                live_repo.upsert_profile_achievement(&UpsertXboxAchievementInput {
+                                    profile_id: profile.id.clone(),
+                                    title_id_hex: e.title_id_hex.clone(),
+                                    title_name: e.title_name.clone(),
+                                    achievement_id: e.achievement_id,
+                                    name: e.name.clone(),
+                                    description: e.unlocked_description.clone(),
+                                    locked_description: e.locked_description.clone(),
+                                    gamerscore: e.gamerscore,
+                                    is_secret: e.is_secret,
+                                    is_unlocked: false,
+                                    unlocked_at: None,
+                                    icon_path: e.icon_path.clone(),
+                                    origin: XboxAchievementOrigin::Emulator,
+                                    rarity_label: None,
+                                });
+                        }
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "titleIdHex": title_id_hex,
+                        "titleName": title_name,
+                        "catalogUpserted": upserted,
+                        "totalGamerscorePossible": total_gs,
+                    }))
+                }
+                Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
         ("POST", "/api/v1/console/achievements/unlock") => {
             let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
                 return HttpResponse::error(400, "Bad Request", "JSON inválido para conquista");
@@ -2706,61 +2889,319 @@ fn dispatch_request(
             let Ok(title_id_hex) = validate_xbox_title_id(title_id_raw) else {
                 return HttpResponse::error(400, "Bad Request", "titleIdHex inválido");
             };
+            let achievement_id = payload
+                .get("achievementId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let ach_repo = XboxAchievementsRepository::new(db.clone());
+            let cache_dir = resolve_cover_cache_dir(db);
+
+            // If canonical catalog does not have this title yet, inspect real local GPDs read-only first
+            // so GPD metadata is authoritative before falling back to unverified_no_metadata.
+            if ach_repo
+                .list_catalog_for_title(&title_id_hex)
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
+            {
+                let xenia_root = resolve_xenia_root(db, None);
+                if xenia_root.is_dir() {
+                    let _ = ach_repo.sync_profile_gpds_from_disk(
+                        &xenia_root,
+                        cache_dir.as_deref(),
+                        Some(&profile.xuid),
+                    );
+                }
+            }
+
+            let icon_path = payload
+                .get("iconPngBase64")
+                .and_then(|v| v.as_str())
+                .and_then(|b64| try_cache_base64_png_icon(b64, cache_dir.as_deref()));
             let title_name = payload
                 .get("titleName")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Titulo Xbox 360");
-            let achievement_id = payload
-                .get("achievementId")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let name = payload
+                .unwrap_or("Titulo Xbox 360")
+                .to_string();
+            let client_name = payload
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Conquista Xbox 360");
-            let description = payload
+                .unwrap_or("")
+                .to_string();
+            let client_desc = payload
                 .get("description")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let gamerscore = payload
+                .unwrap_or("")
+                .to_string();
+            let client_locked_desc = payload
+                .get("lockedDescription")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&client_desc)
+                .to_string();
+            let client_gs = payload
                 .get("gamerscore")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                .clamp(0, 1000);
+                .unwrap_or(0);
+            let client_is_secret = payload
+                .get("isSecret")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let event_key = payload
+                .get("eventKey")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let unlocked_at = payload
+                .get("unlockedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
 
-            match live_repo.upsert_profile_achievement(&UpsertXboxAchievementInput {
+            match ach_repo.process_validated_unlock(&ValidatedUnlockInput {
+                event_key,
                 profile_id: profile.id.clone(),
+                xuid: profile.xuid.clone(),
+                gamertag: profile.gamertag.clone(),
                 title_id_hex,
-                title_name: title_name.to_string(),
+                title_name,
                 achievement_id,
-                name: name.to_string(),
-                description: description.to_string(),
-                locked_description: description.to_string(),
-                gamerscore,
-                is_secret: false,
-                is_unlocked: true,
-                unlocked_at: None,
-                icon_path: None,
-                origin: XboxAchievementOrigin::Emulator,
-                rarity_label: None,
+                client_name,
+                client_description: client_desc,
+                client_locked_description: client_locked_desc,
+                client_gamerscore: client_gs,
+                client_is_secret,
+                unlocked_at,
+                icon_path,
             }) {
-                Ok((record, newly_unlocked)) => {
-                    let total_gs = live_repo
-                        .recompute_profile_gamerscore(&profile.id)
-                        .unwrap_or(profile.gamerscore);
+                Ok(outcome) => {
+                    if let Some(lan) = lan_bridge {
+                        if outcome.newly_unlocked {
+                            lan.broadcast_achievements_to_paired_peers(&profile.id);
+                        }
+                    }
                     HttpResponse::ok_json(&serde_json::json!({
                         "ok": true,
-                        "newlyUnlocked": newly_unlocked,
-                        "gamerscore": total_gs,
-                        "achievement": record,
-                        "toast": format!("Conquista desbloqueada: {} ({}G)", name, gamerscore),
+                        "eventKey": outcome.event_key,
+                        "validationStatus": outcome.validation_status,
+                        "newlyUnlocked": outcome.newly_unlocked,
+                        "gamerscore": outcome.total_gamerscore,
+                        "titleAchievementsUnlocked": outcome.title_achievements_unlocked,
+                        "titleAchievementsTotal": outcome.title_achievements_total,
+                        "titleGamerscoreEarned": outcome.title_gamerscore_earned,
+                        "titleGamerscorePossible": outcome.title_gamerscore_possible,
+                        "achievement": outcome.achievement,
+                        "toast": format!(
+                            "Conquista desbloqueada - {}G - {}",
+                            outcome.achievement.gamerscore,
+                            outcome.achievement.name
+                        ),
                     }))
                 }
                 Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+            }
+        }
+
+        ("POST", "/api/v1/console/achievements/sync-events") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "JSON inválido para lote de conquistas",
+                );
+            };
+            let Some(events) = payload.get("events").and_then(|v| v.as_array()) else {
+                return HttpResponse::error(400, "Bad Request", "campo 'events' obrigatório");
+            };
+            let ach_repo = XboxAchievementsRepository::new(db.clone());
+            let cache_dir = resolve_cover_cache_dir(db);
+            let xenia_root = resolve_xenia_root(db, None);
+            let mut accepted_keys: Vec<String> = Vec::new();
+            let mut rejected: Vec<serde_json::Value> = Vec::new();
+            let mut newly_unlocked_total = 0usize;
+            let mut touched_profile_ids = std::collections::HashSet::new();
+
+            for ev in events.iter().take(128) {
+                let xuid_q = ev.get("xuid").and_then(|v| v.as_str());
+                let Some(profile) = resolve_console_profile(&live_repo, xuid_q) else {
+                    rejected.push(serde_json::json!({
+                        "eventKey": ev.get("eventKey"),
+                        "error": "perfil não encontrado",
+                    }));
+                    continue;
+                };
+                let tid_raw = ev
+                    .get("titleIdHex")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("00000000");
+                let Ok(tid) = validate_xbox_title_id(tid_raw) else {
+                    rejected.push(serde_json::json!({
+                        "eventKey": ev.get("eventKey"),
+                        "error": "titleIdHex inválido",
+                    }));
+                    continue;
+                };
+                if ach_repo
+                    .list_catalog_for_title(&tid)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true)
+                    && xenia_root.is_dir()
+                {
+                    let _ = ach_repo.sync_profile_gpds_from_disk(
+                        &xenia_root,
+                        cache_dir.as_deref(),
+                        Some(&profile.xuid),
+                    );
+                }
+                let icon_path = ev
+                    .get("iconPngBase64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b64| try_cache_base64_png_icon(b64, cache_dir.as_deref()));
+                let desc = ev
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let locked_desc = ev
+                    .get("lockedDescription")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&desc)
+                    .to_string();
+                match ach_repo.process_validated_unlock(&ValidatedUnlockInput {
+                    event_key: ev
+                        .get("eventKey")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    profile_id: profile.id.clone(),
+                    xuid: profile.xuid.clone(),
+                    gamertag: profile.gamertag.clone(),
+                    title_id_hex: tid,
+                    title_name: ev
+                        .get("titleName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    achievement_id: ev
+                        .get("achievementId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    client_name: ev
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    client_description: desc,
+                    client_locked_description: locked_desc,
+                    client_gamerscore: ev.get("gamerscore").and_then(|v| v.as_i64()).unwrap_or(0),
+                    client_is_secret: ev
+                        .get("isSecret")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    unlocked_at: ev
+                        .get("unlockedAt")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    icon_path,
+                }) {
+                    Ok(out) => {
+                        accepted_keys.push(out.event_key);
+                        if out.newly_unlocked {
+                            newly_unlocked_total += 1;
+                            touched_profile_ids.insert(profile.id);
+                        }
+                    }
+                    Err(e) => {
+                        rejected.push(serde_json::json!({
+                            "eventKey": ev.get("eventKey"),
+                            "error": e.to_string(),
+                        }));
+                    }
+                }
+            }
+
+            if let Some(lan) = lan_bridge {
+                for pid in &touched_profile_ids {
+                    lan.broadcast_achievements_to_paired_peers(pid);
+                }
+            }
+            let active_gs = live_repo
+                .get_active_profile()
+                .ok()
+                .flatten()
+                .map(|p| p.gamerscore)
+                .unwrap_or(0);
+
+            HttpResponse::ok_json(&serde_json::json!({
+                "ok": true,
+                "acceptedEventKeys": accepted_keys,
+                "rejected": rejected,
+                "newlyUnlockedCount": newly_unlocked_total,
+                "gamerscore": active_gs,
+            }))
+        }
+
+        ("POST", "/api/v1/console/achievements/sync-gpd") => {
+            let payload = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let xuid_q = payload
+                .get("xuid")
+                .and_then(|v| v.as_str())
+                .or_else(|| req.query_param("xuid").as_deref().map(|_| ""))
+                .filter(|s| !s.is_empty());
+            let xuid_param = xuid_q
+                .map(str::to_string)
+                .or_else(|| req.query_param("xuid"));
+            let xenia_root =
+                resolve_xenia_root(db, payload.get("xeniaRoot").and_then(|v| v.as_str()));
+            let cache_dir = resolve_cover_cache_dir(db);
+            let ach_repo = XboxAchievementsRepository::new(db.clone());
+            match ach_repo.sync_profile_gpds_from_disk(
+                &xenia_root,
+                cache_dir.as_deref(),
+                xuid_param.as_deref(),
+            ) {
+                Ok(summary) => {
+                    if let Some(lan) = lan_bridge {
+                        if summary.newly_unlocked_count > 0 {
+                            if let Some(p) =
+                                resolve_console_profile(&live_repo, xuid_param.as_deref())
+                            {
+                                lan.broadcast_achievements_to_paired_peers(&p.id);
+                            }
+                        }
+                    }
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "ok": true,
+                        "summary": summary,
+                        "gamerscore": summary.active_gamerscore,
+                        "titlesPlayedCount": summary.active_titles_played,
+                        "achievementsUnlockedCount": summary.active_achievements_unlocked,
+                    }))
+                }
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
+        }
+
+        ("GET", "/api/v1/console/achievements/compare") => {
+            let xuid_q = req.query_param("xuid");
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_q.as_deref()) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            let Some(friend_key) = req
+                .query_param("friendXuid")
+                .or_else(|| req.query_param("friend"))
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "parâmetro 'friendXuid' obrigatório",
+                );
+            };
+            let ach_repo = XboxAchievementsRepository::new(db.clone());
+            match ach_repo.compare_profile_with_target(&profile.id, &friend_key) {
+                Ok(dto) => HttpResponse::ok_json(&serde_json::to_value(dto).unwrap_or_default()),
+                Err(DomainError::NotFound(msg)) => HttpResponse::error(404, "Not Found", &msg),
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
             }
         }
 
@@ -3178,22 +3619,11 @@ fn dispatch_request(
                 }));
             }
 
-            // 4. Recently unlocked emulator achievements
-            let achievements = live_repo
-                .list_profile_achievements(&profile.id, None)
-                .unwrap_or_default();
-            for ach in achievements
-                .iter()
-                .filter(|a| a.is_unlocked && a.origin == XboxAchievementOrigin::Emulator)
-                .take(1)
-            {
-                notifications.push(serde_json::json!({
-                    "id": format!("ach:{}", ach.id),
-                    "category": "achievement",
-                    "notifyType": 27,
-                    "text": format!("Conquista desbloqueada: {} ({}G)", ach.name, ach.gamerscore),
-                }));
-            }
+            // 4. Native console achievement unlock toasts are rendered authentically
+            //    by Retail 17559 `xam.xex` (`XUserWriteAchievements` -> native 608x90
+            //    toast with green orb, PNG icon, and Gamerscore). Do NOT re-emit
+            //    `notifyType: 27` over `/api/v1/console/notifications`, which would
+            //    cause duplicate/garbled toasts and cold-restart replays.
 
             // 5. Completed/installed downloads
             let downloads = connected_repo
@@ -4751,16 +5181,29 @@ fn dispatch_request(
                     .find(|p| p.id == k || p.xuid.eq_ignore_ascii_case(k))
                     .map(|p| p.id.clone())
             };
-            let (Some(a_id), Some(b_id)) = (resolve(&a_key), resolve(&b_key)) else {
+            let Some(a_id) = resolve(&a_key) else {
                 return HttpResponse::error(
                     404,
                     "Not Found",
-                    "perfil para comparação não encontrado",
+                    "perfil 'a' para comparação não encontrado",
                 );
             };
-            match connected_repo.compare_profile_achievements(&a_id, &b_id) {
-                Ok(cmp) => HttpResponse::ok_json(&serde_json::to_value(cmp).unwrap_or_default()),
-                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            if let Some(b_id) = resolve(&b_key) {
+                match connected_repo.compare_profile_achievements(&a_id, &b_id) {
+                    Ok(cmp) => {
+                        HttpResponse::ok_json(&serde_json::to_value(cmp).unwrap_or_default())
+                    }
+                    Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+                }
+            } else {
+                let ach_repo = XboxAchievementsRepository::new(db.clone());
+                match ach_repo.compare_profile_with_target(&a_id, &b_key) {
+                    Ok(dto) => HttpResponse::ok_json(
+                        &serde_json::to_value(dto.comparison).unwrap_or_default(),
+                    ),
+                    Err(DomainError::NotFound(msg)) => HttpResponse::error(404, "Not Found", &msg),
+                    Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+                }
             }
         }
 
@@ -5165,6 +5608,53 @@ fn dispatch_dynamic_route(
         "Not Found",
         "endpoint não encontrado na API local do Hub",
     )
+}
+
+fn decode_base64_bounded(input: &str, max_output_bytes: usize) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let estimated = (clean.len() / 4) * 3;
+    if estimated > max_output_bytes + 3 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(estimated);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > max_output_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn try_cache_base64_png_icon(b64: &str, cache_dir: Option<&std::path::Path>) -> Option<String> {
+    let dir = cache_dir?;
+    let bytes = decode_base64_bounded(b64, 512 * 1024)?;
+    CoverCache::import_image_bytes(&bytes, dir)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
 }
 
 fn parse_single_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {

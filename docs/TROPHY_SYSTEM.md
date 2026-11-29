@@ -26,6 +26,11 @@ Toda conquista/troféu possui uma **origem imutável** (`origin`):
    - Troféus ocultos ainda bloqueados (`is_hidden = 1` e não desbloqueados) ocultam nome/descrição por padrão na UI, com toggle explícito **Revelar troféus ocultos (spoilers)**.
 6. **Providers Arquiteturais:**
    - `LocalAchievementProvider` (`local` — `ready_offline`)
-   - `EmulatorAchievementProvider` (`emulator` — `ready_offline`, `supports_sync = 1`, ativo para RPCS3 PS3 na Fase 4)
+   - `EmulatorAchievementProvider` (`emulator` — `ready_offline`, `supports_sync = 1`, ativo para **RPCS3 PS3** via `TROPCONF.SFM`/`TROPUSR.DAT` e **Xenia Canary Xbox 360** via XDBF `.gpd` + ponte LLE/HLE)
    - `RetroAchievementsProvider` (`emulator` — `planned_phase_6_authorized_key`)
    - `PlayStationTrophyProvider`, `XboxAchievementProvider`, `SteamAchievementProvider` (`official` — `unavailable_no_official_api` / `planned_phase_6_authorized_key`, nunca falsificados).
+
+## Sistema Completo de Conquistas do Xbox 360 Retail 17559 (Fase B)
+- **Fluxo Autêntico LLE + HLE (`ADR-0012`):** `Jogo (XUserWriteAchievements)` → `XMsgStartIORequest(0xFB, 0x000B0008)` → `xam.xex` Retail 17559 real (atualiza `<TitleID>.gpd` + `FFFE07D1.gpd` e exibe o toast nativo 608×90 com ícone e som originais) → ponte `uch_live_bridge.cc` (publica catálogo SPA + ícones PNG originais, grava fila offline durável `uch_achievement_outbox.jsonl` e envia `/api/v1/console/achievements/sync-events` + `sync-gpd`) → backend Rust (valida contra `xbox_live_achievement_catalog`, impõe Gamerscore/metadados canônicos, rejeita IDs inexistentes em catálogo completo, deduplica por `event_key`, atualiza `xbox_live_profiles`, `xbox_live_profile_titles`, `xbox_live_beacons_activity` e propaga via LAN HMAC respeitando privacidade).
+- **Menus Originais Preservados:** `XamShowAchievementsUI` (`0x2C5`) e `XamShowNuiAchievementsUI` (`0x46E`) executam em pass-through direto para o `gamerprofile.xex` Retail 17559 original (`Guide → Jogos e Aplicativos → Conquistas`), exibindo jogos jogados, progresso, conquistas bloqueadas/desbloqueadas, descrições e ícones PNG originais; a comparação com amigos locais e LAN é integrada em `Guide → Amigos → Comparar Jogos` (`GET /api/v1/console/achievements/compare`).
+- **Zero Duplicação & Persistência:** O backend não reemite `notifyType: 27` em `/api/v1/console/notifications`, garantindo toast único durante jogabilidade real e zero replay após reinício frio. Todos os dados sobrevivem ao fechamento do jogo, do Xenia, do Hub e a desconexões offline da Universal Live.

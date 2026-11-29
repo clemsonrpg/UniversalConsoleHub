@@ -617,6 +617,69 @@ impl XboxLanService {
         });
     }
 
+    /// Broadcasts the local profile's real unlocked & tracked achievements to all paired LAN peers
+    /// (honoring `xbox_live_profile_privacy.achievements_visibility != 'nobody'`).
+    pub fn broadcast_achievements_to_paired_peers(&self, profile_id: &str) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let Ok(profile) = self.live_repo.get_profile(profile_id) else {
+            return;
+        };
+        let connected_repo =
+            crate::infrastructure::db::xbox_connected_repo::XboxConnectedRepository::new(
+                self.db.clone(),
+            );
+        if connected_repo
+            .get_or_default_privacy(&profile.id)
+            .is_ok_and(|pr| pr.achievements_visibility == "nobody")
+        {
+            return;
+        }
+        let rows = self
+            .live_repo
+            .list_profile_achievements(&profile.id, None)
+            .unwrap_or_default();
+        let items: Vec<serde_json::Value> = rows
+            .into_iter()
+            .take(200)
+            .map(|a| {
+                serde_json::json!({
+                    "titleIdHex": a.title_id_hex,
+                    "titleName": a.title_name,
+                    "achievementId": a.achievement_id,
+                    "name": a.name,
+                    "gamerscore": a.gamerscore,
+                    "isUnlocked": a.is_unlocked,
+                    "unlockedAt": a.unlocked_at,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "xuid": profile.xuid,
+            "gamertag": profile.gamertag,
+            "gamerscore": profile.gamerscore,
+            "achievements": items,
+        });
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        std::thread::spawn(move || {
+            for peer in peers {
+                if peer.peer.trust_status == LanTrustStatus::Paired {
+                    let _ = send_signed_to_peer(
+                        &db,
+                        &my_inst,
+                        &peer,
+                        "POST",
+                        "/api/v1/lan/sync/achievements",
+                        &payload,
+                    );
+                }
+            }
+        });
+    }
+
     // -------------------------------------------------------------------------
     // Cross-Installation LAN & System Link Sessions + Invites
     // -------------------------------------------------------------------------
@@ -931,6 +994,17 @@ impl XboxLanService {
             ) {
                 synced += 1;
                 if let Some(ap) = state.get("activeProfile").and_then(|v| v.as_object()) {
+                    let remote_xuid = ap
+                        .get("xuid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let remote_gt = ap
+                        .get("gamertag")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let remote_gs = ap.get("gamerscore").and_then(|v| v.as_i64()).unwrap_or(0);
                     let _ = self.lan_repo.upsert_discovered_peer(DiscoveredPeerInput {
                         installation_id: p.peer.installation_id.clone(),
                         display_name: p.peer.display_name.clone(),
@@ -942,20 +1016,9 @@ impl XboxLanService {
                             .and_then(|v| v.as_u64())
                             .map(|v| v as u16)
                             .unwrap_or(p.peer.system_link_port),
-                        active_profile_xuid: ap
-                            .get("xuid")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        active_gamertag: ap
-                            .get("gamertag")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        active_gamerscore: ap
-                            .get("gamerscore")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0),
+                        active_profile_xuid: remote_xuid.clone(),
+                        active_gamertag: remote_gt.clone(),
+                        active_gamerscore: remote_gs,
                         presence_state: ap
                             .get("presenceState")
                             .and_then(|v| v.as_str())
@@ -968,6 +1031,27 @@ impl XboxLanService {
                             .unwrap_or("")
                             .to_string(),
                     });
+                    if let Some(arr) = state.get("recentAchievements").and_then(|v| v.as_array()) {
+                        let items: Vec<
+                            crate::infrastructure::db::xbox_achievements_repo::RemotePeerAchievementInput,
+                        > = arr
+                            .iter()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .collect();
+                        if !items.is_empty() && !remote_xuid.is_empty() {
+                            let ach_repo =
+                                crate::infrastructure::db::xbox_achievements_repo::XboxAchievementsRepository::new(
+                                    self.db.clone(),
+                                );
+                            let _ = ach_repo.upsert_remote_peer_achievements(
+                                &p.peer.installation_id,
+                                &remote_xuid,
+                                &remote_gt,
+                                Some(remote_gs),
+                                &items,
+                            );
+                        }
+                    }
                 }
                 if let Some(arr) = state.get("openSessions").and_then(|v| v.as_array()) {
                     for s in arr {
@@ -1142,6 +1226,10 @@ impl XboxLanBridge for XboxLanService {
             title_id_hex,
             game_title,
         );
+    }
+
+    fn broadcast_achievements_to_paired_peers(&self, profile_id: &str) {
+        XboxLanService::broadcast_achievements_to_paired_peers(self, profile_id);
     }
 
     fn create_lan_session(

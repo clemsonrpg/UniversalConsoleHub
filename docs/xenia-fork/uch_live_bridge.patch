@@ -56,6 +56,67 @@ index 4551bbe..eb3286d 100644
    target_link_libraries(xenia-app PRIVATE
      xenia-gpu-vulkan
      xenia-ui-vulkan
+diff --git a/src/xenia/app/game_library.cc b/src/xenia/app/game_library.cc
+index 98dbd0e..ae3bb35 100644
+--- a/src/xenia/app/game_library.cc
++++ b/src/xenia/app/game_library.cc
+@@ -136,6 +136,32 @@ bool HasInstalledPackageForDisc(const std::filesystem::path& content_dir,
+       continue;
+     }
+     if (header.content_metadata.execution_info.disc_number == disc_number) {
++      // Upgrade previously generated host-side GameLibrary headers whose
++      // console license had license_bits == 0 (Trial) so LLE xam.xex grants
++      // full title license bit 0 (content_id SHA-1 starts after XContentHeader).
++      constexpr uint64_t kUchConsoleLicenseeId = 0xF00000930164E607ull;
++      const std::filesystem::path data_link =
++          std::filesystem::path(item.path().wstring() + L".data") /
++          vfs::kHostDiscLinkFileName;
++      if (header.content_header.magic == vfs::XContentPackageType::kCon &&
++          header.content_header.licenses[0].licensee_id ==
++              kUchConsoleLicenseeId &&
++          header.content_header.licenses[0].license_bits == 0 &&
++          std::filesystem::exists(data_link, ec)) {
++        file.close();
++        std::fstream rw(item.path(),
++                        std::ios::binary | std::ios::in | std::ios::out);
++        if (rw.is_open()) {
++          auto* mut_hdr =
++              reinterpret_cast<vfs::XContentContainerHeader*>(buffer.data());
++          mut_hdr->content_header.licenses[0].license_bits = 1;
++          rw.seekp(0);
++          rw.write(buffer.data(),
++                   static_cast<std::streamsize>(sizeof(vfs::XContentHeader)));
++          XELOGI("GameLibrary: upgraded license_bits=1 on {}",
++                 xe::path_to_utf8(item.path()));
++        }
++      }
+       return true;
+     }
+   }
+@@ -409,8 +435,9 @@ bool GameLibraryInstaller::InstallEntry(
+   // already in My Games; a second package only shows up as a duplicate tile.
+   // The folder is per title, so match the disc number to keep the other discs
+   // of a multi-disc game installable.
+-  if (std::filesystem::exists(header_path, ec) ||
+-      HasInstalledPackageForDisc(content_dir, entry->info.disc_number)) {
++  const bool has_disc =
++      HasInstalledPackageForDisc(content_dir, entry->info.disc_number);
++  if (has_disc || std::filesystem::exists(header_path, ec)) {
+     entry->state.store(GameLibraryEntry::State::kAlreadyInstalled);
+     entry->progress.store(1.0f);
+     entry->message = "already installed";
+@@ -449,7 +476,10 @@ bool GameLibraryInstaller::InstallEntry(
+     licensee_id = (licensee_id << 8) | byte;
+   }
+   header.licenses[0].licensee_id = licensee_id;
+-  header.licenses[0].license_bits = 0;
++  // Grant full title license bit 0 (matching license_mask=1) so real Retail
++  // xam.xex treats installed titles as licensed full games (enabling native
++  // achievement unlocks and TitlesPlayed SyncList registration).
++  header.licenses[0].license_bits = 1;
+   header.licenses[0].license_flags = 0;
+ 
+   metadata.content_type = XContentType(kInstalledGameContentType);
 diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
 index c8966e1..9aee965 100644
 --- a/src/xenia/app/xenia_main.cc
@@ -378,10 +439,10 @@ index 7f0d4c0..75171c2 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..2ef3668
+index 0000000..04f4adb
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,6528 @@
+@@ -0,0 +1,7401 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -414,8 +475,13 @@ index 0000000..2ef3668
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
 +#include <mutex>
 +#include <set>
++#include <span>
++#include <sstream>
 +#include <string>
 +#include <thread>
 +#include <unordered_map>
@@ -445,6 +511,8 @@ index 0000000..2ef3668
 +#include "xenia/kernel/kernel_flags.h"
 +#include "xenia/kernel/kernel_state.h"
 +#include "xenia/kernel/user_module.h"
++#include "xenia/kernel/xam/xam_state.h"
++#include "xenia/kernel/xam/xdbf/spa_info.h"
 +#include "xenia/kernel/xboxkrnl/xboxkrnl_video.h"
 +#include "xenia/kernel/xthread.h"
 +#include "xenia/memory.h"
@@ -453,6 +521,8 @@ index 0000000..2ef3668
 +#include "xenia/base/platform_win.h"
 +#include <winhttp.h>
 +#endif
++
++DECLARE_int32(license_mask);
 +
 +namespace xe {
 +namespace kernel {
@@ -489,6 +559,8 @@ index 0000000..2ef3668
 +std::unordered_map<uint32_t, std::string> g_xsession_ids;  // session_ptr -> uuid
 +std::atomic<size_t> g_cached_party_members{0};
 +std::atomic<uint32_t> g_last_title_id{0};
++std::atomic<uint32_t> g_last_catalog_title_id{0};
++std::mutex g_ach_outbox_mu;
 +
 +struct CachedFriendCard {
 +  uint64_t xuid = 0;
@@ -502,6 +574,8 @@ index 0000000..2ef3668
 +  xe::Emulator* emulator = nullptr;
 +  bool ever_connected = false;
 +  UchConnectionState conn;
++  int64_t titles_played_count = 0;
++  int64_t achievements_unlocked_count = 0;
 +  std::string last_logged_transition;
 +  std::set<std::string> delivered_notification_ids;
 +  std::set<uint64_t> cached_friend_xuids;
@@ -1214,6 +1288,390 @@ index 0000000..2ef3668
 +  g_cached_party_members.store(count);
 +}
 +
++// ============================================================================
++// Phase B: Authentic Xbox 360 Achievement Outbox, SPA Catalog & GPD Sync
++// ============================================================================
++
++std::string Base64EncodeBytes(std::span<const uint8_t> data) {
++  static constexpr char kTbl[] =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  std::string out;
++  out.reserve(((data.size() + 2u) / 3u) * 4u);
++  size_t i = 0;
++  while (i + 2u < data.size()) {
++    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16u) |
++                       (static_cast<uint32_t>(data[i + 1u]) << 8u) |
++                       static_cast<uint32_t>(data[i + 2u]);
++    out.push_back(kTbl[(v >> 18u) & 0x3Fu]);
++    out.push_back(kTbl[(v >> 12u) & 0x3Fu]);
++    out.push_back(kTbl[(v >> 6u) & 0x3Fu]);
++    out.push_back(kTbl[v & 0x3Fu]);
++    i += 3u;
++  }
++  if (i < data.size()) {
++    const uint32_t b0 = data[i];
++    const uint32_t b1 = (i + 1u < data.size()) ? data[i + 1u] : 0u;
++    out.push_back(kTbl[(b0 >> 2u) & 0x3Fu]);
++    out.push_back(kTbl[((b0 & 0x03u) << 4u) | ((b1 >> 4u) & 0x0Fu)]);
++    if (i + 1u < data.size()) {
++      out.push_back(kTbl[(b1 & 0x0Fu) << 2u]);
++      out.push_back('=');
++    } else {
++      out.push_back('=');
++      out.push_back('=');
++    }
++  }
++  return out;
++}
++
++std::string NowUtcRfc3339() {
++  const std::time_t t = std::time(nullptr);
++  std::tm utc_tm{};
++#if XE_PLATFORM_WIN32
++  gmtime_s(&utc_tm, &t);
++#else
++  gmtime_r(&t, &utc_tm);
++#endif
++  char buf[32];
++  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
++                utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
++                utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec);
++  return std::string(buf);
++}
++
++std::filesystem::path GetAchievementOutboxPath() {
++#if XE_PLATFORM_WIN32
++  wchar_t exe_buf[MAX_PATH * 2];
++  const DWORD len = GetModuleFileNameW(nullptr, exe_buf,
++                                       static_cast<DWORD>(std::size(exe_buf)));
++  if (len > 0 && len < std::size(exe_buf)) {
++    std::filesystem::path exe_path(exe_buf);
++    return exe_path.parent_path() / L"uch_achievement_outbox.jsonl";
++  }
++#endif
++  return std::filesystem::path("uch_achievement_outbox.jsonl");
++}
++
++struct PendingAchievementEvent {
++  std::string event_key;
++  std::string xuid;
++  std::string title_id_hex;
++  std::string title_name;
++  uint32_t achievement_id = 0;
++  std::string name;
++  std::string description;
++  std::string locked_description;
++  uint32_t gamerscore = 0;
++  bool is_secret = false;
++  std::string unlocked_at;
++  std::string icon_png_base64;
++};
++
++std::string SerializePendingAchievementEvent(const PendingAchievementEvent& e) {
++  std::string json = fmt::format(
++      "{{\"eventKey\":{},\"xuid\":{},\"titleIdHex\":{},\"titleName\":{},"
++      "\"achievementId\":{},\"name\":{},\"description\":{},"
++      "\"lockedDescription\":{},\"gamerscore\":{},\"isSecret\":{},"
++      "\"unlockedAt\":{}",
++      EscapeJsonString(e.event_key), EscapeJsonString(e.xuid),
++      EscapeJsonString(e.title_id_hex), EscapeJsonString(e.title_name),
++      e.achievement_id, EscapeJsonString(e.name),
++      EscapeJsonString(e.description), EscapeJsonString(e.locked_description),
++      e.gamerscore, e.is_secret ? "true" : "false",
++      EscapeJsonString(e.unlocked_at));
++  if (!e.icon_png_base64.empty()) {
++    json += ",\"iconPngBase64\":" + EscapeJsonString(e.icon_png_base64);
++  }
++  json += "}";
++  return json;
++}
++
++std::vector<PendingAchievementEvent> LoadAchievementOutboxLocked() {
++  std::vector<PendingAchievementEvent> out;
++  std::error_code ec;
++  const auto path = GetAchievementOutboxPath();
++  if (!std::filesystem::exists(path, ec)) {
++    return out;
++  }
++  std::ifstream ifs(path, std::ios::binary);
++  if (!ifs.is_open()) {
++    return out;
++  }
++  std::string line;
++  while (std::getline(ifs, line)) {
++    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
++      line.pop_back();
++    }
++    if (line.empty()) continue;
++    rapidjson::Document d;
++    d.Parse(line.c_str(), line.size());
++    if (d.HasParseError() || !d.IsObject()) continue;
++    PendingAchievementEvent ev;
++    ev.event_key = JsonString(d, "eventKey");
++    ev.xuid = JsonString(d, "xuid");
++    ev.title_id_hex = JsonString(d, "titleIdHex");
++    ev.title_name = JsonString(d, "titleName");
++    ev.achievement_id =
++        static_cast<uint32_t>(JsonInt64(d, "achievementId", 0));
++    ev.name = JsonString(d, "name");
++    ev.description = JsonString(d, "description");
++    ev.locked_description = JsonString(d, "lockedDescription");
++    ev.gamerscore = static_cast<uint32_t>(JsonInt64(d, "gamerscore", 0));
++    ev.is_secret = JsonBool(d, "isSecret", false);
++    ev.unlocked_at = JsonString(d, "unlockedAt");
++    ev.icon_png_base64 = JsonString(d, "iconPngBase64");
++    if (!ev.event_key.empty() && !ev.title_id_hex.empty() &&
++        ev.achievement_id > 0u) {
++      out.push_back(std::move(ev));
++    }
++  }
++  return out;
++}
++
++void SaveAchievementOutboxLocked(
++    const std::vector<PendingAchievementEvent>& items) {
++  std::error_code ec;
++  const auto path = GetAchievementOutboxPath();
++  if (items.empty()) {
++    std::filesystem::remove(path, ec);
++    return;
++  }
++  auto tmp = path;
++  tmp += L".tmp";
++  {
++    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
++    if (!ofs.is_open()) {
++      return;
++    }
++    for (const auto& ev : items) {
++      const std::string line = SerializePendingAchievementEvent(ev);
++      ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
++      ofs.put('\n');
++    }
++    ofs.flush();
++  }
++  std::filesystem::rename(tmp, path, ec);
++  if (ec) {
++    std::filesystem::remove(path, ec);
++    ec.clear();
++    std::filesystem::rename(tmp, path, ec);
++  }
++}
++
++void EnqueueAchievementUnlockEvent(const PendingAchievementEvent& ev) {
++  std::lock_guard<std::mutex> lock(g_ach_outbox_mu);
++  auto items = LoadAchievementOutboxLocked();
++  for (const auto& existing : items) {
++    if (existing.event_key == ev.event_key) {
++      return;
++    }
++  }
++  items.push_back(ev);
++  SaveAchievementOutboxLocked(items);
++}
++
++bool HasPendingAchievementOutbox() {
++  std::lock_guard<std::mutex> lock(g_ach_outbox_mu);
++  std::error_code ec;
++  const auto path = GetAchievementOutboxPath();
++  return std::filesystem::exists(path, ec) &&
++         std::filesystem::file_size(path, ec) > 0u;
++}
++
++size_t FlushAchievementOutboxSync() {
++  std::vector<PendingAchievementEvent> batch;
++  {
++    std::lock_guard<std::mutex> lock(g_ach_outbox_mu);
++    batch = LoadAchievementOutboxLocked();
++  }
++  if (batch.empty()) {
++    return 0u;
++  }
++  std::string body = "{\"events\":[";
++  for (size_t i = 0; i < batch.size(); ++i) {
++    if (i > 0u) body.push_back(',');
++    body += SerializePendingAchievementEvent(batch[i]);
++  }
++  body += "]}";
++  const HttpResult r =
++      HttpRequestLocalHub("POST", "/api/v1/console/achievements/sync-events", body);
++  if (!r.ok) {
++    XELOGW(
++        "[UCH-Live] Achievement outbox flush deferred ({} event(s) kept on "
++        "disk until reconnect)",
++        batch.size());
++    return 0u;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return 0u;
++  }
++  std::set<std::string> accepted;
++  if (doc.HasMember("acceptedEventKeys") &&
++      doc["acceptedEventKeys"].IsArray()) {
++    for (const auto& k : doc["acceptedEventKeys"].GetArray()) {
++      if (k.IsString()) {
++        accepted.insert(k.GetString());
++      }
++    }
++  }
++  if (doc.HasMember("gamerscore")) {
++    const int64_t gs = JsonInt64(doc, "gamerscore", -1);
++    if (gs >= 0) {
++      std::lock_guard<std::mutex> slock(g_state.mu);
++      g_state.conn.gamerscore = gs;
++    }
++  }
++  if (!accepted.empty()) {
++    std::lock_guard<std::mutex> lock(g_ach_outbox_mu);
++    auto current = LoadAchievementOutboxLocked();
++    std::vector<PendingAchievementEvent> remaining;
++    remaining.reserve(current.size());
++    for (auto& item : current) {
++      if (accepted.count(item.event_key) == 0u) {
++        remaining.push_back(std::move(item));
++      }
++    }
++    SaveAchievementOutboxLocked(remaining);
++    XELOGI("[UCH-Live] Flushed {} queued achievement event(s) ({} remaining)",
++           accepted.size(), remaining.size());
++  }
++  return accepted.size();
++}
++
++void SyncAchievementGpdNow() {
++  const std::string pay =
++      fmt::format("{{\"xuid\":{}}}", EscapeJsonString(ActiveXuidValue()));
++  const HttpResult r =
++      HttpRequestLocalHub("POST", "/api/v1/console/achievements/sync-gpd", pay);
++  if (!r.ok) {
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    return;
++  }
++  std::lock_guard<std::mutex> lock(g_state.mu);
++  if (doc.HasMember("gamerscore")) {
++    g_state.conn.gamerscore = JsonInt64(doc, "gamerscore", g_state.conn.gamerscore);
++  }
++  if (doc.HasMember("titlesPlayedCount")) {
++    g_state.titles_played_count =
++        JsonInt64(doc, "titlesPlayedCount", g_state.titles_played_count);
++  }
++  if (doc.HasMember("achievementsUnlockedCount")) {
++    g_state.achievements_unlocked_count = JsonInt64(
++        doc, "achievementsUnlockedCount", g_state.achievements_unlocked_count);
++  }
++}
++
++void TriggerAchievementGpdSyncAsync() {
++  if (!cvars::uch_live_enabled || g_stop.load()) return;
++  std::thread([]() {
++    WorkerGuard wg;
++    FlushAchievementOutboxSync();
++    SyncAchievementGpdNow();
++  }).detach();
++}
++
++void PublishSpaCatalogAsync(xe::Emulator* emulator, uint32_t title_id) {
++  if (!cvars::uch_live_enabled || !emulator || !emulator->kernel_state() ||
++      g_stop.load() || title_id == 0u || title_id == kDashboardTitleId ||
++      title_id == kAvatarEditorTitleId) {
++    return;
++  }
++  auto* ks = emulator->kernel_state();
++  auto* spa = ks->xam_state() ? ks->xam_state()->spa_info() : nullptr;
++  if (!spa || spa->title_id() != title_id || spa->is_system_app()) {
++    return;
++  }
++  const auto achs = spa->GetAchievements();
++  if (achs.empty()) {
++    return;
++  }
++  if (g_last_catalog_title_id.exchange(title_id) == title_id) {
++    return;
++  }
++  XLanguage lang = spa->default_language();
++  if (ks->xconfig()) {
++    const XLanguage pref = static_cast<XLanguage>(
++        ks->xconfig()->ReadSetting<uint32_t>(XCONFIG_USER_CATEGORY,
++                                             XCONFIG_USER_LANGUAGE));
++    lang = spa->GetExistingLanguage(pref);
++  }
++  std::string title_name = spa->title_name(lang);
++  if (title_name.empty()) {
++    title_name = spa->title_name();
++  }
++  const auto title_png = spa->title_icon();
++  const std::string title_icon_b64 =
++      (!title_png.empty() && title_png.size() <= 131072u)
++          ? Base64EncodeBytes(title_png)
++          : std::string();
++
++  std::string payload = fmt::format(
++      "{{\"xuid\":{},\"titleIdHex\":\"{:08X}\",\"titleName\":{},"
++      "\"metadataSource\":\"spa\"",
++      EscapeJsonString(ActiveXuidValue()), title_id,
++      EscapeJsonString(title_name));
++  if (!title_icon_b64.empty()) {
++    payload += ",\"titleIconPngBase64\":" + EscapeJsonString(title_icon_b64);
++  }
++  payload += ",\"achievements\":[";
++  bool first = true;
++  for (const auto* entry : achs) {
++    if (!entry) continue;
++    const uint32_t aid = static_cast<uint32_t>(entry->id);
++    if (aid == 0u) continue;
++    const std::string name = spa->GetStringTableEntry(lang, entry->label_id);
++    if (name.empty()) continue;
++    const std::string desc =
++        spa->GetStringTableEntry(lang, entry->description_id);
++    const std::string locked =
++        spa->GetStringTableEntry(lang, entry->unachieved_id);
++    const uint32_t gs = static_cast<uint32_t>(entry->gamerscore);
++    const uint32_t img_id = static_cast<uint32_t>(entry->image_id);
++    const bool is_secret =
++        (static_cast<uint32_t>(entry->flags) & 0x00000008u) == 0u;
++    std::string icon_b64;
++    if (img_id != 0u) {
++      const auto png = spa->GetIcon(img_id);
++      if (!png.empty() && png.size() <= 65536u && achs.size() <= 64u) {
++        icon_b64 = Base64EncodeBytes(png);
++      }
++    }
++    if (!first) payload.push_back(',');
++    first = false;
++    payload += fmt::format(
++        "{{\"achievementId\":{},\"name\":{},\"description\":{},"
++        "\"lockedDescription\":{},\"gamerscore\":{},\"imageId\":{},"
++        "\"isSecret\":{}",
++        aid, EscapeJsonString(name), EscapeJsonString(desc),
++        EscapeJsonString(locked), gs, img_id, is_secret ? "true" : "false");
++    if (!icon_b64.empty()) {
++      payload += ",\"iconPngBase64\":" + EscapeJsonString(icon_b64);
++    }
++    payload += "}";
++  }
++  payload += "]}";
++
++  std::thread([payload, title_id, title_name, count = achs.size()]() {
++    WorkerGuard wg;
++    const HttpResult r = HttpRequestLocalHub(
++        "POST", "/api/v1/console/achievements/catalog", payload);
++    if (r.ok) {
++      XELOGI(
++          "[UCH-Live] Published canonical SPA achievement catalog for {:08X} "
++          "'{}' ({} achievement(s))",
++          title_id, title_name, count);
++    } else {
++      g_last_catalog_title_id.store(0u);
++    }
++  }).detach();
++}
++
 +void ApplyConnectionStateObjectLocked(const rapidjson::Value& cs) {
 +  auto& c = g_state.conn;
 +  c.hub_available = JsonBool(cs, "hubAvailable", true);
@@ -1229,6 +1687,17 @@ index 0000000..2ef3668
 +  c.friends_online_count = JsonInt64(cs, "friendsOnlineCount", c.friends_online_count);
 +  c.unread_messages_count = JsonInt64(cs, "unreadMessagesCount", c.unread_messages_count);
 +  c.open_sessions_count = JsonInt64(cs, "openSessionsCount", c.open_sessions_count);
++  if (cs.HasMember("gamerscore")) {
++    c.gamerscore = JsonInt64(cs, "gamerscore", c.gamerscore);
++  }
++  if (cs.HasMember("titlesPlayedCount")) {
++    g_state.titles_played_count =
++        JsonInt64(cs, "titlesPlayedCount", g_state.titles_played_count);
++  }
++  if (cs.HasMember("achievementsUnlockedCount")) {
++    g_state.achievements_unlocked_count = JsonInt64(
++        cs, "achievementsUnlockedCount", g_state.achievements_unlocked_count);
++  }
 +  c.gamertag = JsonString(cs, "gamertag", c.gamertag);
 +  c.xuid = JsonString(cs, "xuid", c.xuid);
 +  c.online_xuid = JsonString(cs, "onlineXuid", c.online_xuid);
@@ -1307,6 +1776,10 @@ index 0000000..2ef3668
 +      if (!ox_str.empty()) c.online_xuid = ox_str;
 +      c.gamertag = JsonString(p, "gamertag", c.gamertag);
 +      c.gamerscore = JsonInt64(p, "gamerscore", c.gamerscore);
++      g_state.titles_played_count =
++          JsonInt64(p, "titlesPlayedCount", g_state.titles_played_count);
++      g_state.achievements_unlocked_count = JsonInt64(
++          p, "achievementsUnlockedCount", g_state.achievements_unlocked_count);
 +      c.presence_state = JsonString(p, "presenceState", "online");
 +      c.virtual_gold_active = JsonBool(p, "isGold", c.virtual_gold_active);
 +      c.is_offline = (c.presence_state == "offline");
@@ -1828,6 +2301,105 @@ index 0000000..2ef3668
 +  }
 +}
 +
++void RunCompareAchievementsBlade(xe::Emulator* emulator,
++                                 const std::string& friend_xuid,
++                                 const std::string& friend_gt) {
++  const std::string target = friend_xuid.empty() ? friend_gt : friend_xuid;
++  const std::string q = ActiveXuidQuery();
++  const std::string path =
++      q.empty()
++          ? ("/api/v1/console/achievements/compare?friendXuid=" + target)
++          : ("/api/v1/console/achievements/compare" + q + "&friendXuid=" + target);
++  const HttpResult r = HttpRequestLocalHub("GET", path);
++  if (!r.ok) {
++    ShowNativeMessageBoxBlocking(
++        emulator, "Comparar Conquistas",
++        fmt::format("Nao foi possivel carregar as conquistas de {}.", friend_gt),
++        {"Fechar"});
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("comparison") ||
++      !doc["comparison"].IsObject()) {
++    return;
++  }
++  const auto& cmp = doc["comparison"];
++  const std::string gt_a = JsonString(cmp, "profileAGamertag", "Voce");
++  const int64_t gs_a = JsonInt64(cmp, "profileAGamerscore");
++  const std::string gt_b = JsonString(cmp, "profileBGamertag", friend_gt);
++  const int64_t gs_b = JsonInt64(cmp, "profileBGamerscore");
++  const int64_t shared_cnt = JsonInt64(cmp, "sharedTitlesCount");
++
++  int page = 0;
++  for (int step = 0; step < 12 && !g_stop.load(); ++step) {
++    if (page == 0) {
++      std::string body = fmt::format(
++          "{}: {}G  vs  {}: {}G\n"
++          "Jogos em comum: {}\n\n"
++          "JOGOS COMPARADOS:\n",
++          gt_a, gs_a, gt_b, gs_b, shared_cnt);
++      if (doc.HasMember("sharedTitles") && doc["sharedTitles"].IsArray() &&
++          !doc["sharedTitles"].GetArray().Empty()) {
++        size_t shown = 0;
++        for (const auto& t : doc["sharedTitles"].GetArray()) {
++          const std::string tn = JsonString(t, "titleName", "Jogo");
++          const int64_t a_u = JsonInt64(t, "profileAUnlocked");
++          const int64_t a_g = JsonInt64(t, "profileAGamerscore");
++          const int64_t b_u = JsonInt64(t, "profileBUnlocked");
++          const int64_t b_g = JsonInt64(t, "profileBGamerscore");
++          const int64_t tot = JsonInt64(t, "totalAchievements");
++          body += fmt::format("- {} ({}/{}: {}G vs {}/{}: {}G)\n",
++                              tn.substr(0, 22), a_u, tot, a_g, b_u, tot, b_g);
++          if (++shown >= 5u) break;
++        }
++      } else {
++        body += "Ainda nao ha jogos registrados para comparar.\n";
++      }
++      const int btn = ShowNativeMessageBoxBlocking(
++          emulator, "Comparar Jogos - " + gt_b, body,
++          {"Ver Conquistas", "Fechar"});
++      if (btn == 0) {
++        page = 1;
++        continue;
++      }
++      return;
++    } else {
++      std::string body = fmt::format(
++          "CONQUISTAS: {} ({}G) vs {} ({}G) - Pag. {}\n\n", gt_a, gs_a, gt_b,
++          gs_b, page);
++      size_t total_entries = 0u;
++      if (cmp.HasMember("entries") && cmp["entries"].IsArray()) {
++        const auto& arr = cmp["entries"].GetArray();
++        total_entries = arr.Size();
++        const size_t start = static_cast<size_t>(page - 1) * 4u;
++        if (arr.Empty() || start >= total_entries) {
++          body += "Nenhuma conquista disponivel para comparacao.\n";
++        } else {
++          for (size_t i = start; i < total_entries && i < start + 4u; ++i) {
++            const auto& e = arr[static_cast<rapidjson::SizeType>(i)];
++            const bool a_ok = JsonBool(e, "profileAUnlocked", false);
++            const bool b_ok = JsonBool(e, "profileBUnlocked", false);
++            const std::string nm = JsonString(e, "name", "Conquista");
++            const int64_t gs = JsonInt64(e, "gamerscore");
++            body += fmt::format("[{} | {}] {} ({}G)\n", a_ok ? "OK" : "--",
++                                b_ok ? "OK" : "--", nm.substr(0, 30), gs);
++          }
++        }
++      }
++      const bool has_more = total_entries > static_cast<size_t>(page) * 4u;
++      const int btn = ShowNativeMessageBoxBlocking(
++          emulator, "Comparar Conquistas", body,
++          {has_more ? "Proxima Pagina" : "Resumo Jogos", "Fechar"});
++      if (btn == 0) {
++        page = has_more ? (page + 1) : 0;
++        continue;
++      }
++      return;
++    }
++  }
++}
++
 +void RunFriendsBlade(xe::Emulator* emulator) {
 +  for (int refresh_loop = 0; refresh_loop < 10 && !g_stop.load();
 +       ++refresh_loop) {
@@ -1905,32 +2477,35 @@ index 0000000..2ef3668
 +            act.empty() ? "Nenhuma atividade" : act, av);
 +        const int fbtn = ShowNativeMessageBoxBlocking(
 +            emulator, "Amigo - " + gt, fbody,
-+            {"Enviar Mensagem", "Convidar p/ Party", "Mais Opcoes"});
++            {"Comparar Jogos", "Enviar Mensagem", "Mais Opcoes"});
 +        if (fbtn == 0) {
-+          RunComposeMessageBlade(emulator, gt);
-+          break;
++          RunCompareAchievementsBlade(emulator, fxuid, gt);
++          continue;
 +        } else if (fbtn == 1) {
-+          const std::string pay = fmt::format(
-+              "{{\"xuid\":{},\"recipientGamertag\":{},\"recipientXuid\":{},"
-+              "\"message\":\"Convite de Party pelo Xbox 360 Guide\"}}",
-+              EscapeJsonString(ActiveXuidValue()), EscapeJsonString(gt),
-+              EscapeJsonString(fxuid));
-+          const HttpResult pi =
-+              HttpRequestLocalHub("POST", "/api/v1/console/party/invite", pay);
-+          if (pi.ok) {
-+            RefreshPartyCacheFromHub();
-+            QueueNativeToast(emulator, 2u, "Convite de Party enviado: " + gt);
-+          } else {
-+            QueueNativeToast(emulator, 12u, "Falha ao convidar para Party");
-+          }
++          RunComposeMessageBlade(emulator, gt);
 +          break;
 +        } else if (fbtn == 2) {
 +          const int mbtn = ShowNativeMessageBoxBlocking(
 +              emulator, "Acoes - " + gt,
 +              fmt::format("Escolha uma acao para {}:", gt),
-+              {"Remover Amigo", "Bloquear Usuario",
-+               friends_list.size() > 1 ? "Proximo Amigo" : "Voltar"});
++              {"Convidar p/ Party", "Remover Amigo",
++               friends_list.size() > 1 ? "Proximo Amigo" : "Bloquear Usuario"});
 +          if (mbtn == 0) {
++            const std::string pay = fmt::format(
++                "{{\"xuid\":{},\"recipientGamertag\":{},\"recipientXuid\":{},"
++                "\"message\":\"Convite de Party pelo Xbox 360 Guide\"}}",
++                EscapeJsonString(ActiveXuidValue()), EscapeJsonString(gt),
++                EscapeJsonString(fxuid));
++            const HttpResult pi =
++                HttpRequestLocalHub("POST", "/api/v1/console/party/invite", pay);
++            if (pi.ok) {
++              RefreshPartyCacheFromHub();
++              QueueNativeToast(emulator, 2u, "Convite de Party enviado: " + gt);
++            } else {
++              QueueNativeToast(emulator, 12u, "Falha ao convidar para Party");
++            }
++            break;
++          } else if (mbtn == 1) {
 +            const std::string payload = fmt::format(
 +                "{{\"xuid\":{},\"friendId\":{}}}",
 +                EscapeJsonString(ActiveXuidValue()), EscapeJsonString(fid));
@@ -1941,7 +2516,10 @@ index 0000000..2ef3668
 +              QueueNativeToast(emulator, 1u, "Amigo removido: " + gt);
 +            }
 +            break;
-+          } else if (mbtn == 1) {
++          } else if (mbtn == 2 && friends_list.size() > 1) {
++            idx = (idx + 1) % friends_list.size();
++            continue;
++          } else if (mbtn == 2) {
 +            const std::string payload = fmt::format(
 +                "{{\"xuid\":{},\"targetXuid\":{},\"targetGamertag\":{},"
 +                "\"reason\":\"Bloqueado pelo Xbox Guide\"}}",
@@ -1954,9 +2532,6 @@ index 0000000..2ef3668
 +              QueueNativeToast(emulator, 12u, "Usuario bloqueado: " + gt);
 +            }
 +            break;
-+          } else if (mbtn == 2 && friends_list.size() > 1) {
-+            idx = (idx + 1) % friends_list.size();
-+            continue;
 +          } else {
 +            break;
 +          }
@@ -3141,6 +3716,9 @@ index 0000000..2ef3668
 +  kXNetLogonAdapter,
 +  kNotifyGetNext,
 +  kXNetLanDispatch,
++  kGameMsgStartIoRequest,
++  kContentGetLicenseMask,
++  kProfileEnumTrace,
 +  kHudDiagTrace,
 +};
 +
@@ -3359,10 +3937,15 @@ index 0000000..2ef3668
 +              return;
 +            }
 +            int32_t gs = 0;
++            int32_t titles_played = 0;
++            int32_t ach_earned = 0;
 +            std::string gt;
 +            {
 +              std::lock_guard<std::mutex> lock(g_state.mu);
 +              gs = static_cast<int32_t>(g_state.conn.gamerscore);
++              titles_played = static_cast<int32_t>(g_state.titles_played_count);
++              ach_earned =
++                  static_cast<int32_t>(g_state.achievements_unlocked_count);
 +              gt = g_state.conn.gamertag;
 +            }
 +            auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
@@ -3383,10 +3966,14 @@ index 0000000..2ef3668
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 1u;
 +                xe::store_and_swap<int32_t>(ent + 32u, 2);  // Pro
-+              } else if (sid == 0x10040013u || sid == 0x10040012u) {
++              } else if (sid == 0x10040012u) {  // XPROFILE_GAMERCARD_TITLES_PLAYED
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 1u;
-+                xe::store_and_swap<int32_t>(ent + 32u, 0);
++                xe::store_and_swap<int32_t>(ent + 32u, titles_played);
++              } else if (sid == 0x10040013u) {  // XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 1u;
++                xe::store_and_swap<int32_t>(ent + 32u, ach_earned);
 +              } else if (sid == 0x50040003u || sid == 0x50040002u) {
 +                // Float rep (5.0f)
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
@@ -3580,12 +4167,154 @@ index 0000000..2ef3668
 +      return;
 +    }
 +
-+    case HookKind::kShowAchievementsUI:
-+      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Achievements",
++    case HookKind::kShowAchievementsUI: {
++      // Phase B Authenticity: Always preserve the authentic Retail 17559
++      // Xbox 360 Achievements UI (`gamerprofile.xex` / `xam.xex` ordinal 0x2C5
++      // / 0x46E) instead of replacing it with a MessageBox!
++      const bool is_nui = (slot->name == "XamShowNuiAchievementsUI");
++      const uint32_t user_idx =
++          static_cast<uint32_t>(is_nui ? ctx->r[4] : ctx->r[3]);
++      const uint32_t title_id_arg =
++          static_cast<uint32_t>(is_nui ? ctx->r[5] : ctx->r[4]);
++      TriggerAchievementGpdSyncAsync();
++      if (ks && ks->processor() && slot->real_addr) {
++        XELOGI(
++            "[UCH-Live] Pass-through {} (mod='{}', user={}, title={:08X}) -> "
++            "REAL Retail 17559 Achievements UI (gamerprofile.xex)",
++            slot->name, slot->mod_name, user_idx, title_id_arg);
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++        return;
++      }
++      XELOGW("[UCH-Live] Fallback {} (no real LLE xam addr) -> Hub blade",
 +             slot->name);
 +      SpawnConsoleBlade(&RunAchievementsBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
++    }
++
++    case HookKind::kGameMsgStartIoRequest: {
++      // Phase B Authenticity: Intercept real game XUserWriteAchievements calls
++      // (`XMsgStartIORequest(Ex)(app=0xFB, msg=0x000B0008, pOvl, pBuf, cbBuf)`)
++      // BEFORE passing straight through to REAL Retail 17559 `xam.xex`!
++      // Real `xam.xex` writes the authentic GPD (`<TitleID>.gpd` +
++      // `FFFE07D1.gpd`) and shows the authentic Xbox 360 Achievement Unlocked
++      // toast (green orb animation, original PNG icon, Gamerscore & sound).
++      // We NEVER emit a duplicate toast here; we read authoritative SPA
++      // metadata, persist to the durable offline outbox, and reconcile GPD!
++      const uint32_t app_id = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t msg_id = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++      std::vector<std::pair<uint32_t, uint32_t>> unlocked_reqs;
++      if (app_id == 0x000000FBu && msg_id == 0x000B0008u && buf_ptr != 0u &&
++          ks && ks->memory()) {
++        auto* mem = ks->memory();
++        const uint32_t num_ach = std::min<uint32_t>(
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_ptr)), 64u);
++        const uint32_t arr_ptr =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(buf_ptr + 4u));
++        if (arr_ptr != 0u && num_ach > 0u) {
++          for (uint32_t i = 0; i < num_ach; ++i) {
++            const uint32_t u_idx = xe::load_and_swap<uint32_t>(
++                mem->TranslateVirtual(arr_ptr + i * 8u));
++            const uint32_t a_id = xe::load_and_swap<uint32_t>(
++                mem->TranslateVirtual(arr_ptr + i * 8u + 4u));
++            if (a_id > 0u && a_id <= 65535u) {
++              unlocked_reqs.emplace_back(u_idx, a_id);
++            }
++          }
++        }
++      }
++
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++
++      const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
++      if (!unlocked_reqs.empty()) {
++        XELOGI(
++            "[UCH-Live] Real LLE XUserWriteAchievements(count={}, first_id={}) "
++            "-> status={:08X}",
++            unlocked_reqs.size(), unlocked_reqs[0].second, ret);
++      }
++      if (!unlocked_reqs.empty() &&
++          (ret == kXErrorSuccess || ret == kXErrorIoPending) && ks) {
++        uint32_t tid = ks->title_id();
++        if (tid == 0u || tid == kDashboardTitleId) {
++          tid = g_last_title_id.load();
++        }
++        auto* spa = ks->xam_state() ? ks->xam_state()->spa_info() : nullptr;
++        XLanguage lang = XLanguage::kEnglish;
++        std::string title_name;
++        if (spa && spa->title_id() == tid) {
++          lang = spa->default_language();
++          if (ks->xconfig()) {
++            const XLanguage pref = static_cast<XLanguage>(
++                ks->xconfig()->ReadSetting<uint32_t>(XCONFIG_USER_CATEGORY,
++                                                     XCONFIG_USER_LANGUAGE));
++            lang = spa->GetExistingLanguage(pref);
++          }
++          title_name = spa->title_name(lang);
++          if (title_name.empty()) title_name = spa->title_name();
++        }
++        if (title_name.empty()) {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          title_name = g_state.conn.active_title_name;
++        }
++        const std::string xuid_hex = ActiveXuidValue();
++        const std::string tid_hex = fmt::format("{:08X}", tid);
++        const std::string ts_utc = NowUtcRfc3339();
++        for (const auto& [u_idx, a_id] : unlocked_reqs) {
++          PendingAchievementEvent ev;
++          ev.event_key = fmt::format("{}:{}:{}", xuid_hex, tid_hex, a_id);
++          ev.xuid = xuid_hex;
++          ev.title_id_hex = tid_hex;
++          ev.title_name = title_name;
++          ev.achievement_id = a_id;
++          ev.unlocked_at = ts_utc;
++          if (spa && spa->title_id() == tid) {
++            if (const auto* entry = spa->GetAchievement(a_id)) {
++              ev.name = spa->GetStringTableEntry(lang, entry->label_id);
++              ev.description =
++                  spa->GetStringTableEntry(lang, entry->description_id);
++              ev.locked_description =
++                  spa->GetStringTableEntry(lang, entry->unachieved_id);
++              ev.gamerscore = static_cast<uint32_t>(entry->gamerscore);
++              ev.is_secret =
++                  (static_cast<uint32_t>(entry->flags) & 0x00000008u) == 0u;
++              const uint32_t img_id = static_cast<uint32_t>(entry->image_id);
++              if (img_id != 0u) {
++                const auto png = spa->GetIcon(img_id);
++                if (!png.empty() && png.size() <= 131072u) {
++                  ev.icon_png_base64 = Base64EncodeBytes(png);
++                }
++              }
++            }
++          }
++          if (ev.name.empty()) {
++            ev.name = fmt::format("Conquista #{}", a_id);
++          }
++          XELOGI(
++              "[UCH-Live] Real LLE XUserWriteAchievements(user={}, "
++              "title={}, ach=#{} '{}' {}G) -> queued for Universal Live sync",
++              u_idx, tid_hex, a_id, ev.name, ev.gamerscore);
++          EnqueueAchievementUnlockEvent(ev);
++        }
++        std::thread([]() {
++          WorkerGuard wg;
++          // Allow real LLE xam.xex to flush <TitleID>.gpd + FFFE07D1.gpd
++          xe::threading::Sleep(std::chrono::milliseconds(450));
++          FlushAchievementOutboxSync();
++          SyncAchievementGpdNow();
++        }).detach();
++      }
++      return;
++    }
 +
 +    case HookKind::kShowLivePortalUI:
 +      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Universal Live Portal",
@@ -4455,6 +5184,131 @@ index 0000000..2ef3668
 +      }
 +      if (ks && ks->processor() && slot->real_addr) {
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
++      }
++      return;
++    }
++
++    case HookKind::kContentGetLicenseMask: {
++      // Phase B LLE XBLA License Support:
++      // Real Retail 17559 `xam.xex` checks hardware-signed STFS license headers
++      // and returns 0 (Trial) for unpacked/mounted XBLA games on Xenia, which
++      // blocks games like Minecraft (584111F7) from calling XUserWriteAchievements.
++      // Honor Xenia's configured `license_mask` cvar (just like HLE xam_content.cc).
++      const uint32_t mask_ptr = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t cfg_mask = static_cast<uint32_t>(cvars::license_mask);
++      if (ks && ks->memory() && mask_ptr != 0u && cfg_mask != 0u) {
++        auto* mem = ks->memory();
++        if (ovl_ptr == 0u) {
++          if (ks->processor() && slot->real_addr) {
++            const uint64_t prev_lr = ctx->lr;
++            ctx->lr = 0xBCBCBCBC;
++            ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++            ctx->lr = prev_lr;
++          }
++          const uint32_t cur_mask =
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(mask_ptr));
++          if (ctx->r[3] != 0u || cur_mask == 0u) {
++            xe::store_and_swap<uint32_t>(mem->TranslateVirtual(mask_ptr),
++                                         cfg_mask);
++            ctx->r[3] = kXErrorSuccess;
++          }
++        } else {
++          // Synchronous completion is valid for overlapped XAM calls per XDK.
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(mask_ptr),
++                                       cfg_mask);
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr + 0u), 0u);
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(ovl_ptr + 4u), 0u);
++          ctx->r[3] = kXErrorSuccess;
++        }
++        static std::atomic<uint32_t> s_lic_logs{0};
++        if (s_lic_logs.fetch_add(1) < 5u) {
++          XELOGI("[UCH-Live] XamContentGetLicenseMask({}) -> mask={:08X} (cvars::license_mask)",
++                 slot->mod_name, cfg_mask);
++        }
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t prev_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = prev_lr;
++      }
++      return;
++    }
++
++    case HookKind::kProfileEnumTrace: {
++      // Strictly non-invasive pass-through trace for gamerprofile.xex
++      // TitlesPlayed / Achievement enumeration against real LLE xam.xex.
++      static std::atomic<uint32_t> s_last_enum_ovl{0};
++      static std::atomic<uint32_t> s_last_enum_buf{0};
++      const uint32_t a0 = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t a1 = static_cast<uint32_t>(ctx->r[4]);
++      const uint64_t a2 = ctx->r[5];
++      const uint32_t a3 = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t a4 = static_cast<uint32_t>(ctx->r[7]);
++      const uint32_t a5 = static_cast<uint32_t>(ctx->r[8]);
++      const uint32_t a6 = static_cast<uint32_t>(ctx->r[9]);
++      const uint32_t a7 = static_cast<uint32_t>(ctx->r[10]);
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t prev_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = prev_lr;
++      }
++      const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
++      uint32_t out_val1 = 0u;
++      uint32_t out_val2 = 0u;
++      if (ks && ks->memory()) {
++        auto* mem = ks->memory();
++        if (slot->name == "XamUserCreateTitlesPlayedEnumerator") {
++          if (a5) out_val1 = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a5));
++          if (a6) out_val2 = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a6));
++          XELOGI("[UCH-ProfileEnum] {}(tid={:08X} user={} xuid={:016X} start={} cnt={}) -> ret={:08X} cb={} h={:08X}",
++                 slot->name, a0, a1, a2, a3, a4, ret, out_val1, out_val2);
++        } else if (slot->name == "XamUserCreateAchievementEnumerator") {
++          if (a6) out_val1 = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a6));
++          if (a7) out_val2 = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a7));
++          XELOGI("[UCH-ProfileEnum] {}(tid={:08X} user={} xuid={:016X} flags={:X} start={} cnt={}) -> ret={:08X} cb={} h={:08X}",
++                 slot->name, a0, a1, a2, a3, a4, a5, ret, out_val1, out_val2);
++        } else if (slot->name == "XamEnumerate") {
++          if (a4) out_val1 = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a4));
++          if (a5) {
++            s_last_enum_ovl.store(a5);
++            s_last_enum_buf.store(static_cast<uint32_t>(a2));
++          }
++          XELOGI("[UCH-ProfileEnum] XamEnumerate(h={:08X} flags={:X} buf={:08X} cb={} ovl={:08X}) -> ret={:08X} items={}",
++                 a0, a1, static_cast<uint32_t>(a2), a3, a5, ret, out_val1);
++        } else if (slot->name == "XGetOverlappedResult") {
++          // XGetOverlappedResult(pOverlapped=r3, pdwResult=r4, bWait=r5)
++          if (ret != 0x000003E4u) {  // skip ERROR_IO_INCOMPLETE polls
++            uint32_t ovl_lo = 0u, ovl_hi = 0u, ovl_ext = 0u, res_val = 0u;
++            if (a0) {
++              ovl_lo = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a0 + 0u));
++              ovl_hi = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a0 + 4u));
++              ovl_ext = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a0 + 24u));
++            }
++            if (a1) {
++              res_val = xe::load_and_swap<uint32_t>(mem->TranslateVirtual(a1));
++            }
++            XELOGI("[UCH-ProfileEnum] XGetOverlappedResult(ovl={:08X} wait={}) -> ret={:08X} res={} lo={:08X} hi={:08X} ext={:08X}",
++                   a0, static_cast<uint32_t>(a2), ret, res_val, ovl_lo, ovl_hi, ovl_ext);
++            if (a0 == s_last_enum_ovl.load() && s_last_enum_buf.load() != 0u) {
++              const uint32_t bp = s_last_enum_buf.load();
++              const auto* b = mem->TranslateVirtual<const uint8_t*>(bp);
++              if (b) {
++                const uint32_t w0 = xe::load_and_swap<uint32_t>(b + 0);
++                const uint32_t w1 = xe::load_and_swap<uint32_t>(b + 4);
++                const uint32_t w2 = xe::load_and_swap<uint32_t>(b + 8);
++                const uint32_t w3 = xe::load_and_swap<uint32_t>(b + 12);
++                const uint32_t w4 = xe::load_and_swap<uint32_t>(b + 16);
++                const uint32_t w7 = xe::load_and_swap<uint32_t>(b + 28);
++                XELOGI("[UCH-ProfileEnum] EnumBuf@{:08X}: tid={:08X} ac={} au={} gc={} gu={} flg={:08X}",
++                       bp, w0, w1, w2, w3, w4, w7);
++              }
++            }
++          }
++        }
 +      }
 +      return;
 +    }
@@ -5363,6 +6217,20 @@ index 0000000..2ef3668
 +  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
 +    return HookKind::kXNetEthernetLinkStatus;
 +  }
++  if (is_game && (name == "XMsgStartIORequest" ||
++                  name == "XMsgStartIORequestEx")) {
++    return HookKind::kGameMsgStartIoRequest;
++  }
++  if (is_game && name == "XamContentGetLicenseMask") {
++    return HookKind::kContentGetLicenseMask;
++  }
++  if (!is_game && !is_hud && !is_dash && !is_avatar_editor &&
++      cvars::uch_live_trace_hud &&
++      (name == "XamUserCreateTitlesPlayedEnumerator" ||
++       name == "XamUserCreateAchievementEnumerator" ||
++       name == "XamEnumerate" || name == "XGetOverlappedResult")) {
++    return HookKind::kProfileEnumTrace;
++  }
 +  if (is_game && cvars::uch_xnet_lan_enabled &&
 +      uch_xnet::IsGameNetDllExportHookable(name)) {
 +    return HookKind::kXNetLanDispatch;
@@ -6035,6 +6903,14 @@ index 0000000..2ef3668
 +  if (is_dash && (prev_tid == kAvatarEditorTitleId || prev_tid == 0u)) {
 +    TriggerAvatarGpdSyncAsync();
 +  }
++  if (is_dash) {
++    g_last_catalog_title_id.store(0u);
++    if (prev_tid != 0u && prev_tid != kDashboardTitleId) {
++      TriggerAchievementGpdSyncAsync();
++    }
++  } else if (!is_avatar_editor) {
++    PublishSpaCatalogAsync(emulator, title_id);
++  }
 +  std::thread([title_id, clean_title, next_state, is_dash]() {
 +    WorkerGuard wg;
 +    const std::string act =
@@ -6054,11 +6930,12 @@ index 0000000..2ef3668
 +                               const std::string& ach_name,
 +                               const std::string& ach_desc,
 +                               uint32_t gamerscore) {
-+  if (!cvars::uch_live_enabled || g_stop.load()) {
++  if (!cvars::uch_live_enabled || g_stop.load() || achievement_id == 0u) {
 +    return;
 +  }
 +  const std::string xuid_hex =
 +      xuid ? fmt::format("{:016X}", xuid) : ActiveXuidValue();
++  const std::string tid_hex = fmt::format("{:08X}", title_id);
 +  const std::string safe_title =
 +      title_name.empty() ? fmt::format("Titulo {:08X}", title_id) : title_name;
 +  const std::string safe_name =
@@ -6068,22 +6945,31 @@ index 0000000..2ef3668
 +  XELOGI("[UCH-Live] Achievement unlocked in title {:08X}: '{}' ({}G)",
 +         title_id, safe_name, gamerscore);
 +
++  // HLE fallback toast: authentic concise Xbox 360 console wording (no technical strings).
 +  if (emulator && g_hud_loaded.load()) {
 +    QueueNativeToast(
 +        emulator, 27u,
-+        fmt::format("Conquista desbloqueada: {} ({}G)", safe_name, gamerscore));
++        fmt::format("Conquista desbloqueada - {}G - {}", gamerscore,
++                    safe_name));
 +  }
 +
-+  std::thread([xuid_hex, title_id, achievement_id, safe_title, safe_name,
-+               ach_desc, gamerscore]() {
++  PendingAchievementEvent ev;
++  ev.event_key = fmt::format("{}:{}:{}", xuid_hex, tid_hex, achievement_id);
++  ev.xuid = xuid_hex;
++  ev.title_id_hex = tid_hex;
++  ev.title_name = safe_title;
++  ev.achievement_id = achievement_id;
++  ev.name = safe_name;
++  ev.description = ach_desc;
++  ev.locked_description = ach_desc;
++  ev.gamerscore = gamerscore;
++  ev.unlocked_at = NowUtcRfc3339();
++  EnqueueAchievementUnlockEvent(ev);
++
++  std::thread([]() {
 +    WorkerGuard wg;
-+    const std::string payload = fmt::format(
-+        "{{\"xuid\":{},\"titleIdHex\":\"{:08X}\",\"titleName\":{},"
-+        "\"achievementId\":{},\"name\":{},\"description\":{},\"gamerscore\":{}}}",
-+        EscapeJsonString(xuid_hex), title_id, EscapeJsonString(safe_title),
-+        achievement_id, EscapeJsonString(safe_name), EscapeJsonString(ach_desc),
-+        gamerscore);
-+    HttpRequestLocalHub("POST", "/api/v1/console/achievements/unlock", payload);
++    FlushAchievementOutboxSync();
++    SyncAchievementGpdNow();
 +  }).detach();
 +}
 +
@@ -6199,6 +7085,43 @@ index 0000000..2ef3668
 +  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on {} module '{}': [{}]",
 +         installed, is_game ? "game" : (is_hud ? "guide/hud" : "system"),
 +         mod_name, armed_names);
++
++  // Phase B: When a real Xbox 360 game is launched dynamically from Retail
++  // Metro 17559 `Meus Jogos` via XexLoadExecutable, reload Xenia's SPA XDBF
++  // metadata for that title, update Hub presence, and publish its canonical
++  // SPA achievement catalog + original PNG icons. When dash.xex reloads after
++  // exiting a game, reconcile GPDs & flush any pending offline unlocks!
++  if (!module->is_dll_module() && emulator->kernel_state()) {
++    auto* ks = emulator->kernel_state();
++    const uint32_t mod_tid = module->title_id();
++    if (is_game && mod_tid != 0u && mod_tid != kDashboardTitleId &&
++        mod_tid != kAvatarEditorTitleId) {
++      std::string spa_title;
++      if (const auto db = ks->module_xdbf(retain_object(module))) {
++        ks->xam_state()->LoadSpaInfo(db.get());
++        if (auto* spa = ks->xam_state()->spa_info()) {
++          XLanguage lang = spa->default_language();
++          if (ks->xconfig()) {
++            const XLanguage pref = static_cast<XLanguage>(
++                ks->xconfig()->ReadSetting<uint32_t>(XCONFIG_USER_CATEGORY,
++                                                     XCONFIG_USER_LANGUAGE));
++            lang = spa->GetExistingLanguage(pref);
++          }
++          spa_title = spa->title_name(lang);
++          if (spa_title.empty()) spa_title = spa->title_name();
++        }
++      }
++      if (g_last_title_id.load() != mod_tid) {
++        NotifyTitleLoaded(emulator, mod_tid, spa_title);
++      } else {
++        PublishSpaCatalogAsync(emulator, mod_tid);
++      }
++    } else if (is_dash && g_last_title_id.load() != 0u &&
++               g_last_title_id.load() != kDashboardTitleId) {
++      NotifyTitleLoaded(emulator, kDashboardTitleId,
++                        "Dashboard Xbox 360 (Metro 17559)");
++    }
++  }
 +
 +  // Phase 7 Metro Authenticity: Surgically upgrade Retail 17559 dash.xex's
 +  // embedded BuiltIn.Social.Lua.Offline.xzp (HubChannel.lub) strictly in guest
@@ -6750,6 +7673,8 @@ index 0000000..2ef3668
 +        HttpRequestLocalHub("POST", "/api/v1/console/presence", pres_payload);
 +      }
 +      RefreshConnectionStateFromHub();
++      FlushAchievementOutboxSync();
++      SyncAchievementGpdNow();
 +      // Do NOT call BroadcastLiveConnectionChanged here: hud.xex DllMain may
 +      // still be holding XAM's internal XNotify/loader lock. User 0 sign-in
 +      // and mid-session disconnect/reconnect broadcast safely after boot.
@@ -6776,6 +7701,8 @@ index 0000000..2ef3668
 +        if (RefreshBootstrapFromHub()) {
 +          consecutive_failures = 0;
 +          RefreshFriendsCacheFromHub();
++          FlushAchievementOutboxSync();
++          SyncAchievementGpdNow();
 +          if (!was_online_broadcast && IsHubOnlineForConsole() &&
 +              g_user0_signed_in.load()) {
 +            was_online_broadcast = true;
@@ -6810,6 +7737,9 @@ index 0000000..2ef3668
 +      if ((tick_count % 3u) == 0u) {
 +        RefreshFriendsCacheFromHub();
 +        RefreshPartyCacheFromHub();
++        if (HasPendingAchievementOutbox()) {
++          FlushAchievementOutboxSync();
++        }
 +      }
 +
 +      const HttpResult nr = HttpRequestLocalHub(
@@ -6868,6 +7798,9 @@ index 0000000..2ef3668
 +}
 +
 +void Shutdown() {
++  if (HasPendingAchievementOutbox() && g_hub_connected.load()) {
++    FlushAchievementOutboxSync();
++  }
 +  g_stop.store(true);
 +  uch_xhttp::Shutdown();
 +  uch_xnet::Shutdown();
@@ -6881,6 +7814,7 @@ index 0000000..2ef3668
 +  }
 +  g_cached_party_members.store(0);
 +  g_last_title_id.store(0);
++  g_last_catalog_title_id.store(0);
 +  for (int i = 0; i < 200 && g_active_workers.load() > 0; ++i) {
 +    xe::threading::Sleep(std::chrono::milliseconds(15));
 +  }
@@ -11966,6 +12900,47 @@ index a457266..649f830 100644
        XELOGD("XLiveBaseOnlineGetServiceInfo({:08X}, {:08X})", buffer_ptr,
               buffer_length);
        return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
+diff --git a/src/xenia/kernel/xam/user_profile.cc b/src/xenia/kernel/xam/user_profile.cc
+index afe4f1f..2690623 100644
+--- a/src/xenia/kernel/xam/user_profile.cc
++++ b/src/xenia/kernel/xam/user_profile.cc
+@@ -10,10 +10,13 @@
+ #include "xenia/kernel/xam/user_profile.h"
+ 
+ #include "third_party/fmt/include/fmt/format.h"
++#include "xenia/base/cvar.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xam/xdbf/gpd_info.h"
+ 
++DECLARE_string(lle_xam);
++
+ namespace xe {
+ namespace kernel {
+ namespace xam {
+@@ -153,6 +156,12 @@ std::vector<uint8_t> UserProfile::LoadGpd(const uint32_t title_id) {
+ }
+ 
+ bool UserProfile::WriteGpd(const uint32_t title_id) {
++  if (!cvars::lle_xam.empty()) {
++    // Real LLE xam.xex owns the profile STFS folder and all XDBF GPDs
++    // (including SyncList/SyncData). Do not let HLE UserTracker overwrite or
++    // race against LLE xam.xex on FFFE07D1.gpd or <title>.gpd.
++    return false;
++  }
+   const GpdInfo* gpd = GetGpd(title_id);
+   if (!gpd) {
+     return false;
+@@ -182,6 +191,9 @@ bool UserProfile::WriteGpd(const uint32_t title_id) {
+ }
+ 
+ bool UserProfile::RemoveGpd(const uint32_t title_id) {
++  if (!cvars::lle_xam.empty()) {
++    return false;
++  }
+   auto it = games_gpd_.find(title_id);
+   if (it == games_gpd_.end()) {
+     return false;
 diff --git a/src/xenia/kernel/xam/xam_avatar.cc b/src/xenia/kernel/xam/xam_avatar.cc
 index df7c387..885b2aa 100644
 --- a/src/xenia/kernel/xam/xam_avatar.cc
@@ -12848,6 +13823,43 @@ index bbfaff2..7e77306 100644
    bool ok = VerifyWithKey(hash, sig, g_hv_keys[kPrimary[key_type]]);
    if (!ok) {
      const auto& alt = g_hv_keys[kAlternate[key_type]];
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+index 88f340e..1decdcd 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+@@ -842,6 +842,8 @@ static X_STATUS GuideCdRomIoctl(uint32_t code, lpvoid_t out, uint32_t out_len,
+   return status;
+ }
+ 
++static bool IsStfsFolderDevice(uint32_t device_object);
++
+ dword_result_t IoSynchronousDeviceIoControlRequest_entry(
+     dword_t io_control_code, dword_t device_object, lpvoid_t input_buffer,
+     dword_t input_buffer_len, lpvoid_t output_buffer,
+@@ -851,6 +853,11 @@ dword_result_t IoSynchronousDeviceIoControlRequest_entry(
+   if (device_object == GuideCdRomDeviceObject()) {
+     status = GuideCdRomIoctl(io_control_code, output_buffer,
+                              output_buffer_len, &info);
++  } else if (IsStfsFolderDevice(device_object) &&
++             uint32_t(io_control_code) == 0x00092000u) {
++    // STFS folder volume flush (e.g. PEC.stfs / profile container during
++    // XUserWriteAchievements): host files are written through immediately.
++    status = X_STATUS_SUCCESS;
+   } else {
+     XELOGW("IoSynchronousDeviceIoControlRequest({:08X}) on unknown device "
+            "{:08X}",
+@@ -1210,6 +1217,11 @@ DECLARE_XBOXKRNL_EXPORT1(NtDeleteFile, kFileSystem, kImplemented);
+ static std::mutex stfs_folder_lock;
+ static std::unordered_map<uint32_t, StfsFolderVolume> stfs_folder_volumes;
+ 
++static bool IsStfsFolderDevice(uint32_t device_object) {
++  std::lock_guard<std::mutex> lock(stfs_folder_lock);
++  return stfs_folder_volumes.find(device_object) != stfs_folder_volumes.end();
++}
++
+ dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size,
+                                       const ppc_context_t& ctx) {
+   if (!params || params_size != 0x58) {
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h b/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
 index e496fa1..1c7a56a 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h

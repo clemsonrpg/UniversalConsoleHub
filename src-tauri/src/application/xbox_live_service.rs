@@ -356,6 +356,8 @@ impl XboxLiveService {
                         titles_synced += 1;
                     }
 
+                    let ach_repo = crate::infrastructure::db::xbox_achievements_repo::XboxAchievementsRepository::new(self.db.clone());
+                    let mut catalog_batch = Vec::with_capacity(title_gpd.achievements.len());
                     for ach in &title_gpd.achievements {
                         let ach_icon =
                             title_gpd
@@ -366,6 +368,23 @@ impl XboxLiveService {
                                         .ok()
                                         .map(|p| p.to_string_lossy().to_string())
                                 });
+                        catalog_batch.push(
+                            crate::infrastructure::db::xbox_achievements_repo::UpsertCatalogAchievementInput {
+                                title_id_hex: title_id_hex.clone(),
+                                achievement_id: i64::from(ach.achievement_id),
+                                title_name: title_name.clone(),
+                                name: ach.name.clone(),
+                                unlocked_description: ach.unlocked_description.clone(),
+                                locked_description: ach.locked_description.clone(),
+                                gamerscore: ach.gamerscore,
+                                image_id: i64::from(ach.image_id),
+                                is_secret: ach.is_secret,
+                                icon_path: ach_icon.clone(),
+                                metadata_source: "gpd".to_string(),
+                                title_total_achievements: title_gpd.achievements.len() as i64,
+                                title_total_gamerscore: total_possible_gs,
+                            },
+                        );
                         let rarity_label = classify_gamerscore_tier(ach.gamerscore);
                         let (_, newly_unlocked) = self.xbox_repo.upsert_profile_achievement(
                             &UpsertXboxAchievementInput {
@@ -390,6 +409,7 @@ impl XboxLiveService {
                             native_unlocks_detected += 1;
                         }
                     }
+                    let _ = ach_repo.upsert_catalog_entries(&catalog_batch);
                 }
             }
 
