@@ -24,9 +24,14 @@ Visual auditing of the live D3D12 Retail 17559 Xbox 360 Dashboard (`dash.xex`), 
    - **Games Tab & 4-Tab Product Detail (`universal_live_epix.rs`, `xbox_live_http_server.rs`)**:
      - Upgraded the `GAMES` channel to `epix://Template18HD.xur` (exact 9-slot layout matching REF-5) using verified `common.xzp` icons, excluding system apps (`584D07D1`, `FFFE07D1`, `FFFE07DF`) and deduplicating covers by canonical title key and resolution.
      - Upgraded `build_marketplace_item_detail_manifest_xml` to a 4-channel Retail 17559 EPIX manifest (`visão geral | detalhes | extras | galeria`), linking each Home and Games highlight directly to `/epix/marketplace/game/<idx>.xml` or `/epix/marketplace/item/<id>.xml`, strictly `$0 / Grátis (0 MSP)`.
-   - **Honest Dependency Boundary for Missing Proprietary Modules (`REF-1` & `REF-3`)**:
-     - Added automatic pass-through detection (`HasFlashSystemModule("Guide.Friends.xex")`) so if the user supplies legally dumped `Guide.Friends.xex` / `Dash.Social.lex` locally, Retail XAM runs them natively.
-     - While absent, unified Social -> Friends and Guide -> Friends onto the upgraded native in-console `RunFriendsBlade` (Online/A-Z sort, pending requests, Add Friend, Parties/Beacons, Friend Gamercard) and classified the missing proprietary binary UIs honestly as `BLOQUEADO POR DEPENDÊNCIA`.
+   - **Native Retail 17559 3D Friends Screen (`REF-1`) Inside `dash.xex` (`uch_live_bridge.cc`)**:
+     - Deep inspection of Retail 17559 `dash.xex` revealed that all authentic XUI layouts and assets for REF-1 are already embedded inside `dash.xex` (`socxzp\friendslayout1.xur`, `friendslayout2.xur`, `diorama.xur`, `buttonslotscene.xur`, `meyouviewavatarslot.xur`, `strings.xus`, `common://ico_64x_StartParty.png`, `ico_64x_Beacon.png`, `ico_64x_AddFriends.png`).
+     - In-memory Lua 5.1.4 upgrades inside `soclua` (guest RAM only, `dash.xex` untouched on disk, zero proprietary bytecode embedded):
+       - `HubChannel.lub`: `Amigos` tile navigates natively via `App.UI.NavigateToApp("builtin.social.lua.offline.xzp", "destination=friends")`.
+       - `main.lub`: routes `_mode == "friends"` to `MeViewScene`.
+       - `MeViewScene.lub`: when `Driver._mode == "friends"`, loads authentic `social#FriendsLayout1.xur`, populates the 3 left green Metro tiles (`Grupos` -> `RunPartyBlade`, `Avisos & Atividades` -> `RunBeaconsBlade`, `Adicionar Amigo` -> `RunFriendRequestsBlade`), attaches the 3D Xbox 360 Avatar + Diorama (`MeViewAvatarSlotScene`) in slot `"4"`, hides `GamerpicLayer`/`NoFriendsScene`, and populates the top-right header (`amigos` / `X amigos, Y online`) live from Universal Live SQLite via LiveHive key `UchSocialFriendsSubtitle`. When `Driver._mode == "meview"`, delegates 100% to the original Retail `MeViewScene`.
+   - **Honest Dependency Boundary for `REF-3` (`Guide.Friends.xex`)**:
+     - `Guide.Friends.xex` (the Xbox Guide 4-tab Community Friends blade) is absent from `systems/17559/` (only localization delta `L.Guide.Friends.xex.friends.xzp` exists). Automatic pass-through detection (`HasFlashSystemModule("Guide.Friends.xex")`) runs it natively if supplied by the user; otherwise Xbox Guide -> `Amigos` uses the unified in-console `RunFriendsBlade`.
 
 ## Consequences
 
