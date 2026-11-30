@@ -21,7 +21,7 @@ use crate::domain::xbox_lan::{
     XboxLanNetworkOverviewDto, XboxLiveConnectionState,
 };
 use crate::domain::xbox_live::{
-    validate_xbox_title_id, XboxAchievementOrigin, XboxLiveProfile, XboxMessageType,
+    validate_xbox_title_id, XboxAchievementOrigin, XboxGamerZone, XboxLiveProfile, XboxMessageType,
     XboxPresenceState, XboxSessionMode,
 };
 use crate::infrastructure::db::manager::DatabaseManager;
@@ -743,6 +743,87 @@ fn format_avatar_summary(av: &XboxAvatarProfileRecord) -> String {
     )
 }
 
+fn clamp_trimmed_chars(raw: &str, max_chars: usize) -> String {
+    raw.trim().chars().take(max_chars).collect()
+}
+
+fn gamer_zone_to_xbox_code(zone: XboxGamerZone) -> i32 {
+    match zone {
+        XboxGamerZone::Recreation => 1,
+        XboxGamerZone::Pro => 2,
+        XboxGamerZone::Family => 3,
+        XboxGamerZone::Underground => 4,
+    }
+}
+
+fn parse_gamer_zone_from_console(
+    zone_str: Option<&str>,
+    zone_code: Option<i64>,
+    fallback: XboxGamerZone,
+) -> Result<XboxGamerZone, DomainError> {
+    if let Some(code) = zone_code {
+        return match code {
+            1 => Ok(XboxGamerZone::Recreation),
+            2 => Ok(XboxGamerZone::Pro),
+            3 => Ok(XboxGamerZone::Family),
+            4 => Ok(XboxGamerZone::Underground),
+            other => Err(DomainError::Validation(format!(
+                "código de Gamer Zone Xbox 360 inválido: {other} (esperado 1..4)"
+            ))),
+        };
+    }
+    if let Some(raw) = zone_str.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "recreation" | "recreacao" | "recreação" => Ok(XboxGamerZone::Recreation),
+            "pro" | "profissional" => Ok(XboxGamerZone::Pro),
+            "family" | "familia" | "família" => Ok(XboxGamerZone::Family),
+            "underground" | "alternativo" => Ok(XboxGamerZone::Underground),
+            _ => XboxGamerZone::parse(raw),
+        };
+    }
+    Ok(fallback)
+}
+
+fn extract_profile_extended_fields(settings_json: &str) -> (String, String) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(settings_json).unwrap_or_else(|_| serde_json::json!({}));
+    let real_name = parsed
+        .get("realName")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| clamp_trimmed_chars(s, 128))
+        .unwrap_or_default();
+    let location = parsed
+        .get("location")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| clamp_trimmed_chars(s, 40))
+        .unwrap_or_default();
+    (real_name, location)
+}
+
+fn merge_profile_extended_fields(
+    settings_json: &str,
+    real_name: Option<&str>,
+    location: Option<&str>,
+) -> String {
+    let mut map = serde_json::from_str::<serde_json::Value>(settings_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(name) = real_name {
+        map.insert(
+            "realName".to_string(),
+            serde_json::Value::String(clamp_trimmed_chars(name, 128)),
+        );
+    }
+    if let Some(loc) = location {
+        map.insert(
+            "location".to_string(),
+            serde_json::Value::String(clamp_trimmed_chars(loc, 40)),
+        );
+    }
+    serde_json::Value::Object(map).to_string()
+}
+
 /// Computes the authoritative single source of truth `XboxLiveConnectionState`
 /// consumed by both `GET /api/v1/console/connection-state` and `GET /api/v1/console/bootstrap`.
 fn build_connection_state(
@@ -1132,16 +1213,59 @@ fn to_epix_marketplace_item(item: &MarketplaceItemRecord) -> EpixMarketplaceItem
         slug: item.slug.clone(),
         title: item.title.clone(),
         subtitle: item.subtitle.clone(),
+        description: item.description.clone(),
+        publisher: item.publisher.clone(),
         category: item.category.clone(),
         content_type: item.content_type.as_str().to_string(),
         title_id_hex: item.title_id_hex.clone(),
         media_id_hex: item.media_id_hex.clone(),
         version: item.version.clone(),
         file_size_bytes: item.file_size_bytes,
+        compatibility_status: item.compatibility_status.clone(),
         owned: item.owned_by_active_profile,
         installed: item.installed_version.is_some(),
         has_real_thumb: item_has_real_stfs_thumbnail(item),
+        cover_url_override: None,
+        is_local_library_game: false,
     }
+}
+
+fn is_xbox360_system_title(title_id_hex: Option<&str>, title: &str) -> bool {
+    if let Some(tid) = title_id_hex.map(str::trim) {
+        let up = tid.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "584D07D1" | "584D07D2" | "FFFE07D1" | "FFFE07D2" | "FFFE07D3" | "FFFE07DF" | "00000000"
+        ) {
+            return true;
+        }
+    }
+    let low = title.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "editor de avatar"
+            | "avatar editor"
+            | "xbox 360 dashboard"
+            | "xbox dashboard"
+            | "dashboard"
+            | "dash"
+            | "xbox guide"
+    )
+}
+
+fn resolve_authorized_cover_in_cache(
+    raw_path: &str,
+    cache_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let raw = std::path::Path::new(raw_path);
+    if let Ok(valid) = CoverCache::validate_authorized_cover_path(raw, cache_dir) {
+        return Some(valid);
+    }
+    // When a database is relocated or copied alongside its `cache/covers/` directory,
+    // allow matching strictly by leaf filename inside the authorized `cache_dir`.
+    let fname = raw.file_name()?;
+    let candidate = cache_dir.join(fname);
+    CoverCache::validate_authorized_cover_path(&candidate, cache_dir).ok()
 }
 
 fn resolve_cover_cache_dir(db: &DatabaseManager) -> Option<std::path::PathBuf> {
@@ -1151,22 +1275,54 @@ fn resolve_cover_cache_dir(db: &DatabaseManager) -> Option<std::path::PathBuf> {
         .map(|d| d.join("cache").join("covers"))
 }
 
+fn canonical_highlight_title_key(title: &str) -> String {
+    let mut low = title.trim().to_ascii_lowercase();
+    for suffix in [
+        ": xbox 360 edition",
+        " xbox 360 edition",
+        ": xbox 360",
+        " xbox 360",
+    ] {
+        if let Some(stripped) = low.strip_suffix(suffix) {
+            low = stripped.trim().to_string();
+        }
+    }
+    low.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
 fn collect_featured_xbox360_games(
     db: &DatabaseManager,
+    connected_repo: &XboxConnectedRepository,
     profile_id_opt: Option<&str>,
 ) -> Vec<FeaturedXbox360Game> {
     const MAX_XBOX360_EPIX_COVER_BYTES: u64 = 512 * 1024;
-    let Some(cache_dir) = resolve_cover_cache_dir(db) else {
-        return Vec::new();
-    };
-    if !cache_dir.is_dir() {
-        return Vec::new();
-    }
+    let cache_dir_opt = resolve_cover_cache_dir(db).filter(|d| d.is_dir());
 
-    let mut raw_candidates: Vec<(String, Option<String>, String)> = Vec::new();
+    let catalog_items = connected_repo
+        .list_marketplace_items(profile_id_opt, None, None)
+        .unwrap_or_default();
+    let real_pkg_items: Vec<&MarketplaceItemRecord> = catalog_items
+        .iter()
+        .filter(|i| i.is_available && i.install_target_kind != "metadata_only")
+        .collect();
+
+    // Load known Title IDs from profile titles to enrich local Xbox 360 library games
+    // and link matching Marketplace items directly. Never promote tiny 64x64 GPD title
+    // icons from `xbox_live_profile_titles` into big 352x264 Dashboard highlights.
+    let mut profile_title_ids: Vec<(String, String)> = Vec::new();
+    struct LibraryGameRow {
+        title: String,
+        cover_path: String,
+        publisher: String,
+        description: String,
+        genre: String,
+    }
+    let mut raw_library_candidates: Vec<LibraryGameRow> = Vec::new();
     let _ = db.with_connection(|conn| {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT g.title, g.cover_path
+            "SELECT g.title, g.cover_path, COALESCE(g.publisher, ''), COALESCE(g.description, ''), COALESCE(g.genre, '')
              FROM games g
              JOIN consoles c ON c.id = g.console_id
              WHERE c.slug = 'xbox360'
@@ -1176,35 +1332,40 @@ fn collect_featured_xbox360_games(
                  (SELECT MAX(s.started_at) FROM game_sessions s WHERE s.game_id = g.id),
                  g.updated_at
              ) DESC, g.title ASC
-             LIMIT 12",
+             LIMIT 16",
         ) {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(LibraryGameRow {
+                    title: r.get::<_, String>(0)?,
+                    cover_path: r.get::<_, String>(1)?,
+                    publisher: r.get::<_, String>(2)?,
+                    description: r.get::<_, String>(3)?,
+                    genre: r.get::<_, String>(4)?,
+                })
+            }) {
                 for row in rows.flatten() {
-                    raw_candidates.push((row.0, None, row.1));
+                    raw_library_candidates.push(row);
                 }
             }
         }
         if let Some(pid) = profile_id_opt {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT title_name, title_id_hex, icon_path
+                "SELECT title_name, title_id_hex
                  FROM xbox_live_profile_titles
                  WHERE profile_id = ?1
-                   AND icon_path IS NOT NULL
-                   AND TRIM(icon_path) <> ''
                  ORDER BY COALESCE(last_played_at, '') DESC, title_name ASC
-                 LIMIT 12",
+                 LIMIT 24",
             ) {
                 if let Ok(rows) = stmt.query_map(rusqlite::params![pid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
                 }) {
-                    for row in rows.flatten() {
-                        raw_candidates.push(row);
+                    for (tname, tid) in rows.flatten() {
+                        if let Some(tid_s) = tid {
+                            if !is_xbox360_system_title(Some(&tid_s), &tname) {
+                                profile_title_ids
+                                    .push((canonical_highlight_title_key(&tname), tid_s));
+                            }
+                        }
                     }
                 }
             }
@@ -1212,47 +1373,147 @@ fn collect_featured_xbox360_games(
         Ok(())
     });
 
-    let mut out = Vec::new();
-    let mut seen_titles = std::collections::HashSet::new();
-    for (title, title_id_hex, raw_path) in raw_candidates {
+    // Resolve covers and prioritize high-res JPEG/PNG artwork (larger file size) over
+    // tiny 64x64 GPD icons so crisp real box art takes the large 352x264 highlight slot.
+    let mut resolved_library: Vec<(LibraryGameRow, std::path::PathBuf, String, u64)> = Vec::new();
+    if let Some(ref cache_dir) = cache_dir_opt {
+        for row in raw_library_candidates {
+            let clean_title = row.title.trim();
+            if clean_title.is_empty() || is_xbox360_system_title(None, clean_title) {
+                continue;
+            }
+            let Some(valid_path) = resolve_authorized_cover_in_cache(&row.cover_path, cache_dir)
+            else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&valid_path) else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_XBOX360_EPIX_COVER_BYTES {
+                continue;
+            }
+            let ext = valid_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "png" && ext != "jpg" {
+                continue;
+            }
+            resolved_library.push((row, valid_path, ext, meta.len()));
+        }
+    }
+    resolved_library.sort_by_key(|a| std::cmp::Reverse(a.3));
+
+    let mut out: Vec<FeaturedXbox360Game> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    // 1. Real user-owned Xbox 360 games from the library (`games` table) with authorized covers.
+    for (row, valid_path, ext, _cover_bytes) in resolved_library {
         if out.len() >= 4 {
             break;
         }
-        let clean_title = title.trim();
-        if clean_title.is_empty() {
+        let clean_title = row.title.trim();
+        let canon_key = canonical_highlight_title_key(clean_title);
+        if canon_key.is_empty() || !seen_keys.insert(canon_key.clone()) {
             continue;
         }
-        let title_key = clean_title.to_ascii_lowercase();
-        if !seen_titles.insert(title_key) {
-            continue;
-        }
-        let Ok(valid_path) =
-            CoverCache::validate_authorized_cover_path(std::path::Path::new(&raw_path), &cache_dir)
-        else {
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(&valid_path) else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > MAX_XBOX360_EPIX_COVER_BYTES {
-            continue;
-        }
-        // Xbox 360 Retail 17559 XUI supports PNG and JPEG natively (not WebP).
-        let ext = valid_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext != "png" && ext != "jpg" {
-            continue;
-        }
+        let title_id_hex = profile_title_ids
+            .iter()
+            .find(|(k, _)| k == &canon_key || k.contains(&canon_key) || canon_key.contains(k.as_str()))
+            .map(|(_, tid)| tid.clone());
+        let matching_mkt = real_pkg_items.iter().find(|it| {
+            canonical_highlight_title_key(&it.title) == canon_key
+                || (title_id_hex.is_some()
+                    && it.title_id_hex.as_deref().map(str::to_ascii_uppercase)
+                        == title_id_hex.as_deref().map(str::to_ascii_uppercase)
+                    && it.content_type == MarketplaceContentType::Game)
+        });
+        let idx = out.len();
+        let (detail_epix_path, marketplace_item_id, publisher, subtitle, description, fsize) =
+            if let Some(m) = matching_mkt {
+                (
+                    format!("epix/marketplace/item/{}.xml", m.id),
+                    Some(m.id.clone()),
+                    m.publisher.clone(),
+                    m.subtitle.clone(),
+                    m.description.clone(),
+                    m.file_size_bytes,
+                )
+            } else {
+                let pub_name = if row.publisher.trim().is_empty() {
+                    "Xbox 360".to_string()
+                } else {
+                    row.publisher.trim().to_string()
+                };
+                let sub_label = if row.genre.trim().is_empty() {
+                    "Jogo Xbox 360 • Biblioteca Local".to_string()
+                } else {
+                    format!("{} • Biblioteca Local", row.genre.trim())
+                };
+                let desc = if row.description.trim().is_empty() {
+                    format!("{clean_title} — Biblioteca Xbox 360.")
+                } else {
+                    row.description.trim().to_string()
+                };
+                (
+                    format!("epix/marketplace/game/{idx}.xml"),
+                    None,
+                    pub_name,
+                    sub_label,
+                    desc,
+                    0,
+                )
+            };
         out.push(FeaturedXbox360Game {
             title: clean_title.to_string(),
             title_id_hex,
             cover_ext: ext,
             cover_path: valid_path,
+            cover_url_path: String::new(),
+            detail_epix_path,
+            marketplace_item_id,
+            publisher,
+            subtitle,
+            description,
+            content_type: "game".to_string(),
+            file_size_bytes: fsize,
         });
     }
+
+    // 2. Fill remaining highlight slots (up to 4) ONLY with real installable Marketplace
+    // packages that carry a real embedded STFS thumbnail PNG — never fabricated entries!
+    for item in &real_pkg_items {
+        if out.len() >= 4 {
+            break;
+        }
+        let clean_title = item.title.trim();
+        if clean_title.is_empty()
+            || is_xbox360_system_title(item.title_id_hex.as_deref(), clean_title)
+            || !item_has_real_stfs_thumbnail(item)
+        {
+            continue;
+        }
+        let canon_key = canonical_highlight_title_key(clean_title);
+        if canon_key.is_empty() || !seen_keys.insert(canon_key) {
+            continue;
+        }
+        out.push(FeaturedXbox360Game {
+            title: clean_title.to_string(),
+            title_id_hex: item.title_id_hex.clone(),
+            cover_ext: "png".to_string(),
+            cover_path: std::path::PathBuf::new(),
+            cover_url_path: format!("marketplace/thumb/{}.png", item.id),
+            detail_epix_path: format!("epix/marketplace/item/{}.xml", item.id),
+            marketplace_item_id: Some(item.id.clone()),
+            publisher: item.publisher.clone(),
+            subtitle: item.subtitle.clone(),
+            description: item.description.clone(),
+            content_type: item.content_type.as_str().to_string(),
+            file_size_bytes: item.file_size_bytes,
+        });
+    }
+
     out
 }
 
@@ -1401,7 +1662,8 @@ fn build_dashboard_snapshot(
         .filter(|b| b.kind == "beacon" && b.is_active)
         .count();
 
-    let featured_games = collect_featured_xbox360_games(db, profile_id_opt.as_deref());
+    let featured_games =
+        collect_featured_xbox360_games(db, connected_repo, profile_id_opt.as_deref());
 
     UniversalLiveDashboardSnapshot {
         hub_port: server.addr.port(),
@@ -1593,6 +1855,7 @@ fn dispatch_request(
                 .map(|v| v.len())
                 .unwrap_or(0);
             let is_gold = profile.subscription_state.enables_social_features();
+            let (real_name, location) = extract_profile_extended_fields(&profile.settings_json);
             let tier_label = if is_gold { "Gold" } else { "Local" };
             let welcome_toast = format!(
                 "Universal Live: {} ({}) - {} amigos",
@@ -1617,7 +1880,10 @@ fn dispatch_request(
                     "reputationStars": profile.reputation_stars,
                     "motto": profile.motto,
                     "bio": profile.bio,
+                    "realName": real_name,
+                    "location": location,
                     "gamerZone": profile.gamer_zone,
+                    "gamerZoneCode": gamer_zone_to_xbox_code(profile.gamer_zone),
                     "subscriptionState": profile.subscription_state,
                     "nativeSyncStatus": profile.native_sync_status,
                     "isGold": is_gold,
@@ -1700,6 +1966,7 @@ fn dispatch_request(
                 })
                 .collect();
             let is_gold = profile.subscription_state.enables_social_features();
+            let (real_name, location) = extract_profile_extended_fields(&profile.settings_json);
 
             HttpResponse::ok_json(&serde_json::json!({
                 "officialMicrosoftLive": false,
@@ -1714,7 +1981,10 @@ fn dispatch_request(
                     "reputationStars": profile.reputation_stars,
                     "motto": profile.motto,
                     "bio": profile.bio,
+                    "realName": real_name,
+                    "location": location,
                     "gamerZone": profile.gamer_zone,
+                    "gamerZoneCode": gamer_zone_to_xbox_code(profile.gamer_zone),
                     "subscriptionState": profile.subscription_state,
                     "nativeSyncStatus": profile.native_sync_status,
                     "isGold": is_gold,
@@ -1737,6 +2007,87 @@ fn dispatch_request(
                 "recentAchievements": achievements.iter().take(20).collect::<Vec<_>>(),
                 "allProfiles": all_profiles,
             }))
+        }
+
+        ("POST", "/api/v1/console/profile/settings") => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return HttpResponse::error(400, "Bad Request", "JSON inválido no corpo");
+            };
+            let xuid_opt = payload.get("xuid").and_then(serde_json::Value::as_str);
+            let Some(profile) = resolve_console_profile(&live_repo, xuid_opt) else {
+                return HttpResponse::error(404, "Not Found", "perfil ativo não encontrado");
+            };
+            if let Err(resp) = enforce_profile_ownership(authed_profile_id.as_deref(), &profile) {
+                return resp;
+            }
+            let next_gamertag = payload
+                .get("gamertag")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&profile.gamertag)
+                .to_string();
+            let next_motto = payload
+                .get("motto")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| clamp_trimmed_chars(s, 21))
+                .unwrap_or_else(|| profile.motto.clone());
+            let next_bio = payload
+                .get("bio")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| clamp_trimmed_chars(s, 499))
+                .unwrap_or_else(|| profile.bio.clone());
+            let next_zone = match parse_gamer_zone_from_console(
+                payload.get("gamerZone").and_then(serde_json::Value::as_str),
+                payload
+                    .get("gamerZoneCode")
+                    .and_then(serde_json::Value::as_i64),
+                profile.gamer_zone,
+            ) {
+                Ok(z) => z,
+                Err(err) => return HttpResponse::error(400, "Bad Request", &err.to_string()),
+            };
+            let real_name_opt = payload.get("realName").and_then(serde_json::Value::as_str);
+            let location_opt = payload.get("location").and_then(serde_json::Value::as_str);
+            let next_settings_json =
+                merge_profile_extended_fields(&profile.settings_json, real_name_opt, location_opt);
+            match live_repo.update_profile_identity(
+                &profile.id,
+                &next_gamertag,
+                &next_motto,
+                &next_bio,
+                next_zone,
+                None,
+                Some(&next_settings_json),
+            ) {
+                Ok(updated) => {
+                    let (real_name, location) =
+                        extract_profile_extended_fields(&updated.settings_json);
+                    HttpResponse::ok_json(&serde_json::json!({
+                        "officialMicrosoftLive": false,
+                        "updated": true,
+                        "profile": {
+                            "id": updated.id,
+                            "xuid": updated.xuid,
+                            "onlineXuid": derive_independent_online_xuid(&updated.xuid),
+                            "gamertag": updated.gamertag,
+                            "motto": updated.motto,
+                            "bio": updated.bio,
+                            "realName": real_name,
+                            "location": location,
+                            "gamerZone": updated.gamer_zone,
+                            "gamerZoneCode": gamer_zone_to_xbox_code(updated.gamer_zone),
+                            "gamerscore": updated.gamerscore,
+                            "reputationStars": updated.reputation_stars,
+                        }
+                    }))
+                }
+                Err(DomainError::Validation(msg)) => {
+                    HttpResponse::error(400, "Bad Request", &msg)
+                }
+                Err(DomainError::Conflict(msg)) => HttpResponse::error(409, "Conflict", &msg),
+                Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
+            }
         }
 
         ("GET", "/api/v1/console/friends") => {
@@ -1774,12 +2125,25 @@ fn dispatch_request(
                                 "Avatar local".to_string()
                             }
                         });
+                    let linked_profile = f
+                        .friend_profile_id
+                        .as_deref()
+                        .and_then(|pid| all_profiles.iter().find(|p| p.id == pid));
+                    let (friend_real_name, friend_location) = linked_profile
+                        .map(|lp| extract_profile_extended_fields(&lp.settings_json))
+                        .unwrap_or_default();
                     serde_json::json!({
                         "id": f.id,
                         "friendProfileId": f.friend_profile_id,
                         "xuid": f.friend_xuid,
                         "gamertag": f.friend_gamertag,
                         "gamerscore": f.gamerscore,
+                        "reputationStars": linked_profile.map(|lp| lp.reputation_stars).unwrap_or(5),
+                        "gamerZone": linked_profile.map(|lp| lp.gamer_zone.as_str()).unwrap_or("recreation"),
+                        "motto": linked_profile.map(|lp| lp.motto.as_str()).unwrap_or(""),
+                        "bio": linked_profile.map(|lp| lp.bio.as_str()).unwrap_or(""),
+                        "realName": friend_real_name,
+                        "location": friend_location,
                         "presenceState": f.presence_state,
                         "currentActivity": f.current_activity,
                         "avatarSummary": av_summary,
@@ -6253,6 +6617,92 @@ fn dispatch_dynamic_route(
                         ));
                         return resp;
                     }
+                    let collect_related_extras = |current_id: &str,
+                                                  title_id_opt: Option<&str>|
+                     -> Vec<EpixMarketplaceItem> {
+                        let Some(target_tid) = title_id_opt
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_uppercase)
+                        else {
+                            return Vec::new();
+                        };
+                        all_items
+                            .iter()
+                            .filter(|other| {
+                                other.is_available
+                                    && other.install_target_kind != "metadata_only"
+                                    && other.id != current_id
+                                    && other
+                                        .title_id_hex
+                                        .as_deref()
+                                        .map(|t| t.trim().eq_ignore_ascii_case(&target_tid))
+                                        .unwrap_or(false)
+                            })
+                            .map(to_epix_marketplace_item)
+                            .collect()
+                    };
+
+                    if let Some(game_xml) = mkt_rest.strip_prefix("game/") {
+                        let idx_str = game_xml.trim_end_matches(".xml");
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if let Some(game) = snap.featured_games.get(idx) {
+                                let cover_rel = if game.cover_url_path.trim().is_empty() {
+                                    let ext = if game.cover_ext.eq_ignore_ascii_case("jpg")
+                                        || game.cover_ext.eq_ignore_ascii_case("jpeg")
+                                    {
+                                        "jpg"
+                                    } else {
+                                        "png"
+                                    };
+                                    format!("covers/games-{idx}.{ext}")
+                                } else {
+                                    game.cover_url_path.clone()
+                                };
+                                let epix_it = EpixMarketplaceItem {
+                                    id: game
+                                        .marketplace_item_id
+                                        .clone()
+                                        .unwrap_or_else(|| format!("local-game-{idx}")),
+                                    slug: format!("local-game-{idx}"),
+                                    title: game.title.clone(),
+                                    subtitle: game.subtitle.clone(),
+                                    description: game.description.clone(),
+                                    publisher: game.publisher.clone(),
+                                    category: "games".to_string(),
+                                    content_type: game.content_type.clone(),
+                                    title_id_hex: game.title_id_hex.clone(),
+                                    media_id_hex: None,
+                                    version: "1.0".to_string(),
+                                    file_size_bytes: game.file_size_bytes,
+                                    compatibility_status: "verified".to_string(),
+                                    owned: true,
+                                    installed: true,
+                                    has_real_thumb: true,
+                                    cover_url_override: Some(cover_rel),
+                                    is_local_library_game: game.marketplace_item_id.is_none(),
+                                };
+                                let extras = collect_related_extras(
+                                    &epix_it.id,
+                                    epix_it.title_id_hex.as_deref(),
+                                );
+                                let mut resp = HttpResponse::xml(
+                                    build_marketplace_item_detail_manifest_xml(
+                                        &epix_it, &extras, &snap,
+                                    ),
+                                    head_only,
+                                );
+                                add_no_cache(&mut resp);
+                                return resp;
+                            }
+                        }
+                        let mut resp = HttpResponse::xml(
+                            build_marketplace_submanifest_xml(&snap),
+                            head_only,
+                        );
+                        add_no_cache(&mut resp);
+                        return resp;
+                    }
                     if let Some(item_xml) = mkt_rest.strip_prefix("item/") {
                         let item_id = item_xml.trim_end_matches(".xml");
                         if let Some(item) = all_items
@@ -6260,8 +6710,14 @@ fn dispatch_dynamic_route(
                             .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
                         {
                             let epix_it = to_epix_marketplace_item(item);
+                            let extras = collect_related_extras(
+                                &item.id,
+                                item.title_id_hex.as_deref(),
+                            );
                             let mut resp = HttpResponse::xml(
-                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap),
+                                build_marketplace_item_detail_manifest_xml(
+                                    &epix_it, &extras, &snap,
+                                ),
                                 head_only,
                             );
                             add_no_cache(&mut resp);
@@ -6281,7 +6737,13 @@ fn dispatch_dynamic_route(
                             .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
                             .map(|it| {
                                 let epix_it = to_epix_marketplace_item(it);
-                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap)
+                                let extras = collect_related_extras(
+                                    &it.id,
+                                    it.title_id_hex.as_deref(),
+                                );
+                                build_marketplace_item_detail_manifest_xml(
+                                    &epix_it, &extras, &snap,
+                                )
                             })
                             .unwrap_or_else(|| build_marketplace_submanifest_xml(&snap));
                         let mut resp = HttpResponse::xml(xml, head_only);
@@ -6299,7 +6761,13 @@ fn dispatch_dynamic_route(
                             .find(|i| i.id == item_id || i.slug.eq_ignore_ascii_case(item_id))
                             .map(|it| {
                                 let epix_it = to_epix_marketplace_item(it);
-                                build_marketplace_item_detail_manifest_xml(&epix_it, &snap)
+                                let extras = collect_related_extras(
+                                    &it.id,
+                                    it.title_id_hex.as_deref(),
+                                );
+                                build_marketplace_item_detail_manifest_xml(
+                                    &epix_it, &extras, &snap,
+                                )
                             })
                             .unwrap_or_else(|| build_marketplace_submanifest_xml(&snap));
                         let mut resp = HttpResponse::xml(xml, head_only);
@@ -6386,6 +6854,18 @@ fn dispatch_dynamic_route(
                                     .map(|i| to_epix_marketplace_item(i))
                                     .collect(),
                             ),
+                            "cat-all.xml" => {
+                                let mut sorted: Vec<EpixMarketplaceItem> = real_pkg_items
+                                    .iter()
+                                    .map(|i| to_epix_marketplace_item(i))
+                                    .collect();
+                                sorted.sort_by(|a, b| {
+                                    a.title
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.title.to_ascii_lowercase())
+                                });
+                                ("all", "Catalogo A - Z", sorted)
+                            }
                             _ => (
                                 "all",
                                 "Loja Xbox",

@@ -938,7 +938,7 @@ fn phase6_universal_live_epix_dynamic_tiles_isolation_audit_and_party_presence()
     assert!(epix_xml.contains("epix://Template20HD.xur"));
     assert!(epix_xml.contains("<param>search:</param>"));
     assert!(epix_xml.contains("epix://Template1HD.xur"));
-    assert!(epix_xml.contains("epix://Template3HD.xur"));
+    assert!(epix_xml.contains("epix://Template18HD.xur"));
     assert!(epix_xml.contains("epix://Template8HD.xur"));
     assert!(epix_xml.contains("epix://Template19HD.xur"));
     assert!(epix_xml.contains("epix://template6hd.xur"));
@@ -1850,6 +1850,184 @@ fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
         .join("00009000")
         .join("0000100099990001AABBCCDD")
         .is_file());
+
+    hub.shutdown();
+}
+
+#[test]
+fn retail_17559_fidelity_profile_settings_and_games_highlights_persist_end_to_end() {
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+
+    let hub = IsolatedHubInstance::start("FidelityNode", 0, 0, 0, 0);
+    let connected_repo = XboxConnectedRepository::new(hub.db.clone());
+
+    let p_a = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "FidelityHero".into(),
+            custom_xuid: Some("E0300000CCDD0001".into()),
+            motto: Some("Lema Inicial".into()),
+            bio: Some("Bio inicial".into()),
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create profile A");
+    let _p_b = hub
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "FidelityOther".into(),
+            custom_xuid: Some("E0300000CCDD0002".into()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Family),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("create profile B");
+
+    let bearer = "uch_xl_fidelity_test_token";
+    connected_repo
+        .create_auth_session(&p_a.id, bearer, "FidelityIntTest", 2)
+        .expect("create bearer session");
+    let auth_hdr = format!("Bearer {bearer}");
+
+    // 1. Update all Retail 17559 Edit Profile fields via POST /api/v1/console/profile/settings
+    let (up_st, up_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/profile/settings",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            &serde_json::json!({
+                "xuid": "E0300000CCDD0001",
+                "motto": "XBOX 360 RULES",
+                "realName": "Carlos Silva",
+                "location": "Sao Paulo, BR",
+                "bio": "Fa de Xbox 360 desde 2005",
+                "gamerZoneCode": 2
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(up_st, 200, "profile settings update failed: {up_body}");
+    let up_json: serde_json::Value = serde_json::from_str(&up_body).unwrap();
+    assert_eq!(up_json["updated"], true);
+    assert_eq!(up_json["profile"]["motto"], "XBOX 360 RULES");
+    assert_eq!(up_json["profile"]["realName"], "Carlos Silva");
+    assert_eq!(up_json["profile"]["location"], "Sao Paulo, BR");
+    assert_eq!(up_json["profile"]["bio"], "Fa de Xbox 360 desde 2005");
+    assert_eq!(up_json["profile"]["gamerZoneCode"], 2);
+    assert_eq!(up_json["profile"]["gamerZone"], "pro");
+
+    // 2. Verify persistence in GET /api/v1/console/bootstrap & /api/v1/console/profile
+    let (bs_st, bs_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/bootstrap?xuid=E0300000CCDD0001",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(bs_st, 200, "bootstrap failed: {bs_body}");
+    let bs_json: serde_json::Value = serde_json::from_str(&bs_body).unwrap();
+    assert_eq!(bs_json["profile"]["motto"], "XBOX 360 RULES");
+    assert_eq!(bs_json["profile"]["realName"], "Carlos Silva");
+    assert_eq!(bs_json["profile"]["location"], "Sao Paulo, BR");
+    assert_eq!(bs_json["profile"]["bio"], "Fa de Xbox 360 desde 2005");
+    assert_eq!(bs_json["profile"]["gamerZoneCode"], 2);
+
+    // 3. Cross-profile ownership enforcement MUST return 403 Forbidden
+    let (forb_st, _) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "POST",
+        "/api/v1/console/profile/settings",
+        &[("Authorization", &auth_hdr)],
+        Some(
+            &serde_json::json!({
+                "xuid": "E0300000CCDD0002",
+                "motto": "Hijacked"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(forb_st, 403, "cross-profile write must be blocked");
+
+    // 4. Verify Games tab Template18HD + system app exclusion (584D07D1) + exact Marketplace links
+    let cache_covers = hub._dir.path().join("cache").join("covers");
+    std::fs::create_dir_all(&cache_covers).expect("create covers cache");
+    let game_cover = cache_covers.join("minecraft_real.png");
+    let avatar_icon = cache_covers.join("avatar_sys.png");
+    let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82";
+    std::fs::write(&game_cover, valid_png).expect("write game cover");
+    std::fs::write(&avatar_icon, valid_png).expect("write avatar icon");
+
+    hub.db
+        .with_connection_mut(|conn| {
+            let xbox360_id: String = conn
+                .query_row("SELECT id FROM consoles WHERE slug = 'xbox360'", [], |r| {
+                    r.get(0)
+                })
+                .expect("xbox360 console id");
+            let now = "2026-11-30T12:00:00Z";
+            conn.execute(
+                "INSERT INTO games (id, console_id, canonical_key, title, description, developer, publisher, genre, cover_path, metadata_source, install_state, completion_percent, created_at, updated_at)
+                 VALUES ('game-mc-1', ?1, 'minecraft-xbox-360', 'Minecraft: Xbox 360 Edition', 'Sandbox Xbox 360', '4J Studios', 'Mojang', 'Sandbox', ?2, 'local_scan', 'installed', 0, ?3, ?3)",
+                rusqlite::params![xbox360_id, game_cover.to_string_lossy().to_string(), now],
+            )
+            .expect("insert real xbox360 game");
+            // Seed Avatar Editor (584D07D1) in xbox_live_profile_titles — MUST be excluded from highlights!
+            conn.execute(
+                "INSERT INTO xbox_live_profile_titles (id, profile_id, title_id_hex, title_name, icon_path, achievements_unlocked, achievements_total, gamerscore_earned, gamerscore_possible, playtime_seconds, last_played_at, source_origin, updated_at)
+                 VALUES ('pt-avatar', ?1, '584D07D1', 'Editor de Avatar', ?2, 0, 0, 0, 0, 0, ?3, 'emulator', ?3)",
+                rusqlite::params![p_a.id, avatar_icon.to_string_lossy().to_string(), now],
+            )
+            .expect("insert system avatar title");
+            Ok(())
+        })
+        .expect("seed game and system title");
+
+    let (dash_st, dash_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/pt-BR/dashhome.xml?xuid=E0300000CCDD0001",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(dash_st, 200);
+    assert!(dash_xml.contains("epix://Template18HD.xur"));
+    assert!(dash_xml.contains("Minecraft: Xbox 360 Edition"));
+    assert!(
+        !dash_xml.contains("Editor de Avatar"),
+        "system app 584D07D1 leaked into Games/Home highlights!"
+    );
+    assert!(dash_xml.contains("/api/v1/universal-live/epix/marketplace/game/0.xml"));
+
+    // 5. Clicking highlight opens exact 4-tab REF-4 Marketplace product page!
+    let (det_st, det_xml) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/universal-live/epix/marketplace/game/0.xml?xuid=E0300000CCDD0001",
+        &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(det_st, 200);
+    assert!(det_xml.contains("Minecraft: Xbox 360 Edition"));
+    assert!(det_xml.contains("<description>visão geral</description>"));
+    assert!(det_xml.contains("<description>detalhes</description>"));
+    assert!(det_xml.contains("<description>extras</description>"));
+    assert!(det_xml.contains("<description>galeria</description>"));
+    assert!(det_xml.contains("Gratis (0 MSP)"));
+    assert!(!det_xml.contains("xboxlive.com"));
+    assert!(!det_xml.contains("microsoft.com"));
 
     hub.shutdown();
 }
