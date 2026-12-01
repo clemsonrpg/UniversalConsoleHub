@@ -439,10 +439,10 @@ index 7f0d4c0..75171c2 100644
  #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_
 diff --git a/src/xenia/kernel/uch_live_bridge.cc b/src/xenia/kernel/uch_live_bridge.cc
 new file mode 100644
-index 0000000..04f4adb
+index 0000000..1a345d7
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.cc
-@@ -0,0 +1,7401 @@
+@@ -0,0 +1,9559 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -496,6 +496,7 @@ index 0000000..04f4adb
 +#include "third_party/rapidjson/include/rapidjson/writer.h"
 +
 +#include "xenia/base/byte_order.h"
++#include "xenia/base/filesystem.h"
 +#include "xenia/base/logging.h"
 +#include "xenia/base/memory.h"
 +#include "xenia/base/platform.h"
@@ -566,7 +567,17 @@ index 0000000..04f4adb
 +  uint64_t xuid = 0;
 +  std::string gamertag;
 +  std::string presence;
++  std::string current_activity;
++  std::string motto;
++  std::string bio;
++  std::string real_name;
++  std::string location;
++  std::string gamer_zone;
++  int64_t gamerscore = 0;
++  int32_t reputation_stars = 5;
 +  bool is_online = false;
++  bool is_pending_request = false;
++  bool is_incoming_request = false;
 +};
 +
 +struct BridgeState {
@@ -576,6 +587,13 @@ index 0000000..04f4adb
 +  UchConnectionState conn;
 +  int64_t titles_played_count = 0;
 +  int64_t achievements_unlocked_count = 0;
++  std::string profile_motto;
++  std::string profile_bio;
++  std::string profile_real_name;
++  std::string profile_location;
++  int32_t profile_gamer_zone_code = 1;  // 1=Rec, 2=Pro, 3=Family, 4=Underground
++  int32_t profile_reputation_stars = 5;
++  bool friends_sort_alpha = false;
 +  std::string last_logged_transition;
 +  std::set<std::string> delivered_notification_ids;
 +  std::set<uint64_t> cached_friend_xuids;
@@ -584,6 +602,32 @@ index 0000000..04f4adb
 +  size_t cached_friends_total = 0;
 +  size_t cached_friends_online = 0;
 +};
++
++int32_t GamerZoneStringToCode(const std::string& zone_str) {
++  if (xe::utf8::equal_case(zone_str, "pro")) return 2;
++  if (xe::utf8::equal_case(zone_str, "family")) return 3;
++  if (xe::utf8::equal_case(zone_str, "underground")) return 4;
++  return 1;  // recreation
++}
++
++bool HasFlashSystemModule(const char* filename) {
++  if (!filename || !filename[0]) return false;
++  std::error_code ec;
++  const std::filesystem::path exe_dir = xe::filesystem::GetExecutableFolder();
++  const std::filesystem::path cwd = std::filesystem::current_path(ec);
++  const std::filesystem::path candidates[] = {
++      exe_dir / "systems" / "17559" / filename,
++      exe_dir / "systems" / "17559" / "_sysext" / "20449700" / filename,
++      cwd / "systems" / "17559" / filename,
++      cwd / "systems" / "17559" / "_sysext" / "20449700" / filename,
++  };
++  for (const auto& p : candidates) {
++    if (std::filesystem::is_regular_file(p, ec)) {
++      return true;
++    }
++  }
++  return false;
++}
 +
 +constexpr uint32_t kUchFriendsEnumHandle = 0x55434846u;  // 'UCHF'
 +
@@ -605,6 +649,7 @@ index 0000000..04f4adb
 +std::atomic<bool> g_in_game{false};
 +std::atomic<uint64_t> g_local_xuid_u64{0};
 +std::atomic<uint64_t> g_online_xuid_u64{0};
++std::atomic<uint64_t> g_pending_gamercard_xuid{0};
 +
 +uint64_t SteadyNowMs() {
 +  return static_cast<uint64_t>(
@@ -1225,6 +1270,7 @@ index 0000000..04f4adb
 +  }
 +  std::set<uint64_t> xuids;
 +  std::vector<CachedFriendCard> cards;
++  std::vector<CachedFriendCard> pending_cards;
 +  size_t total_count = 0;
 +  size_t online_count = 0;
 +  for (const auto& f : doc["friends"].GetArray()) {
@@ -1242,6 +1288,15 @@ index 0000000..04f4adb
 +      card.xuid = fx;
 +      card.gamertag = gt;
 +      card.is_online = is_on;
++      card.current_activity = act;
++      card.gamerscore = JsonInt64(f, "gamerscore");
++      card.reputation_stars =
++          static_cast<int32_t>(JsonInt64(f, "reputationStars", 5));
++      card.gamer_zone = JsonString(f, "gamerZone", "recreation");
++      card.motto = JsonString(f, "motto");
++      card.bio = JsonString(f, "bio");
++      card.real_name = JsonString(f, "realName");
++      card.location = JsonString(f, "location");
 +      if (!act.empty()) {
 +        card.presence = act;
 +      } else if (ps == "in_dashboard") {
@@ -1254,11 +1309,42 @@ index 0000000..04f4adb
 +      cards.push_back(std::move(card));
 +    }
 +  }
++  if (doc.HasMember("incomingRequests") && doc["incomingRequests"].IsArray()) {
++    for (const auto& req : doc["incomingRequests"].GetArray()) {
++      const std::string gt = JsonString(req, "senderGamertag");
++      if (gt.empty()) continue;
++      CachedFriendCard card;
++      card.xuid = ParseHexXuid(JsonString(req, "senderXuid"));
++      card.gamertag = gt;
++      card.presence = "Friend request pending";
++      card.is_online = false;
++      card.is_pending_request = true;
++      card.is_incoming_request = true;
++      pending_cards.push_back(std::move(card));
++    }
++  }
++  if (doc.HasMember("outgoingRequests") && doc["outgoingRequests"].IsArray()) {
++    for (const auto& req : doc["outgoingRequests"].GetArray()) {
++      const std::string gt = JsonString(req, "recipientGamertag");
++      if (gt.empty()) continue;
++      CachedFriendCard card;
++      card.xuid = ParseHexXuid(JsonString(req, "recipientXuid"));
++      card.gamertag = gt;
++      card.presence = "Friend request pending";
++      card.is_online = false;
++      card.is_pending_request = true;
++      card.is_incoming_request = false;
++      pending_cards.push_back(std::move(card));
++    }
++  }
 +  std::stable_sort(cards.begin(), cards.end(),
 +                   [](const CachedFriendCard& a, const CachedFriendCard& b) {
 +                     return a.is_online && !b.is_online;
 +                   });
 +  std::vector<CachedFriendCard> all_friends = cards;
++  for (auto& pc : pending_cards) {
++    all_friends.push_back(std::move(pc));
++  }
 +  if (all_friends.size() > 100u) {
 +    all_friends.resize(100u);
 +  }
@@ -1780,6 +1866,34 @@ index 0000000..04f4adb
 +          JsonInt64(p, "titlesPlayedCount", g_state.titles_played_count);
 +      g_state.achievements_unlocked_count = JsonInt64(
 +          p, "achievementsUnlockedCount", g_state.achievements_unlocked_count);
++      if (p.HasMember("motto")) {
++        g_state.profile_motto = JsonString(p, "motto", g_state.profile_motto);
++      }
++      if (p.HasMember("bio")) {
++        g_state.profile_bio = JsonString(p, "bio", g_state.profile_bio);
++      }
++      if (p.HasMember("realName")) {
++        g_state.profile_real_name =
++            JsonString(p, "realName", g_state.profile_real_name);
++      }
++      if (p.HasMember("location")) {
++        g_state.profile_location =
++            JsonString(p, "location", g_state.profile_location);
++      }
++      if (p.HasMember("gamerZoneCode")) {
++        const int64_t zc = JsonInt64(p, "gamerZoneCode", 1);
++        if (zc >= 1 && zc <= 4) {
++          g_state.profile_gamer_zone_code = static_cast<int32_t>(zc);
++        }
++      } else if (p.HasMember("gamerZone")) {
++        g_state.profile_gamer_zone_code =
++            GamerZoneStringToCode(JsonString(p, "gamerZone", "recreation"));
++      }
++      if (p.HasMember("reputationStars")) {
++        const int64_t rep = JsonInt64(p, "reputationStars", 5);
++        g_state.profile_reputation_stars =
++            static_cast<int32_t>(std::clamp<int64_t>(rep, 0, 5));
++      }
 +      c.presence_state = JsonString(p, "presenceState", "online");
 +      c.virtual_gold_active = JsonBool(p, "isGold", c.virtual_gold_active);
 +      c.is_offline = (c.presence_state == "offline");
@@ -1847,6 +1961,7 @@ index 0000000..04f4adb
 +
 +// Forward declarations for interactive native console blades
 +void RunProfileBlade(xe::Emulator* emulator);
++void RunFriendGamerCardBlade(xe::Emulator* emulator, uint64_t target_xuid);
 +void RunAchievementsBlade(xe::Emulator* emulator);
 +void RunFriendsBlade(xe::Emulator* emulator);
 +void RunFriendRequestsBlade(xe::Emulator* emulator);
@@ -2400,8 +2515,69 @@ index 0000000..04f4adb
 +  }
 +}
 +
++void RunFriendGamerCardBlade(xe::Emulator* emulator, uint64_t target_xuid) {
++  RefreshFriendsCacheFromHub();
++  CachedFriendCard found;
++  bool has_card = false;
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    for (const auto& c : g_state.cached_all_friends) {
++      if (target_xuid != 0ull && c.xuid == target_xuid) {
++        found = c;
++        has_card = true;
++        break;
++      }
++    }
++  }
++  if (!has_card) {
++    RunProfileBlade(emulator);
++    return;
++  }
++  const std::string fxuid_hex = fmt::format("{:016X}", found.xuid);
++  const std::string body = fmt::format(
++      "Gamertag: {} ({}G)\n"
++      "Status: {} | Rep: {}/5 | Zona: {}\n"
++      "Atividade: {}\n"
++      "{}{}{}{}",
++      found.gamertag, found.gamerscore,
++      found.is_online ? "Online" : "Offline", found.reputation_stars,
++      found.gamer_zone.empty() ? "recreation" : found.gamer_zone,
++      found.presence.empty() ? "Offline" : found.presence,
++      found.motto.empty() ? "" : ("Lema: " + found.motto + "\n"),
++      found.real_name.empty() ? "" : ("Nome: " + found.real_name + "\n"),
++      found.location.empty() ? "" : ("Local: " + found.location + "\n"),
++      found.bio.empty() ? "" : ("Bio: " + found.bio.substr(0, 120)));
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator, "Perfil - " + found.gamertag, body,
++      {"Comparar Jogos", "Enviar Mensagem", "Convidar p/ Party"});
++  if (btn == 0) {
++    RunCompareAchievementsBlade(emulator, fxuid_hex, found.gamertag);
++  } else if (btn == 1) {
++    RunComposeMessageBlade(emulator, found.gamertag);
++  } else if (btn == 2) {
++    const std::string pay = fmt::format(
++        "{{\"xuid\":{},\"recipientGamertag\":{},\"recipientXuid\":{},"
++        "\"message\":\"Convite de Party pelo Xbox 360\"}}",
++        EscapeJsonString(ActiveXuidValue()), EscapeJsonString(found.gamertag),
++        EscapeJsonString(fxuid_hex));
++    const HttpResult pi =
++        HttpRequestLocalHub("POST", "/api/v1/console/party/invite", pay);
++    if (pi.ok) {
++      RefreshPartyCacheFromHub();
++      QueueNativeToast(emulator, 2u, "Convite de Party enviado: " + found.gamertag);
++    } else {
++      QueueNativeToast(emulator, 12u, "Falha ao convidar para Party");
++    }
++  }
++}
++
++void RunPendingFriendGamerCardBlade(xe::Emulator* emulator) {
++  const uint64_t xuid = g_pending_gamercard_xuid.exchange(0ull);
++  RunFriendGamerCardBlade(emulator, xuid);
++}
++
 +void RunFriendsBlade(xe::Emulator* emulator) {
-+  for (int refresh_loop = 0; refresh_loop < 10 && !g_stop.load();
++  for (int refresh_loop = 0; refresh_loop < 14 && !g_stop.load();
 +       ++refresh_loop) {
 +    const HttpResult r = HttpRequestLocalHub(
 +        "GET", "/api/v1/console/friends" + ActiveXuidQuery());
@@ -2421,86 +2597,162 @@ index 0000000..04f4adb
 +    const int64_t in_req_cnt = JsonInt64(doc, "pendingRequestsCount");
 +    const int64_t out_req_cnt = JsonInt64(doc, "outgoingRequestsCount");
 +
-+    std::string body = fmt::format(
-+        "Amigos: {} online / {} total\n"
-+        "Pedidos recebidos: {} | Enviados: {}\n\n",
-+        online_cnt, total_cnt, in_req_cnt, out_req_cnt);
++    bool sort_alpha = false;
++    {
++      std::lock_guard<std::mutex> lock(g_state.mu);
++      sort_alpha = g_state.friends_sort_alpha;
++    }
 +
-+    std::vector<std::tuple<std::string, std::string, std::string, std::string,
-+                           int64_t, std::string, std::string>>
-+        friends_list;
++    struct FriendEntry {
++      std::string id;
++      std::string gamertag;
++      std::string presence;
++      std::string activity;
++      int64_t gamerscore = 0;
++      std::string avatar;
++      std::string xuid;
++      int64_t rep_stars = 5;
++      std::string gamer_zone;
++      std::string motto;
++      std::string real_name;
++      std::string location;
++      std::string bio;
++      bool is_online = false;
++    };
++    std::vector<FriendEntry> friends_list;
 +    if (doc.HasMember("friends") && doc["friends"].IsArray()) {
-+      const auto& arr = doc["friends"].GetArray();
-+      if (arr.Empty()) {
-+        body += "Nenhum amigo real cadastrado ainda neste perfil.\n"
-+                "Use 'Pedidos & Adicionar' para adicionar usuarios reais do Hub.";
-+      } else {
-+        size_t shown = 0;
-+        for (const auto& f : arr) {
-+          const std::string fid = JsonString(f, "id");
-+          const std::string gt = JsonString(f, "gamertag", "Jogador");
-+          const std::string pres = JsonString(f, "presenceState", "offline");
-+          const std::string act = JsonString(f, "currentActivity");
-+          const int64_t gs = JsonInt64(f, "gamerscore");
-+          const std::string av = JsonString(f, "avatarSummary", "Avatar local");
-+          const std::string fxuid = JsonString(f, "xuid");
-+          friends_list.emplace_back(fid, gt, pres, act, gs, av, fxuid);
-+          if (shown < 5) {
-+            body += fmt::format("- {} [{}] {}G", gt, pres, gs);
-+            if (!act.empty()) body += " - " + act.substr(0, 28);
-+            body += "\n";
-+            ++shown;
-+          }
++      for (const auto& f : doc["friends"].GetArray()) {
++        FriendEntry fe;
++        fe.id = JsonString(f, "id");
++        fe.gamertag = JsonString(f, "gamertag", "Jogador");
++        fe.presence = JsonString(f, "presenceState", "offline");
++        fe.activity = JsonString(f, "currentActivity");
++        fe.gamerscore = JsonInt64(f, "gamerscore");
++        fe.avatar = JsonString(f, "avatarSummary", "Avatar local");
++        fe.xuid = JsonString(f, "xuid");
++        fe.rep_stars = JsonInt64(f, "reputationStars", 5);
++        fe.gamer_zone = JsonString(f, "gamerZone", "recreation");
++        fe.motto = JsonString(f, "motto");
++        fe.real_name = JsonString(f, "realName");
++        fe.location = JsonString(f, "location");
++        fe.bio = JsonString(f, "bio");
++        fe.is_online = (fe.presence == "online" || fe.presence == "playing" ||
++                        fe.presence == "in_dashboard");
++        friends_list.push_back(std::move(fe));
++      }
++    }
++    if (sort_alpha) {
++      std::stable_sort(friends_list.begin(), friends_list.end(),
++                       [](const FriendEntry& a, const FriendEntry& b) {
++                         return xe::utf8::lower_ascii(a.gamertag) <
++                                xe::utf8::lower_ascii(b.gamertag);
++                       });
++    } else {
++      std::stable_sort(friends_list.begin(), friends_list.end(),
++                       [](const FriendEntry& a, const FriendEntry& b) {
++                         if (a.is_online != b.is_online) {
++                           return a.is_online && !b.is_online;
++                         }
++                         return xe::utf8::lower_ascii(a.gamertag) <
++                                xe::utf8::lower_ascii(b.gamertag);
++                       });
++    }
++
++    std::string body = fmt::format(
++        "Amigos ({} Online / {} Total) | Pedidos: {} rec / {} env\n"
++        "Ordem: {}\n\n",
++        online_cnt, total_cnt, in_req_cnt, out_req_cnt,
++        sort_alpha ? "Alfabetica (A - Z)" : "Status Online");
++
++    size_t shown = 0;
++    for (const auto& fe : friends_list) {
++      if (shown >= 5) break;
++      const char* status_tag = fe.is_online ? "Online" : "Offline";
++      body += fmt::format("- {} [{}] {}G", fe.gamertag, status_tag,
++                          fe.gamerscore);
++      if (!fe.activity.empty()) {
++        body += " - " + fe.activity.substr(0, 26);
++      }
++      body += "\n";
++      ++shown;
++    }
++    if (shown < 5 && doc.HasMember("incomingRequests") &&
++        doc["incomingRequests"].IsArray()) {
++      for (const auto& req : doc["incomingRequests"].GetArray()) {
++        if (shown >= 5) break;
++        const std::string sgt = JsonString(req, "senderGamertag");
++        if (!sgt.empty()) {
++          body += fmt::format("- {} [Pedido pendente]\n", sgt);
++          ++shown;
 +        }
 +      }
 +    }
++    if (shown < 5 && doc.HasMember("outgoingRequests") &&
++        doc["outgoingRequests"].IsArray()) {
++      for (const auto& req : doc["outgoingRequests"].GetArray()) {
++        if (shown >= 5) break;
++        const std::string rgt = JsonString(req, "recipientGamertag");
++        if (!rgt.empty()) {
++          body += fmt::format("- {} [Pedido enviado]\n", rgt);
++          ++shown;
++        }
++      }
++    }
++    if (shown == 0) {
++      body += "Nenhum amigo cadastrado neste perfil ainda.\n"
++              "Use 'Adicionar / Pedidos' para adicionar jogadores reais.";
++    }
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
-+        emulator, "Amigos", body,
-+        {friends_list.empty() ? "Atualizar" : "Gerenciar Amigos",
-+         "Pedidos & Adicionar", "Rede Local (LAN)"});
++        emulator, fmt::format("Amigos ({} Online)", online_cnt), body,
++        {friends_list.empty() ? "Atualizar" : "Ver Amigos",
++         "Adicionar / Pedidos", "Ordenar / Social"});
 +    if (btn == 0) {
 +      if (friends_list.empty()) {
 +        continue;
 +      }
-+      // Interactive per-friend management (Message / Party Invite / Remove / Block / Next)
 +      size_t idx = 0;
 +      for (int fstep = 0; fstep < 16 && !g_stop.load(); ++fstep) {
-+        const auto& [fid, gt, pres, act, gs, av, fxuid] = friends_list[idx];
++        const auto& fe = friends_list[idx];
 +        const std::string fbody = fmt::format(
-+            "Amigo {} de {}\n\n"
-+            "Gamertag: {} ({}G)\n"
-+            "Presenca: {}\n"
-+            "Atividade / Jogo: {}\n"
-+            "Avatar: {}",
-+            idx + 1, friends_list.size(), gt, gs, pres,
-+            act.empty() ? "Nenhuma atividade" : act, av);
++            "Amigo {} de {} | {} ({}G)\n"
++            "Status: {} | Rep: {}/5 | Zona: {}\n"
++            "Atividade: {}\n"
++            "Avatar: {}\n"
++            "{}{}{}",
++            idx + 1, friends_list.size(), fe.gamertag, fe.gamerscore,
++            fe.is_online ? "Online" : "Offline", fe.rep_stars, fe.gamer_zone,
++            fe.activity.empty() ? "Nenhuma atividade" : fe.activity, fe.avatar,
++            fe.motto.empty() ? "" : ("Lema: " + fe.motto + "\n"),
++            fe.location.empty() ? "" : ("Local: " + fe.location + "\n"),
++            fe.bio.empty() ? "" : ("Bio: " + fe.bio.substr(0, 80)));
 +        const int fbtn = ShowNativeMessageBoxBlocking(
-+            emulator, "Amigo - " + gt, fbody,
++            emulator, "Amigo - " + fe.gamertag, fbody,
 +            {"Comparar Jogos", "Enviar Mensagem", "Mais Opcoes"});
 +        if (fbtn == 0) {
-+          RunCompareAchievementsBlade(emulator, fxuid, gt);
++          RunCompareAchievementsBlade(emulator, fe.xuid, fe.gamertag);
 +          continue;
 +        } else if (fbtn == 1) {
-+          RunComposeMessageBlade(emulator, gt);
++          RunComposeMessageBlade(emulator, fe.gamertag);
 +          break;
 +        } else if (fbtn == 2) {
 +          const int mbtn = ShowNativeMessageBoxBlocking(
-+              emulator, "Acoes - " + gt,
-+              fmt::format("Escolha uma acao para {}:", gt),
++              emulator, "Acoes - " + fe.gamertag,
++              fmt::format("Escolha uma acao para {}:", fe.gamertag),
 +              {"Convidar p/ Party", "Remover Amigo",
 +               friends_list.size() > 1 ? "Proximo Amigo" : "Bloquear Usuario"});
 +          if (mbtn == 0) {
 +            const std::string pay = fmt::format(
 +                "{{\"xuid\":{},\"recipientGamertag\":{},\"recipientXuid\":{},"
 +                "\"message\":\"Convite de Party pelo Xbox 360 Guide\"}}",
-+                EscapeJsonString(ActiveXuidValue()), EscapeJsonString(gt),
-+                EscapeJsonString(fxuid));
++                EscapeJsonString(ActiveXuidValue()),
++                EscapeJsonString(fe.gamertag), EscapeJsonString(fe.xuid));
 +            const HttpResult pi =
 +                HttpRequestLocalHub("POST", "/api/v1/console/party/invite", pay);
 +            if (pi.ok) {
 +              RefreshPartyCacheFromHub();
-+              QueueNativeToast(emulator, 2u, "Convite de Party enviado: " + gt);
++              QueueNativeToast(emulator, 2u,
++                               "Convite de Party enviado: " + fe.gamertag);
 +            } else {
 +              QueueNativeToast(emulator, 12u, "Falha ao convidar para Party");
 +            }
@@ -2508,12 +2760,12 @@ index 0000000..04f4adb
 +          } else if (mbtn == 1) {
 +            const std::string payload = fmt::format(
 +                "{{\"xuid\":{},\"friendId\":{}}}",
-+                EscapeJsonString(ActiveXuidValue()), EscapeJsonString(fid));
++                EscapeJsonString(ActiveXuidValue()), EscapeJsonString(fe.id));
 +            const HttpResult rm = HttpRequestLocalHub(
 +                "POST", "/api/v1/console/friends/remove", payload);
 +            if (rm.ok) {
 +              RefreshFriendsCacheFromHub();
-+              QueueNativeToast(emulator, 1u, "Amigo removido: " + gt);
++              QueueNativeToast(emulator, 1u, "Amigo removido: " + fe.gamertag);
 +            }
 +            break;
 +          } else if (mbtn == 2 && friends_list.size() > 1) {
@@ -2524,12 +2776,13 @@ index 0000000..04f4adb
 +                "{{\"xuid\":{},\"targetXuid\":{},\"targetGamertag\":{},"
 +                "\"reason\":\"Bloqueado pelo Xbox Guide\"}}",
 +                EscapeJsonString(ActiveXuidValue()),
-+                EscapeJsonString(fxuid.empty() ? gt : fxuid),
-+                EscapeJsonString(gt));
++                EscapeJsonString(fe.xuid.empty() ? fe.gamertag : fe.xuid),
++                EscapeJsonString(fe.gamertag));
 +            const HttpResult bl = HttpRequestLocalHub(
 +                "POST", "/api/v1/console/friends/block", payload);
 +            if (bl.ok) {
-+              QueueNativeToast(emulator, 12u, "Usuario bloqueado: " + gt);
++              QueueNativeToast(emulator, 12u,
++                               "Usuario bloqueado: " + fe.gamertag);
 +            }
 +            break;
 +          } else {
@@ -2544,7 +2797,31 @@ index 0000000..04f4adb
 +      RunFriendRequestsBlade(emulator);
 +      continue;
 +    } else if (btn == 2) {
-+      RunLanNetworkBlade(emulator);
++      const int sbtn = ShowNativeMessageBoxBlocking(
++          emulator, "Social e Ordenacao",
++          fmt::format("Ordem atual: {}\n\nEscolha uma opcao do Xbox Live:",
++                      sort_alpha ? "Alfabetica (A - Z)" : "Status Online"),
++          {sort_alpha ? "Ordenar: Online" : "Ordenar: A - Z",
++           "Parties & Beacons", "Rede Local (LAN)"});
++      if (sbtn == 0) {
++        std::lock_guard<std::mutex> lock(g_state.mu);
++        g_state.friends_sort_alpha = !g_state.friends_sort_alpha;
++        continue;
++      } else if (sbtn == 1) {
++        const int pbtn = ShowNativeMessageBoxBlocking(
++            emulator, "Parties e Beacons",
++            "Acesse os recursos sociais do Xbox 360 integrados ao Universal Live:",
++            {"Parties (Grupo)", "Beacons e Atividade", "Voltar"});
++        if (pbtn == 0) {
++          RunPartyBlade(emulator);
++        } else if (pbtn == 1) {
++          RunBeaconsBlade(emulator);
++        }
++        continue;
++      } else if (sbtn == 2) {
++        RunLanNetworkBlade(emulator);
++        continue;
++      }
 +      continue;
 +    } else {
 +      return;
@@ -2775,6 +3052,361 @@ index 0000000..04f4adb
 +  RunAvatarStorePurchaseBlade(emulator, g_pending_avatar_offer_id.load());
 +}
 +
++std::string FormatBytesHuman(int64_t bytes) {
++  if (bytes <= 0) return "0 B";
++  if (bytes >= 1024ll * 1024ll) {
++    return fmt::format("{:.1f} MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
++  }
++  if (bytes >= 1024ll) {
++    return fmt::format("{} KB", bytes / 1024ll);
++  }
++  return fmt::format("{} B", bytes);
++}
++
++std::string FormatSpeedHuman(int64_t bps) {
++  if (bps <= 0) return "--";
++  if (bps >= 1024ll * 1024ll) {
++    return fmt::format("{:.1f} MB/s", static_cast<double>(bps) / (1024.0 * 1024.0));
++  }
++  if (bps >= 1024ll) {
++    return fmt::format("{} KB/s", bps / 1024ll);
++  }
++  return fmt::format("{} B/s", bps);
++}
++
++void RunActiveDownloadsBlade(xe::Emulator* emulator);
++void RunPurchaseHistoryBlade(xe::Emulator* emulator);
++void RunMarketplaceItemBlade(xe::Emulator* emulator, const std::string& item_id,
++                             bool prompt_acquire);
++
++void RunActiveDownloadsBlade(xe::Emulator* emulator) {
++  constexpr uint32_t kXnSysUi = 0x00000009u;
++  constexpr uint32_t kXnLiveContentInstalled = 0x00000018u;
++  BroadcastLleNotification(emulator, kXnSysUi, 1u);
++
++  size_t idx = 0;
++  for (int steps = 0; steps < 32 && !g_stop.load(); ++steps) {
++    const HttpResult r = HttpRequestLocalHub(
++        "GET", "/api/v1/console/downloads" + ActiveXuidQuery());
++    if (!r.ok) {
++      if (ShowOfflineNoticeWithReconnect(emulator, "Downloads Ativos")) {
++        continue;
++      }
++      break;
++    }
++    rapidjson::Document doc;
++    doc.Parse(r.body.c_str(), r.body.size());
++    if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("downloads") ||
++        !doc["downloads"].IsArray() || doc["downloads"].Empty()) {
++      ShowNativeMessageBoxBlocking(
++          emulator, "Downloads Ativos",
++          "Nenhum download ativo ou recente neste perfil.\n\n"
++          "Adquira conteudos gratuitos na Loja Xbox ou na Loja de Avatar "
++          "para iniciar e gerenciar downloads aqui.",
++          {"Fechar"});
++      break;
++    }
++
++    const auto& dls = doc["downloads"].GetArray();
++    if (idx >= dls.Size()) idx = 0;
++    const auto& d = dls[static_cast<rapidjson::SizeType>(idx)];
++    const std::string dl_id = JsonString(d, "id");
++    const std::string title = JsonString(d, "title", "Conteudo Xbox 360");
++    const std::string status = JsonString(d, "status", "queued");
++    const std::string stage = JsonString(d, "stageLabelPt", "Aguardando");
++    const int64_t bytes_dn = JsonInt64(d, "bytesDownloaded", 0);
++    const int64_t total_b = JsonInt64(d, "totalBytes", 0);
++    const int64_t pct = JsonInt64(d, "progressPercent", 0);
++    const int64_t speed = JsonInt64(d, "speedBytesPerSec", 0);
++    const bool verified = JsonBool(d, "integrityVerified", false);
++    const std::string inst_path = JsonString(d, "installedPath");
++    const std::string err_msg = JsonString(d, "errorMessage");
++
++    std::string body = fmt::format(
++        "Download {} de {} — Downloads Ativos\n\n"
++        "{}\n"
++        "Estado: {} ({}%)\n"
++        "Tamanho: {} / {} | Velocidade: {}\n"
++        "Integridade SHA-256: {}",
++        idx + 1, dls.Size(), title, stage, pct, FormatBytesHuman(bytes_dn),
++        FormatBytesHuman(total_b), FormatSpeedHuman(speed),
++        verified ? "Verificada" : "Pendente");
++    if (!inst_path.empty()) {
++      body += "\nDestino: " + inst_path;
++    }
++    if (!err_msg.empty()) {
++      body += "\nDetalhe: " + err_msg.substr(0, 120);
++    }
++
++    std::string primary_btn = "Atualizar";
++    std::string primary_action;
++    if (status == "downloading" || status == "queued" || status == "preparing") {
++      primary_btn = "Pausar";
++      primary_action = "pause";
++    } else if (status == "paused" || status == "failed") {
++      primary_btn = "Retomar";
++      primary_action = "resume";
++    } else if (status == "completed") {
++      primary_btn = "Instalar";
++      primary_action = "install";
++    }
++
++    const bool can_cancel = (status == "queued" || status == "preparing" ||
++                             status == "downloading" || status == "paused" ||
++                             status == "failed");
++    const std::string secondary_btn =
++        can_cancel ? "Cancelar DL"
++                   : (dls.Size() > 1 ? "Proximo" : "Historico");
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Downloads Ativos", body,
++        {primary_btn, secondary_btn, "Fechar"});
++    if (btn == 0) {
++      if (!primary_action.empty()) {
++        const HttpResult act = HttpRequestLocalHub(
++            "POST",
++            fmt::format("/api/v1/console/downloads/{}/{}", dl_id,
++                        primary_action),
++            "{}");
++        if (act.ok) {
++          rapidjson::Document adoc;
++          adoc.Parse(act.body.c_str(), act.body.size());
++          QueueNativeToast(emulator, 3u,
++                           JsonString(adoc, "toast", primary_btn + ": " + title));
++          if (primary_action == "install") {
++            BroadcastLleNotification(emulator, kXnLiveContentInstalled, 0u);
++          }
++        } else {
++          QueueNativeToast(emulator, 12u, "Falha ao " + primary_btn + " download");
++        }
++      }
++      continue;
++    } else if (btn == 1) {
++      if (can_cancel) {
++        const HttpResult act = HttpRequestLocalHub(
++            "POST", fmt::format("/api/v1/console/downloads/{}/cancel", dl_id),
++            "{}");
++        if (act.ok) {
++          QueueNativeToast(emulator, 12u, "Download cancelado: " + title);
++        }
++        continue;
++      } else if (dls.Size() > 1) {
++        idx = (idx + 1) % dls.Size();
++        continue;
++      } else {
++        BroadcastLleNotification(emulator, kXnSysUi, 0u);
++        RunPurchaseHistoryBlade(emulator);
++        return;
++      }
++    } else {
++      break;
++    }
++  }
++
++  BroadcastLleNotification(emulator, kXnSysUi, 0u);
++}
++
++void RunPurchaseHistoryBlade(xe::Emulator* emulator) {
++  constexpr uint32_t kXnSysUi = 0x00000009u;
++  BroadcastLleNotification(emulator, kXnSysUi, 1u);
++
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", "/api/v1/console/marketplace/history" + ActiveXuidQuery());
++  if (!r.ok) {
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    if (ShowOfflineNoticeWithReconnect(emulator, "Historico de Aquisicoes")) {
++      RunPurchaseHistoryBlade(emulator);
++    }
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("entries") ||
++      !doc["entries"].IsArray() || doc["entries"].Empty()) {
++    ShowNativeMessageBoxBlocking(
++        emulator, "Historico de Aquisicoes",
++        "Nenhuma aquisicao registrada neste perfil ainda.\n\n"
++        "Todos os conteudos autorizados da Loja Xbox e Loja de Avatar "
++        "sao gratuitos (0 MSP — Universal Live).",
++        {"Fechar"});
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    return;
++  }
++
++  const auto& entries = doc["entries"].GetArray();
++  size_t idx = 0;
++  for (int steps = 0; steps < 24 && !g_stop.load(); ++steps) {
++    const auto& e = entries[static_cast<rapidjson::SizeType>(idx)];
++    const std::string title = JsonString(e, "title", "Item Adquirido");
++    const std::string cat = JsonString(e, "category", "Catalogo");
++    const std::string tid = JsonString(e, "titleIdHex");
++    const std::string ist = JsonString(e, "installStatus", "acquired");
++    const std::string acq_at = JsonString(e, "acquiredAt");
++    const std::string mkt_id = JsonString(e, "marketplaceItemId");
++    const std::string inst_path = JsonString(e, "installedPath");
++
++    std::string body = fmt::format(
++        "Aquisicao {} de {} — Historico (0 MSP / Gratis)\n\n"
++        "{}\n"
++        "Categoria: {} | Estado: {}\n"
++        "Data: {}",
++        idx + 1, entries.Size(), title, cat, ist, acq_at.substr(0, 19));
++    if (!tid.empty()) body += " | Title ID: " + tid;
++    if (!inst_path.empty()) body += "\nLocal: " + inst_path;
++
++    const int btn = ShowNativeMessageBoxBlocking(
++        emulator, "Historico de Aquisicoes", body,
++        {!mkt_id.empty() ? "Detalhes / Baixar" : "Downloads Ativos",
++         entries.Size() > 1 ? "Proximo" : "Downloads Ativos", "Fechar"});
++    if (btn == 0) {
++      BroadcastLleNotification(emulator, kXnSysUi, 0u);
++      if (!mkt_id.empty()) {
++        RunMarketplaceItemBlade(emulator, mkt_id, false);
++      } else {
++        RunActiveDownloadsBlade(emulator);
++      }
++      return;
++    } else if (btn == 1) {
++      if (entries.Size() > 1) {
++        idx = (idx + 1) % entries.Size();
++        continue;
++      }
++      BroadcastLleNotification(emulator, kXnSysUi, 0u);
++      RunActiveDownloadsBlade(emulator);
++      return;
++    } else {
++      break;
++    }
++  }
++  BroadcastLleNotification(emulator, kXnSysUi, 0u);
++}
++
++void RunMarketplaceItemBlade(xe::Emulator* emulator, const std::string& item_id,
++                             bool prompt_acquire) {
++  constexpr uint32_t kXnSysUi = 0x00000009u;
++  constexpr uint32_t kXnLiveContentInstalled = 0x00000018u;
++  BroadcastLleNotification(emulator, kXnSysUi, 1u);
++
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", fmt::format("/api/v1/console/marketplace/item/{}{}", item_id,
++                         ActiveXuidQuery()));
++  if (!r.ok) {
++    QueueNativeToast(emulator, 12u, "Produto nao encontrado no catalogo");
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("item") ||
++      !doc["item"].IsObject()) {
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    return;
++  }
++  const auto& it = doc["item"];
++  const std::string resolved_id = JsonString(it, "id", item_id);
++  const std::string slug = JsonString(it, "slug");
++  const std::string title = JsonString(it, "title", "Conteudo Xbox 360");
++  const std::string desc = JsonString(it, "description");
++  const std::string pub = JsonString(it, "publisher", "Universal Live");
++  const std::string cat = JsonString(it, "category", "Catalogo");
++  const std::string tid = JsonString(it, "titleIdHex");
++  const std::string mid = JsonString(it, "mediaIdHex");
++  const std::string stfs_ct = JsonString(it, "stfsContentTypeHex");
++  const std::string ver = JsonString(it, "version", "1.0.0");
++  const int64_t size_b = JsonInt64(it, "fileSizeBytes", 0);
++  const std::string compat = JsonString(it, "xeniaCompatibilityNote");
++  const bool owned = JsonBool(it, "ownedByActiveProfile", false);
++  const bool installed = !JsonString(it, "installedVersion").empty();
++
++  std::string body = fmt::format(
++      "{}\n"
++      "Publicador: {} | Categoria: {}\n"
++      "Preco: Gratis (0 MSP — Universal Live) | Tamanho: {} | v{}\n"
++      "Status: {}",
++      title, pub, cat, FormatBytesHuman(size_b), ver,
++      installed ? "Instalado no Perfil" : (owned ? "Adquirido" : "Disponivel"));
++  if (!tid.empty()) body += " | Title ID: " + tid;
++  if (!mid.empty()) body += " | Media ID: " + mid;
++  if (!stfs_ct.empty()) body += " | STFS: " + stfs_ct;
++  if (!desc.empty()) body += "\n\n" + desc.substr(0, 150);
++  if (!compat.empty()) body += "\n\nCompatibilidade: " + compat.substr(0, 130);
++
++  const std::string action_label =
++      installed ? "Rebaixar (Gratis)"
++                : (owned ? "Baixar (Gratis)" : "Adquirir e Baixar (Gratis)");
++  const int btn = ShowNativeMessageBoxBlocking(
++      emulator,
++      prompt_acquire ? "Confirmar Aquisicao Gratuita" : "Detalhes do Produto",
++      body, {action_label, "Downloads Ativos", "Voltar"});
++  if (btn == 0) {
++    QueueNativeToast(emulator, 12u, "Preparando download: " + title);
++    const std::string payload = fmt::format(
++        "{{\"xuid\":{},\"itemId\":{},\"slug\":{},\"autoInstall\":true}}",
++        EscapeJsonString(ActiveXuidValue()), EscapeJsonString(resolved_id),
++        EscapeJsonString(slug));
++    const HttpResult dl = HttpRequestLocalHub(
++        "POST", "/api/v1/console/marketplace/download", payload);
++    if (dl.ok) {
++      rapidjson::Document dldoc;
++      dldoc.Parse(dl.body.c_str(), dl.body.size());
++      const std::string toast =
++          JsonString(dldoc, "toast", "Download concluido: " + title);
++      QueueNativeToast(emulator, 3u, toast);
++      BroadcastLleNotification(emulator, kXnLiveContentInstalled, 0u);
++    } else {
++      QueueNativeToast(emulator, 12u, "Falha no download de " + title);
++    }
++  } else if (btn == 1) {
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    RunActiveDownloadsBlade(emulator);
++    return;
++  }
++  BroadcastLleNotification(emulator, kXnSysUi, 0u);
++}
++
++void RunTitleMarketplaceBlade(xe::Emulator* emulator, uint32_t title_id) {
++  constexpr uint32_t kXnSysUi = 0x00000009u;
++  BroadcastLleNotification(emulator, kXnSysUi, 1u);
++  const std::string tid_hex = fmt::format("{:08X}", title_id);
++  const HttpResult r = HttpRequestLocalHub(
++      "GET", fmt::format("/api/v1/console/marketplace/title/{}{}", tid_hex,
++                         ActiveXuidQuery()));
++  if (!r.ok) {
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    QueueNativeToast(emulator, 12u, "Loja Xbox indisponivel para " + tid_hex);
++    return;
++  }
++  rapidjson::Document doc;
++  doc.Parse(r.body.c_str(), r.body.size());
++  if (doc.HasParseError() || !doc.IsObject()) {
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    return;
++  }
++  const bool has_mkt = doc.HasMember("marketplaceItems") &&
++                       doc["marketplaceItems"].IsArray() &&
++                       !doc["marketplaceItems"].Empty();
++  const size_t inst_cnt =
++      (doc.HasMember("installedPackages") && doc["installedPackages"].IsArray())
++          ? doc["installedPackages"].Size()
++          : 0u;
++  if (!has_mkt) {
++    ShowNativeMessageBoxBlocking(
++        emulator, "Complementos — Title ID " + tid_hex,
++        fmt::format(
++            "Nenhum complemento adicional disponivel no catalogo local para "
++            "Title ID {}.\nPacotes ja instalados no HDD para este titulo: {}.\n\n"
++            "Adicione pacotes DLC/TU legais na pasta MarketplacePackages do Hub.",
++            tid_hex, inst_cnt),
++        {"Fechar"});
++    BroadcastLleNotification(emulator, kXnSysUi, 0u);
++    return;
++  }
++  const auto& items = doc["marketplaceItems"].GetArray();
++  const std::string first_id = JsonString(items[0], "id");
++  BroadcastLleNotification(emulator, kXnSysUi, 0u);
++  RunMarketplaceItemBlade(emulator, first_id, false);
++}
++
 +void RunMarketplaceBlade(xe::Emulator* emulator) {
 +  const HttpResult r = HttpRequestLocalHub(
 +      "GET", "/api/v1/console/marketplace" + ActiveXuidQuery());
@@ -2788,52 +3420,52 @@ index 0000000..04f4adb
 +  doc.Parse(r.body.c_str(), r.body.size());
 +  if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("items") ||
 +      !doc["items"].IsArray() || doc["items"].Empty()) {
-+    QueueNativeToast(emulator, 12u, "Marketplace: catalogo vazio");
++    ShowNativeMessageBoxBlocking(
++        emulator, "Loja Xbox",
++        "Catalogo de pacotes Xbox 360 vazio no momento.\n\n"
++        "Importe pacotes STFS legais pelo Universal Console Hub ou abra "
++        "a Loja Xbox Avatar em Social.",
++        {"Downloads Ativos", "Historico", "Fechar"});
 +    return;
 +  }
 +  const auto& items = doc["items"].GetArray();
 +  size_t index = 0;
-+  for (int steps = 0; steps < 20 && !g_stop.load(); ++steps) {
++  for (int steps = 0; steps < 24 && !g_stop.load(); ++steps) {
 +    const auto& it = items[static_cast<rapidjson::SizeType>(index)];
 +    const std::string item_id = JsonString(it, "id");
-+    const std::string slug = JsonString(it, "slug");
 +    const std::string title = JsonString(it, "title", "Conteudo Hub");
 +    const std::string subtitle = JsonString(it, "subtitle");
 +    const std::string category = JsonString(it, "category", "Catalogo");
 +    const std::string version = JsonString(it, "version", "1.0");
-+    const std::string note = JsonString(it, "xeniaCompatibilityNote");
++    const int64_t size_b = JsonInt64(it, "fileSizeBytes", 0);
 +    const bool acquired = JsonBool(it, "ownedByActiveProfile", false);
 +
 +    const std::string body = fmt::format(
-+        "Item {} de {} — Loja Xbox\n\n"
-+        "{}\n{}\nCategoria: {} | Versao: {} | Status: {}\n\n{}",
++        "Item {} de {} — Loja Xbox (Gratis / 0 MSP)\n\n"
++        "{}\n{}\nCategoria: {} | v{} | {} | Status: {}",
 +        index + 1, items.Size(), title, subtitle, category, version,
-+        acquired ? "Adquirido" : "Disponivel", note.substr(0, 140));
++        FormatBytesHuman(size_b), acquired ? "Adquirido" : "Disponivel");
 +
 +    const int btn = ShowNativeMessageBoxBlocking(
 +        emulator, "Loja Xbox", body,
-+        {"Baixar e Instalar", "Proximo Item", "Fechar"});
++        {"Abrir Detalhes", "Proximo Item", "Downloads / Hist."});
 +    if (btn == 0) {
-+      QueueNativeToast(emulator, 12u, "Baixando " + title + "...");
-+      const std::string payload = fmt::format(
-+          "{{\"xuid\":{},\"itemId\":{},\"slug\":{}}}",
-+          EscapeJsonString(ActiveXuidValue()), EscapeJsonString(item_id),
-+          EscapeJsonString(slug));
-+      const HttpResult dl = HttpRequestLocalHub(
-+          "POST", "/api/v1/console/marketplace/download", payload);
-+      if (dl.ok) {
-+        rapidjson::Document dldoc;
-+        dldoc.Parse(dl.body.c_str(), dl.body.size());
-+        const std::string toast =
-+            JsonString(dldoc, "toast", "Download concluido: " + title);
-+        QueueNativeToast(emulator, 3u, toast);
-+      } else {
-+        QueueNativeToast(emulator, 12u, "Falha no download de " + title);
-+      }
++      RunMarketplaceItemBlade(emulator, item_id, false);
 +      return;
 +    } else if (btn == 1) {
 +      index = (index + 1) % items.Size();
 +      continue;
++    } else if (btn == 2) {
++      const int sub = ShowNativeMessageBoxBlocking(
++          emulator, "Gerenciamento da Loja Xbox",
++          "Escolha o servico da Loja Xbox:",
++          {"Downloads Ativos", "Historico de Aquisicoes", "Voltar"});
++      if (sub == 0) {
++        RunActiveDownloadsBlade(emulator);
++      } else if (sub == 1) {
++        RunPurchaseHistoryBlade(emulator);
++      }
++      return;
 +    } else {
 +      return;
 +    }
@@ -3679,6 +4311,12 @@ index 0000000..04f4adb
 +  kShowLivePortalUI,
 +  kLaunchAvatarEditor,
 +  kReadProfileSettings,
++  kWriteProfileSettings,
++  kProfileMsgStartIoRequest,
++  kProfileRenameAccount,
++  kProfileEnumerate,
++  kProfileInterappWorkspace,
++  kProfileTranslateXuid,
 +  kSetPresetPresenceState,
 +  kHudUserLogon,
 +  kDashUserLogon,
@@ -3719,6 +4357,8 @@ index 0000000..04f4adb
 +  kGameMsgStartIoRequest,
 +  kContentGetLicenseMask,
 +  kProfileEnumTrace,
++  kXamGamerCardUserStatus,
++  kXamGamerCardProfileDoRead,
 +  kHudDiagTrace,
 +};
 +
@@ -3730,6 +4370,8 @@ index 0000000..04f4adb
 +  bool is_hud_module = false;
 +  bool is_dash_module = false;
 +  bool is_avatar_editor = false;
++  bool is_gamerprofile_module = false;
++  bool is_guide_friends_module = false;
 +  bool is_game_module = false;
 +  std::string mod_name;
 +  std::string name;
@@ -3737,7 +4379,8 @@ index 0000000..04f4adb
 +
 +bool ShouldExposeOnlineForSlot(const ThunkHookSlot* slot) {
 +  if (!slot || !cvars::uch_live_enabled) return false;
-+  if (slot->is_hud_module) {
++  if (slot->is_hud_module || slot->is_gamerprofile_module ||
++      slot->is_guide_friends_module) {
 +    return IsOnlineForGuide();
 +  }
 +  if (slot->is_dash_module || slot->is_avatar_editor) {
@@ -3757,7 +4400,19 @@ index 0000000..04f4adb
 +                       kernel::KernelState* ks, ThunkHookSlot* slot) {
 +  switch (slot->kind) {
 +    case HookKind::kShowFriendsUI:
-+      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Friends",
++      if (HasFlashSystemModule("Guide.Friends.xex") && ks && ks->processor() &&
++          slot->real_addr) {
++        XELOGI(
++            "[UCH-Live] Pass-through {} -> REAL Retail Guide.Friends.xex "
++            "(detected in systems/17559)",
++            slot->name);
++        const uint64_t prev_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = prev_lr;
++        return;
++      }
++      XELOGI("[UCH-Live] Intercepted {} -> opening unified in-console Hub Friends",
 +             slot->name);
 +      SpawnConsoleBlade(&RunFriendsBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
@@ -3786,11 +4441,11 @@ index 0000000..04f4adb
 +      return;
 +
 +    case HookKind::kShowMarketplaceUI: {
++      const bool is_nui = (slot->name == "XamShowNuiMarketplaceUI");
++      const uint32_t entry_pt =
++          static_cast<uint32_t>(is_nui ? ctx->r[5] : ctx->r[4]);
++      const uint64_t offer_id = is_nui ? ctx->r[6] : ctx->r[5];
 +      if (slot->is_avatar_editor) {
-+        const bool is_nui = (slot->name == "XamShowNuiMarketplaceUI");
-+        const uint32_t entry_pt =
-+            static_cast<uint32_t>(is_nui ? ctx->r[5] : ctx->r[4]);
-+        const uint64_t offer_id = is_nui ? ctx->r[6] : ctx->r[5];
 +        XELOGI(
 +            "[UCH-Live] AvatarEditor {} (entry={}, offerId={:016X}) -> "
 +            "Universal Live $0 free acquisition blade",
@@ -3800,20 +4455,73 @@ index 0000000..04f4adb
 +        ctx->r[3] = kXErrorSuccess;
 +        return;
 +      }
-+      XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Marketplace",
-+             slot->name);
++      // Retail 17559 X_MARKETPLACE_ENTRYPOINT::ActiveDownloads (12) —
++      // triggered from Xbox Guide -> Jogos e Aplicativos -> Downloads Ativos!
++      if (entry_pt == 12u ||
++          slot->name == "XamShowMarketplaceDownloadItemsUI") {
++        XELOGI(
++            "[UCH-Live] Intercepted {} (entry={}) -> opening Active Downloads "
++            "Manager",
++            slot->name, entry_pt);
++        SpawnConsoleBlade(&RunActiveDownloadsBlade, slot->is_hud_module);
++        ctx->r[3] = kXErrorSuccess;
++        return;
++      }
++      if (slot->is_game_module) {
++        const uint32_t target_tid =
++            ks && ks->title_id() ? ks->title_id() : 0x584111F7u;
++        XELOGI(
++            "[UCH-Live] In-game {} (entry={}, titleId={:08X}) -> opening "
++            "Title Marketplace Add-ons",
++            slot->name, entry_pt, target_tid);
++        std::thread([target_tid]() {
++          WorkerGuard wg;
++          xe::Emulator* emu = nullptr;
++          {
++            std::lock_guard<std::mutex> lock(g_state.mu);
++            emu = g_state.emulator;
++          }
++          bool expected = false;
++          if (emu && g_dialog_open.compare_exchange_strong(expected, true)) {
++            RunTitleMarketplaceBlade(emu, target_tid);
++            g_dialog_open.store(false);
++          }
++        }).detach();
++        ctx->r[3] = kXErrorSuccess;
++        return;
++      }
++      XELOGI("[UCH-Live] Intercepted {} (entry={}) -> opening Loja Xbox",
++             slot->name, entry_pt);
 +      SpawnConsoleBlade(&RunMarketplaceBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +    }
 +
 +    case HookKind::kShowPartyUI: {
++      const uint32_t action_arg = static_cast<uint32_t>(ctx->r[3]);
 +      if (slot->is_dash_module && slot->name == "XamShowPartyInviteUI") {
-+        XELOGI("[UCH-Live] Retail Social tab -> Friends tile -> RunFriendsBlade");
-+        SpawnConsoleBlade(&RunFriendsBlade, false);
++        if (action_arg == 1u) {
++          XELOGI(
++              "[UCH-Live] Retail Friends screen -> Add Friend -> "
++              "RunFriendRequestsBlade");
++          SpawnConsoleBlade(&RunFriendRequestsBlade, false);
++        } else {
++          XELOGI(
++              "[UCH-Live] Retail Friends screen -> Friend Avatar -> "
++              "RunFriendsBlade");
++          SpawnConsoleBlade(&RunFriendsBlade, false);
++        }
 +      } else if (slot->is_dash_module && slot->name == "XamShowPartyUI") {
-+        XELOGI("[UCH-Live] Retail Social tab -> Activity Feed tile -> RunBeaconsBlade");
-+        SpawnConsoleBlade(&RunBeaconsBlade, false);
++        if (action_arg == 1u) {
++          XELOGI(
++              "[UCH-Live] Retail Friends screen -> Parties -> RunPartyBlade");
++          SpawnConsoleBlade(&RunPartyBlade, false);
++        } else {
++          XELOGI(
++              "[UCH-Live] Retail Social/Friends -> Beacons & Activity -> "
++              "RunBeaconsBlade");
++          SpawnConsoleBlade(&RunBeaconsBlade, false);
++        }
 +      } else {
 +        XELOGI("[UCH-Live] Intercepted {} -> opening in-console Hub Party (8 max)",
 +               slot->name);
@@ -3876,14 +4584,11 @@ index 0000000..04f4adb
 +      //   Non-Ex: r9=buf_size_ptr, r10=buffer_ptr, [sp+0x54]=ovl_ptr
 +      //   Ex:     r9=buf_size_ptr_or_0, r10=alt_buf_size_ptr,
 +      //           [sp+0x54]=buffer_ptr, [sp+0x5C]=ovl_ptr (8-byte PPC stack slots!)
-+      // NOTE: Pass-through MUST use ExecuteRaw (preserving r1 + stack args and
-+      // saving/restoring lr=0xBCBCBCBC), because Processor::Execute subtracts
-+      // 176 bytes from r1 and corrupts stack arguments 9 & 10!
-+      // Retail 17559 MeSlotScene.lua calls Xbox.User.GetProfileInfo(0,
-+      // online_xuid, {"GamercardCred"}). Real LLE xam.xex does not recognize
-+      // Universal Live's independent online XUID (0009...) locally and stalls
-+      // trying to contact Microsoft Xbox Live — blocking 3D Avatar, Gamertag,
-+      // Gamerscore, and 3x3 Achievement rendering on the Social stage!
++      // Supports BOTH dash.xex (Social MeSlotScene + MiniGamerCardScene) AND
++      // Retail 17559 gamerprofile.xex (full 8-item Edit Profile + right-side
++      // online Gamercard with Rep, Gamerscore, Zone, Motto, Name, Location, Bio)
++      // while preserving authentic local GPD fields (Gamerpic key & Avatar binary).
++      const uint32_t user_index = static_cast<uint32_t>(ctx->r[4]);
 +      const uint32_t xuid_count = static_cast<uint32_t>(ctx->r[5]);
 +      const uint32_t xuids_ptr = static_cast<uint32_t>(ctx->r[6]);
 +      const uint32_t setting_count = static_cast<uint32_t>(ctx->r[7]);
@@ -3894,6 +4599,7 @@ index 0000000..04f4adb
 +      const uint32_t buf_size_ptr =
 +          (is_ex && r9_val == 0u) ? r10_val : r9_val;
 +      const uint32_t sp = static_cast<uint32_t>(ctx->r[1]);
++      const uint32_t ovl_stack_va = sp + (is_ex ? 0x5Cu : 0x54u);
 +      uint32_t buffer_ptr = 0u;
 +      uint32_t ovl_ptr = 0u;
 +      if (ks && ks->memory()) {
@@ -3902,19 +4608,45 @@ index 0000000..04f4adb
 +          buffer_ptr =
 +              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x54u));
 +          ovl_ptr =
-+              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x5Cu));
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(ovl_stack_va));
 +        } else {
 +          buffer_ptr = r10_val;
 +          ovl_ptr =
-+              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(sp + 0x54u));
++              xe::load_and_swap<uint32_t>(mem->TranslateVirtual(ovl_stack_va));
 +        }
++
 +        const uint64_t ox = GetActiveOnlineXuid();
-+        if (ShouldExposeOnlineForSlot(slot) && xuid_count == 1u &&
-+            xuids_ptr != 0u && setting_count >= 1u && setting_count <= 32u &&
-+            setting_ids_ptr != 0u && buf_size_ptr != 0u && ox != 0ull) {
++        const uint64_t lx = GetActiveLocalXuid();
++        const bool expose_online = ShouldExposeOnlineForSlot(slot);
++
++        if (expose_online && setting_count >= 1u && setting_count <= 32u &&
++            setting_ids_ptr != 0u && buf_size_ptr != 0u) {
 +          const uint64_t req_xuid =
-+              xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr));
-+          if (req_xuid == ox) {
++              (xuid_count == 1u && xuids_ptr != 0u)
++                  ? xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr))
++                  : 0ull;
++          const bool is_self_by_idx = (xuid_count == 0u && user_index == 0u);
++          const bool is_self_online =
++              (xuid_count == 1u && ox != 0ull && req_xuid == ox);
++          const bool is_self_local =
++              (xuid_count == 1u && lx != 0ull && req_xuid == lx);
++          const bool is_self =
++              is_self_by_idx || is_self_online || is_self_local;
++
++          CachedFriendCard friend_card;
++          bool is_friend = false;
++          if (!is_self && xuid_count == 1u && req_xuid != 0ull) {
++            std::lock_guard<std::mutex> lock(g_state.mu);
++            for (const auto& fc : g_state.cached_all_friends) {
++              if (fc.xuid == req_xuid) {
++                friend_card = fc;
++                is_friend = true;
++                break;
++              }
++            }
++          }
++
++          if (is_self || is_friend) {
 +            uint32_t ext_needed = 0u;
 +            std::vector<uint32_t> sids(setting_count);
 +            for (uint32_t i = 0; i < setting_count; ++i) {
@@ -3936,83 +4668,254 @@ index 0000000..04f4adb
 +              ctx->r[3] = 0x0000007Au;  // ERROR_INSUFFICIENT_BUFFER
 +              return;
 +            }
++
++            // Snapshot authoritative Universal Live profile values.
 +            int32_t gs = 0;
 +            int32_t titles_played = 0;
 +            int32_t ach_earned = 0;
++            int32_t zone_code = 1;
++            int32_t rep_stars = 5;
++            int32_t tier_code = g_is_gold.load() ? 6 : 3;
 +            std::string gt;
-+            {
++            std::string motto;
++            std::string real_name;
++            std::string location;
++            std::string bio;
++            if (is_self) {
 +              std::lock_guard<std::mutex> lock(g_state.mu);
 +              gs = static_cast<int32_t>(g_state.conn.gamerscore);
 +              titles_played = static_cast<int32_t>(g_state.titles_played_count);
 +              ach_earned =
 +                  static_cast<int32_t>(g_state.achievements_unlocked_count);
++              zone_code = g_state.profile_gamer_zone_code;
++              rep_stars = g_state.profile_reputation_stars;
 +              gt = g_state.conn.gamertag;
++              motto = g_state.profile_motto;
++              real_name = g_state.profile_real_name;
++              location = g_state.profile_location;
++              bio = g_state.profile_bio;
++            } else {
++              gs = static_cast<int32_t>(friend_card.gamerscore);
++              zone_code = GamerZoneStringToCode(friend_card.gamer_zone);
++              rep_stars = friend_card.reputation_stars;
++              tier_code = 6;
++              gt = friend_card.gamertag;
++              motto = friend_card.motto;
++              real_name = friend_card.real_name;
++              location = friend_card.location;
++              bio = friend_card.bio;
 +            }
-+            auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
-+            std::memset(out_buf, 0, needed_size);
-+            xe::store_and_swap<uint32_t>(out_buf + 0u, setting_count);
-+            xe::store_and_swap<uint32_t>(out_buf + 4u, buffer_ptr + 8u);
-+            uint32_t ext_va = buffer_ptr + 8u + setting_count * 40u;
-+            for (uint32_t i = 0; i < setting_count; ++i) {
-+              uint8_t* ent = out_buf + 8u + i * 40u;
-+              const uint32_t sid = sids[i];
-+              xe::store_and_swap<uint64_t>(ent + 8u, ox);
-+              xe::store_and_swap<uint32_t>(ent + 16u, sid);
-+              if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED (Gamerscore)
-+                xe::store_and_swap<uint32_t>(ent + 0u, 2u);  // TITLE/DEFAULT
-+                ent[24] = 1u;  // X_USER_DATA_TYPE::INT32
-+                xe::store_and_swap<int32_t>(ent + 32u, gs);
++            const float rep_float =
++                static_cast<float>(std::clamp<int32_t>(rep_stars, 0, 5)) * 20.0f;
++            uint32_t rep_fbits = 0u;
++            std::memcpy(&rep_fbits, &rep_float, sizeof(rep_fbits));
++
++            auto write_wstring_setting =
++                [mem, buffer_ptr, avail_size](uint8_t* ent, uint32_t sid,
++                                              const std::string& text,
++                                              uint32_t& ext_cursor) {
++                  const uint32_t max_bytes = (sid >> 16u) & 0xFFFu;
++                  if (max_bytes < 2u) return;
++                  const std::u16string u16 = xe::to_utf16(text);
++                  const size_t max_chars = (max_bytes / 2u) - 1u;
++                  const size_t nch = std::min<size_t>(u16.size(), max_chars);
++                  const uint32_t byte_len =
++                      static_cast<uint32_t>((nch + 1u) * 2u);
++                  const uint32_t buf_end = buffer_ptr + avail_size;
++
++                  // Reuse existing allocated slot if it fits; otherwise take
++                  // space from ext_cursor inside the caller's buffer.
++                  uint32_t target_va = 0u;
++                  const uint32_t prev_src = xe::load_and_swap<uint32_t>(ent + 0u);
++                  const uint32_t prev_sz = xe::load_and_swap<uint32_t>(ent + 32u);
++                  const uint32_t prev_va = xe::load_and_swap<uint32_t>(ent + 36u);
++                  if (prev_src != 0u && ent[24] == 4u &&
++                      prev_va >= buffer_ptr + 8u &&
++                      prev_va + byte_len <= buf_end && prev_sz >= byte_len) {
++                    target_va = prev_va;
++                  } else if (ext_cursor + byte_len <= buf_end) {
++                    target_va = ext_cursor;
++                    ext_cursor = (ext_cursor + byte_len + 3u) & ~3u;
++                  }
++                  if (target_va == 0u) return;
++                  uint8_t* dst = mem->TranslateVirtual<uint8_t*>(target_va);
++                  for (size_t c = 0; c < nch; ++c) {
++                    xe::store_and_swap<uint16_t>(
++                        dst + c * 2u, static_cast<uint16_t>(u16[c]));
++                  }
++                  xe::store_and_swap<uint16_t>(dst + nch * 2u, 0u);
++                  xe::store_and_swap<uint32_t>(ent + 0u, 2u);  // TITLE
++                  ent[24] = 4u;  // WSTRING
++                  xe::store_and_swap<uint32_t>(ent + 32u, byte_len);
++                  xe::store_and_swap<uint32_t>(ent + 36u, target_va);
++                };
++
++            auto overlay_setting = [&](uint8_t* ent, uint32_t sid,
++                                       bool from_lle, uint32_t& ext_cursor) {
++              if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED
++                const int32_t prev_gs =
++                    (from_lle && xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                        ? xe::load_and_swap<int32_t>(ent + 32u)
++                        : 0;
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 1u;  // INT32
++                xe::store_and_swap<int32_t>(ent + 32u, std::max(prev_gs, gs));
 +              } else if (sid == 0x10040004u) {  // XPROFILE_GAMERCARD_ZONE
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 1u;
-+                xe::store_and_swap<int32_t>(ent + 32u, 2);  // Pro
++                xe::store_and_swap<int32_t>(ent + 32u, zone_code);
 +              } else if (sid == 0x10040012u) {  // XPROFILE_GAMERCARD_TITLES_PLAYED
++                const int32_t prev_tp =
++                    (from_lle && xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                        ? xe::load_and_swap<int32_t>(ent + 32u)
++                        : 0;
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 1u;
-+                xe::store_and_swap<int32_t>(ent + 32u, titles_played);
++                xe::store_and_swap<int32_t>(ent + 32u,
++                                            std::max(prev_tp, titles_played));
 +              } else if (sid == 0x10040013u) {  // XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED
++                const int32_t prev_ae =
++                    (from_lle && xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                        ? xe::load_and_swap<int32_t>(ent + 32u)
++                        : 0;
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 1u;
-+                xe::store_and_swap<int32_t>(ent + 32u, ach_earned);
-+              } else if (sid == 0x50040003u || sid == 0x50040002u) {
-+                // Float rep (5.0f)
++                xe::store_and_swap<int32_t>(ent + 32u,
++                                            std::max(prev_ae, ach_earned));
++              } else if (sid == 0x1004003Au) {  // XPROFILE_GAMER_TIER
++                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++                ent[24] = 1u;
++                xe::store_and_swap<int32_t>(ent + 32u, tier_code);
++              } else if (sid == 0x5004000Bu || sid == 0x50040003u ||
++                         sid == 0x50040002u) {  // XPROFILE_GAMERCARD_REP
 +                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
 +                ent[24] = 5u;  // FLOAT
-+                uint32_t fbits = 0x40A00000u;  // 5.0f
-+                xe::store_and_swap<uint32_t>(ent + 32u, fbits);
-+              } else if (((sid >> 28u) & 0xFu) == 4u) {
-+                // WSTRING profile field (motto/name/bio/location)
-+                const uint32_t max_bytes = (sid >> 16u) & 0xFFFu;
-+                const std::string text =
-+                    (sid == 0x40640014u && !gt.empty()) ? gt : "Universal Live";
-+                const std::u16string u16 = xe::to_utf16(text);
-+                const size_t max_chars =
-+                    max_bytes >= 2u ? (max_bytes / 2u) - 1u : 0u;
-+                const size_t nch = std::min<size_t>(u16.size(), max_chars);
-+                uint8_t* dst = mem->TranslateVirtual<uint8_t*>(ext_va);
-+                for (size_t c = 0; c < nch; ++c) {
-+                  xe::store_and_swap<uint16_t>(
-+                      dst + c * 2u, static_cast<uint16_t>(u16[c]));
++                xe::store_and_swap<uint32_t>(ent + 32u, rep_fbits);
++              } else if (sid == 0x402C0011u) {  // XPROFILE_GAMERCARD_MOTTO
++                if (!motto.empty() || !from_lle) {
++                  write_wstring_setting(ent, sid, motto, ext_cursor);
 +                }
-+                if (max_bytes >= 2u) {
-+                  xe::store_and_swap<uint16_t>(dst + nch * 2u, 0u);
++              } else if (sid == 0x41040040u) {  // XPROFILE_GAMERCARD_USER_NAME
++                if (!real_name.empty() || !from_lle) {
++                  write_wstring_setting(ent, sid, real_name, ext_cursor);
 +                }
-+                xe::store_and_swap<uint32_t>(ent + 0u, 2u);
-+                ent[24] = 4u;  // WSTRING
-+                xe::store_and_swap<uint32_t>(
-+                    ent + 32u, static_cast<uint32_t>((nch + 1u) * 2u));
-+                xe::store_and_swap<uint32_t>(ent + 36u, ext_va);
-+                ext_va += max_bytes;
-+              } else {
++              } else if (sid == 0x40520041u) {  // XPROFILE_GAMERCARD_USER_LOCATION
++                if (!location.empty() || !from_lle) {
++                  write_wstring_setting(ent, sid, location, ext_cursor);
++                }
++              } else if (sid == 0x43E80043u) {  // XPROFILE_GAMERCARD_USER_BIO
++                if (!bio.empty() || !from_lle) {
++                  write_wstring_setting(ent, sid, bio, ext_cursor);
++                }
++              } else if (!from_lle && sid == 0x40640014u && !gt.empty()) {
++                write_wstring_setting(ent, sid, gt, ext_cursor);
++              } else if (!from_lle) {
 +                xe::store_and_swap<uint32_t>(ent + 0u, 0u);  // NO_VALUE
 +              }
++            };
++
++            // For local user 0, execute real LLE xam.xex synchronously first so
++            // authentic local GPD settings (Gamerpic key, Avatar metadata,
++            // controller prefs) are preserved intact, then overlay Universal
++            // Live authoritative Gamercard fields!
++            bool handled_via_lle = false;
++            if (is_self && ks->processor() && slot->real_addr &&
++                (!is_self_online || lx != 0ull)) {
++              if (ovl_ptr != 0u) {
++                xe::store_and_swap<uint32_t>(
++                    mem->TranslateVirtual(ovl_stack_va), 0u);
++              }
++              if (is_self_online && xuids_ptr != 0u) {
++                xe::store_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr),
++                                             lx);
++              }
++              const uint64_t previous_lr = ctx->lr;
++              ctx->lr = 0xBCBCBCBC;
++              ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++              ctx->lr = previous_lr;
++              if (ovl_ptr != 0u) {
++                xe::store_and_swap<uint32_t>(
++                    mem->TranslateVirtual(ovl_stack_va), ovl_ptr);
++              }
++              if (is_self_online && xuids_ptr != 0u) {
++                xe::store_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr),
++                                             ox);
++              }
++              const uint32_t lle_ret = static_cast<uint32_t>(ctx->r[3]);
++              if (lle_ret == 0x0000007Au) {
++                return;
++              }
++              if (lle_ret == kXErrorSuccess) {
++                auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
++                const uint32_t out_cnt =
++                    xe::load_and_swap<uint32_t>(out_buf + 0u);
++                const uint32_t arr_va =
++                    xe::load_and_swap<uint32_t>(out_buf + 4u);
++                if (arr_va != 0u && out_cnt > 0u && out_cnt <= 32u) {
++                  uint32_t ext_cursor = arr_va + out_cnt * 40u;
++                  const uint32_t buf_end = buffer_ptr + avail_size;
++                  for (uint32_t i = 0; i < out_cnt; ++i) {
++                    uint8_t* ent =
++                        mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
++                    if (!ent) break;
++                    const uint32_t src = xe::load_and_swap<uint32_t>(ent + 0u);
++                    if (src != 0u && (ent[24] == 4u || ent[24] == 6u)) {
++                      const uint32_t dsz =
++                          xe::load_and_swap<uint32_t>(ent + 32u);
++                      const uint32_t dva =
++                          xe::load_and_swap<uint32_t>(ent + 36u);
++                      if (dva >= buffer_ptr && dva < buf_end) {
++                        const uint32_t end_va = std::min<uint32_t>(
++                            buf_end, dva + std::max<uint32_t>(dsz, 2u));
++                        ext_cursor = std::max<uint32_t>(
++                            ext_cursor, (end_va + 3u) & ~3u);
++                      }
++                    }
++                  }
++                  for (uint32_t i = 0; i < out_cnt; ++i) {
++                    uint8_t* ent =
++                        mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
++                    if (!ent) break;
++                    if (is_self_online) {
++                      xe::store_and_swap<uint64_t>(ent + 8u, ox);
++                    }
++                    const uint32_t sid =
++                        xe::load_and_swap<uint32_t>(ent + 16u);
++                    overlay_setting(ent, sid, true, ext_cursor);
++                  }
++                  handled_via_lle = true;
++                }
++              }
 +            }
++
++            if (!handled_via_lle) {
++              auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
++              std::memset(out_buf, 0, needed_size);
++              xe::store_and_swap<uint32_t>(out_buf + 0u, setting_count);
++              xe::store_and_swap<uint32_t>(out_buf + 4u, buffer_ptr + 8u);
++              uint32_t ext_cursor = buffer_ptr + 8u + setting_count * 40u;
++              const uint64_t out_xuid =
++                  is_self ? (is_self_by_idx ? 0xFFFFFFFFFFFFFFFFull
++                                            : (is_self_online ? ox : lx))
++                          : req_xuid;
++              for (uint32_t i = 0; i < setting_count; ++i) {
++                uint8_t* ent = out_buf + 8u + i * 40u;
++                xe::store_and_swap<uint32_t>(ent + 4u, user_index);
++                xe::store_and_swap<uint64_t>(ent + 8u, out_xuid);
++                xe::store_and_swap<uint32_t>(ent + 16u, sids[i]);
++                overlay_setting(ent, sids[i], false, ext_cursor);
++              }
++            }
++
 +            static std::atomic<int> rps_cnt{0};
-+            if (rps_cnt.fetch_add(1) < 20) {
++            if (rps_cnt.fetch_add(1) < 35) {
 +              XELOGI(
-+                  "[UCH-Live] {} (xuid={:016X}, count={}, sid0={:08X}) -> "
-+                  "Universal Live profile (gs={}G)",
-+                  slot->name, ox, setting_count, sids[0], gs);
++                  "[UCH-Live] {} (mod='{}', xuid_cnt={}, u={}, cnt={}, "
++                  "sid0={:08X}, lle={}) -> Universal Live profile (gs={}G "
++                  "zone={} rep={} motto='{}')",
++                  slot->name, slot->mod_name, xuid_count, user_index,
++                  setting_count, sids[0], handled_via_lle ? 1 : 0, gs,
++                  zone_code, rep_stars, motto);
 +            }
 +            if (ovl_ptr) {
 +              ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
@@ -4029,55 +4932,589 @@ index 0000000..04f4adb
 +        ctx->lr = 0xBCBCBCBC;
 +        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
 +        ctx->lr = previous_lr;
-+        // Enrich local-XUID reads (e.g. MiniGamerCardScene header at 0x9225ADE4)
-+        // with synced Universal Live Gamerscore while preserving real local GPD
-+        // fields (Gamerpic key, Avatar metadata, etc.).
-+        if (static_cast<uint32_t>(ctx->r[3]) == kXErrorSuccess &&
-+            ShouldExposeOnlineForSlot(slot) && xuid_count == 1u &&
-+            xuids_ptr != 0u && buffer_ptr != 0u && ovl_ptr == 0u &&
-+            ks->memory()) {
-+          auto* mem = ks->memory();
-+          const uint64_t req_xuid =
-+              xe::load_and_swap<uint64_t>(mem->TranslateVirtual(xuids_ptr));
-+          const uint64_t lx = GetActiveLocalXuid();
-+          int64_t synced_gs = 0;
-+          {
-+            std::lock_guard<std::mutex> lock(g_state.mu);
-+            synced_gs = g_state.conn.gamerscore;
-+          }
-+          if (lx != 0ull && req_xuid == lx && synced_gs > 0) {
-+            auto* out_buf = mem->TranslateVirtual<uint8_t*>(buffer_ptr);
-+            const uint32_t out_cnt = xe::load_and_swap<uint32_t>(out_buf + 0u);
-+            const uint32_t arr_va = xe::load_and_swap<uint32_t>(out_buf + 4u);
-+            if (arr_va != 0u && out_cnt > 0u && out_cnt <= 32u) {
-+              for (uint32_t i = 0; i < out_cnt; ++i) {
-+                uint8_t* ent =
-+                    mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
-+                if (!ent) break;
-+                const uint32_t sid = xe::load_and_swap<uint32_t>(ent + 16u);
-+                if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED
-+                  const int32_t local_gs =
-+                      xe::load_and_swap<int32_t>(ent + 32u);
-+                  if (synced_gs > local_gs) {
-+                    xe::store_and_swap<uint32_t>(ent + 0u, 2u);
-+                    ent[24] = 1u;  // INT32
-+                    xe::store_and_swap<int32_t>(
-+                        ent + 32u, static_cast<int32_t>(synced_gs));
-+                    static std::atomic<int> lgs_cnt{0};
-+                    if (lgs_cnt.fetch_add(1) < 12) {
-+                      XELOGI(
-+                          "[UCH-Live] {} (local xuid={:016X}) -> enriched "
-+                          "Gamerscore {}G -> {}G for MiniGamercard header",
-+                          slot->name, lx, local_gs, synced_gs);
-+                    }
-+                  }
-+                  break;
-+                }
-+              }
++      }
++      return;
++    }
++
++    case HookKind::kWriteProfileSettings: {
++      // XamUserWriteProfileSettings(title_id=r3, user_index=r4,
++      //     setting_count=r5, settings_ptr=r6, ovl_ptr=r7)
++      const uint32_t user_index = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t setting_count = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t settings_ptr = static_cast<uint32_t>(ctx->r[6]);
++      bool has_zone = false;
++      int32_t new_zone = 1;
++      bool has_motto = false;
++      std::string new_motto;
++      bool has_name = false;
++      std::string new_name;
++      bool has_loc = false;
++      std::string new_loc;
++      bool has_bio = false;
++      std::string new_bio;
++
++      if (user_index == 0u && setting_count >= 1u && setting_count <= 32u &&
++          settings_ptr != 0u && ks && ks->memory()) {
++        auto* mem = ks->memory();
++        for (uint32_t i = 0; i < setting_count; ++i) {
++          const uint8_t* ent = mem->TranslateVirtual<const uint8_t*>(
++              settings_ptr + i * 40u);
++          if (!ent) break;
++          const uint32_t sid = xe::load_and_swap<uint32_t>(ent + 16u);
++          const uint8_t dtype = ent[24];
++          if (sid == 0x10040004u && dtype == 1u) {
++            const int32_t z = xe::load_and_swap<int32_t>(ent + 32u);
++            if (z >= 1 && z <= 4) {
++              has_zone = true;
++              new_zone = z;
++            }
++          } else if (dtype == 4u) {
++            const uint32_t wstr_va = xe::load_and_swap<uint32_t>(ent + 36u);
++            const std::string val =
++                wstr_va ? ReadGuestUtf16(mem, wstr_va, 512) : "";
++            if (sid == 0x402C0011u) {
++              has_motto = true;
++              new_motto = val;
++            } else if (sid == 0x41040040u) {
++              has_name = true;
++              new_name = val;
++            } else if (sid == 0x40520041u) {
++              has_loc = true;
++              new_loc = val;
++            } else if (sid == 0x43E80043u) {
++              has_bio = true;
++              new_bio = val;
 +            }
 +          }
 +        }
 +      }
++
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++
++      if (user_index == 0u &&
++          (has_zone || has_motto || has_name || has_loc || has_bio)) {
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          if (has_zone) g_state.profile_gamer_zone_code = new_zone;
++          if (has_motto) g_state.profile_motto = new_motto;
++          if (has_name) g_state.profile_real_name = new_name;
++          if (has_loc) g_state.profile_location = new_loc;
++          if (has_bio) g_state.profile_bio = new_bio;
++        }
++        std::string json =
++            fmt::format("{{\"xuid\":{}", EscapeJsonString(ActiveXuidValue()));
++        if (has_zone) {
++          json += fmt::format(",\"gamerZoneCode\":{}", new_zone);
++        }
++        if (has_motto) {
++          json += ",\"motto\":" + EscapeJsonString(new_motto);
++        }
++        if (has_name) {
++          json += ",\"realName\":" + EscapeJsonString(new_name);
++        }
++        if (has_loc) {
++          json += ",\"location\":" + EscapeJsonString(new_loc);
++        }
++        if (has_bio) {
++          json += ",\"bio\":" + EscapeJsonString(new_bio);
++        }
++        json += "}";
++        XELOGI(
++            "[UCH-Live] XamUserWriteProfileSettings(mod='{}', cnt={}) -> "
++            "persisting to Universal Live SQLite: {}",
++            slot->mod_name, setting_count, json);
++        std::thread([json]() {
++          WorkerGuard wg;
++          const HttpResult r =
++              HttpRequestLocalHub("POST", "/api/v1/console/profile/settings",
++                                  json);
++          if (r.ok) {
++            XELOGI("[UCH-Live] Profile settings persisted to SQLite OK");
++          } else {
++            XELOGW("[UCH-Live] Failed to persist profile settings: status={}",
++                   r.status);
++          }
++        }).detach();
++      }
++      return;
++    }
++
++    case HookKind::kProfileMsgStartIoRequest: {
++      // XMsgStartIORequest(Ex)(app_id=r3, msg_id=r4, ovl_ptr=r5, buf_ptr=r6, cb=r7)
++      const uint32_t app_id = static_cast<uint32_t>(ctx->r[3]);
++      const uint32_t msg_id = static_cast<uint32_t>(ctx->r[4]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const uint32_t cb_buf = static_cast<uint32_t>(ctx->r[7]);
++      static std::atomic<int> pmsg_cnt{0};
++      const bool log_it = (pmsg_cnt.fetch_add(1) < 80);
++      if (app_id == 0xFCu && ShouldExposeOnlineForSlot(slot)) {
++        if (log_it) {
++          XELOGI(
++              "[UCH-Profile-XMsg] {}({}, app={:X}, msg={:X}, ovl={:X}, "
++              "buf={:X}, cb={:X}) -> S_OK (Universal Live)",
++              slot->name, slot->mod_name, app_id, msg_id, ovl_ptr, buf_ptr,
++              cb_buf);
++        }
++        if (ovl_ptr && ks) {
++          ks->CompleteOverlappedImmediate(ovl_ptr, kXErrorSuccess);
++          ctx->r[3] = kXErrorIoPending;
++        } else {
++          ctx->r[3] = kXErrorSuccess;
++        }
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      if (log_it) {
++        XELOGI(
++            "[UCH-Profile-XMsg] {}({}, app={:X}, msg={:X}, ovl={:X}, "
++            "buf={:X}, cb={:X}) -> LLE {:08X}",
++            slot->name, slot->mod_name, app_id, msg_id, ovl_ptr, buf_ptr,
++            cb_buf, static_cast<uint32_t>(ctx->r[3]));
++      }
++      return;
++    }
++
++    case HookKind::kProfileRenameAccount: {
++      // XamProfileRenameAccount(xuid_or_idx=r3, pwszNewName=r4, ...)
++      const uint32_t name_ptr = static_cast<uint32_t>(ctx->r[4]);
++      const std::string new_gt =
++          (name_ptr && ks && ks->memory())
++              ? ReadGuestUtf16(ks->memory(), name_ptr, 32)
++              : "";
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
++      XELOGI("[UCH-Live] XamProfileRenameAccount(new='{}') -> {:08X}", new_gt,
++             ret);
++      if (ret == kXErrorSuccess && !new_gt.empty()) {
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          g_state.conn.gamertag = new_gt;
++        }
++        std::thread([new_gt]() {
++          WorkerGuard wg;
++          const std::string pay = fmt::format(
++              "{{\"xuid\":{},\"gamertag\":{}}}",
++              EscapeJsonString(ActiveXuidValue()), EscapeJsonString(new_gt));
++          HttpRequestLocalHub("POST", "/api/v1/console/profile/settings", pay);
++        }).detach();
++      }
++      return;
++    }
++
++    case HookKind::kProfileEnumerate: {
++      // XamProfileEnumerate(hEnum=r3, dwFlags=r4, pvBuffer=r5, pOverlapped=r6)
++      // Returns X_PROFILEENUMRESULT (0x188 bytes):
++      //   +0x00: u64 xuid_offline (E0...)
++      //   +0x08: X_XAMACCOUNTINFO (reserved_flags at +0x08, xuid_online at +0x30,
++      //          cached_user_flags at +0x38, network_id at +0x3C, online_domain at +0x44)
++      const uint32_t buf_ptr = static_cast<uint32_t>(ctx->r[5]);
++      const uint32_t ovl_ptr = static_cast<uint32_t>(ctx->r[6]);
++      const bool expose_online = ShouldExposeOnlineForSlot(slot);
++      if (expose_online && buf_ptr != 0u && ks && ks->processor() &&
++          ks->memory() && slot->real_addr) {
++        ctx->r[6] = 0u;  // Run synchronously so we can patch X_XAMACCOUNTINFO cleanly
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++        ctx->r[6] = ovl_ptr;
++        const uint32_t ret = static_cast<uint32_t>(ctx->r[3]);
++        if (ret == kXErrorSuccess) {
++          auto* mem = ks->memory();
++          uint8_t* rec = mem->TranslateVirtual<uint8_t*>(buf_ptr);
++          const uint64_t xoff = xe::load_and_swap<uint64_t>(rec + 0x00u);
++          const uint64_t lx = GetActiveLocalXuid();
++          const uint64_t ox = GetActiveOnlineXuid();
++          if (xoff != 0ull && (xoff == lx || lx == 0ull) && ox != 0ull) {
++            const uint32_t prev_rf = xe::load_and_swap<uint32_t>(rec + 0x08u);
++            const uint32_t prev_cf = xe::load_and_swap<uint32_t>(rec + 0x38u);
++            xe::store_and_swap<uint32_t>(rec + 0x08u, prev_rf | 0x20000000u);
++            xe::store_and_swap<uint64_t>(rec + 0x30u, ox);
++            const uint32_t tier = g_is_gold.load() ? 6u : 3u;
++            uint32_t next_cf = (prev_cf & ~0x01F0FF00u) | (tier << 20u) | (14u << 8u);
++            xe::store_and_swap<uint32_t>(rec + 0x38u, next_cf);
++            xe::store_and_swap<uint32_t>(rec + 0x3Cu, 1u);
++            if (rec[0x44u] == 0) {
++              std::memcpy(rec + 0x44u, "PROD\0", 5u);
++            }
++            XELOGI(
++                "[UCH-GP-TRACE] XamProfileEnumerate(mod='{}') xoff={:016X} -> "
++                "kLiveEnabled=1 xuid_online={:016X} rf={:08X}->{:08X}",
++                slot->mod_name, xoff, ox, prev_rf, prev_rf | 0x20000000u);
++          }
++        }
++        if (ovl_ptr) {
++          ks->CompleteOverlappedImmediate(ovl_ptr, ret);
++          ctx->r[3] = kXErrorIoPending;
++        }
++        return;
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      return;
++    }
++
++    case HookKind::kProfileInterappWorkspace: {
++      // PVOID XamAppGetInterappWorkspace(VOID)
++      // Retail 17559 XamShowGamerCardUI(0) populates gamerprofile.xex's
++      // InterappWorkspace using LLE xam.xex's offline XUID (E030...).
++      // Replace active user's offline XUID with our online XUID (0009...) in
++      // the workspace so gamerprofile.xex renders the authentic online
++      // Gamercard (Rep/Gamerscore/Zone) and full 8-item Edit Profile menu!
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      const uint32_t ws_va = static_cast<uint32_t>(ctx->r[3]);
++      if (ws_va != 0u && ShouldExposeOnlineForSlot(slot) && ks &&
++          ks->memory()) {
++        auto* ws = ks->memory()->TranslateVirtual<uint8_t*>(ws_va);
++        const uint64_t lx = GetActiveLocalXuid();
++        const uint64_t ox = GetActiveOnlineXuid();
++        std::string hex_before;
++        for (uint32_t off = 0; off < 64u; off += 4u) {
++          hex_before += fmt::format("{:08X} ",
++                                    xe::load_and_swap<uint32_t>(ws + off));
++        }
++        int patched_slots = 0;
++        if (lx != 0ull && ox != 0ull) {
++          for (uint32_t off = 0; off + 8u <= 64u; off += 4u) {
++            const uint64_t val = xe::load_and_swap<uint64_t>(ws + off);
++            if (val == lx) {
++              xe::store_and_swap<uint64_t>(ws + off, ox);
++              ++patched_slots;
++              off += 4u;
++            }
++          }
++        }
++        static std::atomic<int> ws_cnt{0};
++        if (ws_cnt.fetch_add(1) < 12) {
++          XELOGI(
++              "[UCH-GP-TRACE] XamAppGetInterappWorkspace() -> {:08X} "
++              "patched_xuid_slots={} raw64=[{}]",
++              ws_va, patched_slots, hex_before);
++        }
++      }
++      return;
++    }
++
++    case HookKind::kProfileTranslateXuid: {
++      // Translate Universal Live online XUID (0009...) back to local GPD XUID
++      // (E030...) before real LLE xam.xex reads local TitlesPlayed,
++      // Achievements, or CachedGamerTagW!
++      const uint64_t ox = GetActiveOnlineXuid();
++      const uint64_t lx = GetActiveLocalXuid();
++      if (ox != 0ull && lx != 0ull) {
++        if (slot->name == "XamGetCachedGamerTagW") {
++          if (ctx->r[3] == ox) {
++            ctx->r[3] = lx;
++          }
++        } else {
++          // XamUserCreateTitlesPlayedEnumerator / XamUserCreateAchievementEnumerator:
++          // r3=title_id, r4=user_index, r5=xuid
++          if (ctx->r[5] == ox) {
++            ctx->r[5] = lx;
++          }
++        }
++      }
++      if (ks && ks->processor() && slot->real_addr) {
++        const uint64_t previous_lr = ctx->lr;
++        ctx->lr = 0xBCBCBCBC;
++        ks->processor()->ExecuteRaw(ctx->thread_state, slot->real_addr);
++        ctx->lr = previous_lr;
++      }
++      return;
++    }
++
++    case HookKind::kXamGamerCardUserStatus: {
++      // Retail 17559 xam.xex internal 0x818C86E0 (XamGetUserStatus), called
++      // exclusively by MeGamercardWorker (0x8172BE7C & 0x8172C098) to choose
++      // between onlineBaseScene (Rep / Gamerscore / Zone + 10 settings) and
++      // offlineBaseScene (Games / Score / Achievements + 3 settings).
++      const uint32_t user_idx = static_cast<uint32_t>(ctx->r[3]);
++      if (user_idx == 0u) {
++        if (IsOnlineForGuide()) {
++          // 0x0D = signed in (0x01) | Live-enabled (0x04) | online active (0x08)
++          ctx->r[3] = 0x0Du;
++        } else {
++          ctx->r[3] = 0x01u;  // signed in locally (offline)
++        }
++      } else {
++        ctx->r[3] = 0x00u;  // not signed in
++      }
++      static std::atomic<int> gc_st_cnt{0};
++      if (gc_st_cnt.fetch_add(1) < 12) {
++        XELOGI(
++            "[UCH-Live] XuiGamerCard MeGamercardWorker UserStatus(u={}) -> "
++            "0x{:02X} (Universal Live online={})",
++            user_idx, static_cast<uint32_t>(ctx->r[3]), IsOnlineForGuide());
++      }
++      return;
++    }
++
++    case HookKind::kXamGamerCardProfileDoRead: {
++      // Retail 17559 xam.xex internal 0x818C79B8 (CProfileSettingsReader::DoRead),
++      // called exclusively by XuiGamerCard (0x818C84A0). Executes real LLE
++      // XamUserReadProfileSettingsEx (0x816B16A8) synchronously for local user 0
++      // to preserve authentic GPD Gamerpic (0x4064000F) & layout, then overlays
++      // Universal Live authoritative Gamerscore, Zone, 5-star Rep (0x5004000B),
++      // Motto, Name, Location, Bio, and Membership Tier directly into this->0x50.
++      const uint32_t this_va = static_cast<uint32_t>(ctx->r[3]);
++      if (!this_va || !ks || !ks->memory() || !ks->processor()) {
++        ctx->r[3] = 0x80070057u;
++        return;
++      }
++      auto* mem = ks->memory();
++      const uint32_t user_idx =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x2Cu));
++      const uint64_t req_xuid =
++          xe::load_and_swap<uint64_t>(mem->TranslateVirtual(this_va + 0x30u));
++      const uint32_t num_settings =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x38u));
++      const uint32_t setting_ids_ptr =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x3Cu));
++      const uint32_t flags =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x40u));
++      const uint32_t cb_results_va = this_va + 0x44u;
++      const uint32_t avail_size =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(cb_results_va));
++      const uint32_t results_va =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x50u));
++
++      const uint64_t lx = GetActiveLocalXuid();
++      const uint64_t ox = GetActiveOnlineXuid();
++      const bool is_me = (req_xuid == 0ull) ||
++                         (lx != 0ull && req_xuid == lx) ||
++                         (ox != 0ull && req_xuid == ox);
++
++      const uint64_t saved_r1 = ctx->r[1];
++      const uint64_t saved_lr = ctx->lr;
++      const uint32_t frame_sp = static_cast<uint32_t>(saved_r1) - 0x80u;
++      ctx->r[1] = frame_sp;
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(frame_sp),
++                                   static_cast<uint32_t>(saved_r1));
++
++      // Invoke real LLE XamUserReadProfileSettingsEx (0x816B16A8) synchronously
++      // (pOverlapped = 0). For Me, pass xuid_cnt=0 so LLE reads local GPD cleanly.
++      ctx->r[3] = 0xFFFE07D1u;
++      ctx->r[4] = is_me ? 0u : user_idx;
++      ctx->r[5] = is_me ? 0u : 1u;
++      ctx->r[6] = is_me ? 0u : (this_va + 0x30u);
++      ctx->r[7] = num_settings;
++      ctx->r[8] = setting_ids_ptr;
++      ctx->r[9] = flags;
++      ctx->r[10] = cb_results_va;
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(frame_sp + 0x54u),
++                                   results_va);
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(frame_sp + 0x5Cu), 0u);
++      ctx->lr = 0xBCBCBCBCu;
++      ks->processor()->ExecuteRaw(ctx->thread_state, 0x816B16A8u);
++      uint32_t err = static_cast<uint32_t>(ctx->r[3]);
++
++      if (is_me && err == kXErrorSuccess && results_va != 0u &&
++          avail_size >= 8u && IsOnlineForGuide()) {
++        int32_t gs = 0;
++        int32_t titles_played = 0;
++        int32_t ach_earned = 0;
++        int32_t zone_code = 1;
++        int32_t rep_stars = 5;
++        int32_t tier_code = g_is_gold.load() ? 6 : 3;
++        std::string motto;
++        std::string real_name;
++        std::string location;
++        std::string bio;
++        {
++          std::lock_guard<std::mutex> lock(g_state.mu);
++          gs = static_cast<int32_t>(g_state.conn.gamerscore);
++          titles_played = static_cast<int32_t>(g_state.titles_played_count);
++          ach_earned =
++              static_cast<int32_t>(g_state.achievements_unlocked_count);
++          zone_code = g_state.profile_gamer_zone_code;
++          rep_stars = g_state.profile_reputation_stars;
++          motto = g_state.profile_motto;
++          real_name = g_state.profile_real_name;
++          location = g_state.profile_location;
++          bio = g_state.profile_bio;
++        }
++        const float rep_float =
++            static_cast<float>(std::clamp<int32_t>(rep_stars, 0, 5)) * 20.0f;
++        uint32_t rep_fbits = 0u;
++        std::memcpy(&rep_fbits, &rep_float, sizeof(rep_fbits));
++
++        auto* out_buf = mem->TranslateVirtual<uint8_t*>(results_va);
++        const uint32_t out_cnt = xe::load_and_swap<uint32_t>(out_buf + 0u);
++        const uint32_t arr_va = xe::load_and_swap<uint32_t>(out_buf + 4u);
++        const uint32_t buf_end = results_va + avail_size;
++        if (arr_va != 0u && out_cnt > 0u && out_cnt <= 32u) {
++          uint32_t ext_cursor = arr_va + out_cnt * 40u;
++          for (uint32_t i = 0; i < out_cnt; ++i) {
++            uint8_t* ent = mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
++            if (!ent) break;
++            const uint32_t src = xe::load_and_swap<uint32_t>(ent + 0u);
++            if (src != 0u && (ent[24] == 4u || ent[24] == 6u)) {
++              const uint32_t dsz = xe::load_and_swap<uint32_t>(ent + 32u);
++              const uint32_t dva = xe::load_and_swap<uint32_t>(ent + 36u);
++              if (dva >= results_va && dva < buf_end) {
++                const uint32_t end_va = std::min<uint32_t>(
++                    buf_end, dva + std::max<uint32_t>(dsz, 2u));
++                ext_cursor =
++                    std::max<uint32_t>(ext_cursor, (end_va + 3u) & ~3u);
++              }
++            }
++          }
++          auto write_wstr = [&](uint8_t* ent, uint32_t sid,
++                                const std::string& text) {
++            const uint32_t max_bytes = (sid >> 16u) & 0xFFFu;
++            if (max_bytes < 2u) return;
++            const std::u16string u16 = xe::to_utf16(text);
++            const size_t nch =
++                std::min<size_t>(u16.size(), (max_bytes / 2u) - 1u);
++            const uint32_t byte_len = static_cast<uint32_t>((nch + 1u) * 2u);
++            uint32_t target_va = 0u;
++            const uint32_t prev_src = xe::load_and_swap<uint32_t>(ent + 0u);
++            const uint32_t prev_sz = xe::load_and_swap<uint32_t>(ent + 32u);
++            const uint32_t prev_va = xe::load_and_swap<uint32_t>(ent + 36u);
++            if (prev_src != 0u && ent[24] == 4u &&
++                prev_va >= results_va + 8u && prev_va + byte_len <= buf_end &&
++                prev_sz >= byte_len) {
++              target_va = prev_va;
++            } else if (ext_cursor + byte_len <= buf_end) {
++              target_va = ext_cursor;
++              ext_cursor = (ext_cursor + byte_len + 3u) & ~3u;
++            }
++            if (target_va == 0u) return;
++            uint8_t* dst = mem->TranslateVirtual<uint8_t*>(target_va);
++            for (size_t c = 0; c < nch; ++c) {
++              xe::store_and_swap<uint16_t>(dst + c * 2u,
++                                           static_cast<uint16_t>(u16[c]));
++            }
++            xe::store_and_swap<uint16_t>(dst + nch * 2u, 0u);
++            xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++            ent[24] = 4u;
++            xe::store_and_swap<uint32_t>(ent + 32u, byte_len);
++            xe::store_and_swap<uint32_t>(ent + 36u, target_va);
++          };
++
++          for (uint32_t i = 0; i < out_cnt; ++i) {
++            uint8_t* ent = mem->TranslateVirtual<uint8_t*>(arr_va + i * 40u);
++            if (!ent) break;
++            const uint32_t sid = xe::load_and_swap<uint32_t>(ent + 16u);
++            if (sid == 0x10040006u) {  // XPROFILE_GAMERCARD_CRED
++              const int32_t prev_gs =
++                  (xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                      ? xe::load_and_swap<int32_t>(ent + 32u)
++                      : 0;
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 1u;
++              xe::store_and_swap<int32_t>(ent + 32u, std::max(prev_gs, gs));
++            } else if (sid == 0x10040004u) {  // XPROFILE_GAMERCARD_ZONE
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 1u;
++              xe::store_and_swap<int32_t>(ent + 32u, zone_code);
++            } else if (sid == 0x5004000Bu) {  // XPROFILE_GAMERCARD_REP (float)
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 5u;
++              xe::store_and_swap<uint32_t>(ent + 32u, rep_fbits);
++            } else if (sid == 0x1004003Au) {  // XPROFILE_GAMER_TIER
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 1u;
++              xe::store_and_swap<int32_t>(ent + 32u, tier_code);
++            } else if (sid == 0x10040012u) {  // TITLES_PLAYED
++              const int32_t prev_tp =
++                  (xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                      ? xe::load_and_swap<int32_t>(ent + 32u)
++                      : 0;
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 1u;
++              xe::store_and_swap<int32_t>(ent + 32u,
++                                          std::max(prev_tp, titles_played));
++            } else if (sid == 0x10040013u) {  // ACHIEVEMENTS_EARNED
++              const int32_t prev_ae =
++                  (xe::load_and_swap<uint32_t>(ent + 0u) != 0u)
++                      ? xe::load_and_swap<int32_t>(ent + 32u)
++                      : 0;
++              xe::store_and_swap<uint32_t>(ent + 0u, 2u);
++              ent[24] = 1u;
++              xe::store_and_swap<int32_t>(ent + 32u,
++                                          std::max(prev_ae, ach_earned));
++            } else if (sid == 0x402C0011u && !motto.empty()) {
++              write_wstr(ent, sid, motto);
++            } else if (sid == 0x41040040u && !real_name.empty()) {
++              write_wstr(ent, sid, real_name);
++            } else if (sid == 0x40520041u && !location.empty()) {
++              write_wstr(ent, sid, location);
++            } else if (sid == 0x43E80043u && !bio.empty()) {
++              write_wstr(ent, sid, bio);
++            }
++          }
++          static std::atomic<int> gc_rd_cnt{0};
++          if (gc_rd_cnt.fetch_add(1) < 12) {
++            XELOGI(
++                "[UCH-Live] XuiGamerCard CProfileSettingsReader::DoRead(u={}, "
++                "cnt={}) -> overlaid Universal Live (gs={}G zone={} rep={}*)",
++                user_idx, out_cnt, gs, zone_code, rep_stars);
++          }
++        }
++      }
++
++      // Mirror 0x818C7A38..0x818C7A70 synchronous completion cleanup on the
++      // global pending-read counter (0x81AEE448 protected by CS 0x81A93A64),
++      // and store the completed HRESULT directly into this->0x24 so
++      // 0x818C6E68 sees S_OK immediately and posts XUI message 0x0800000A
++      // (MeGamercardWorker::OnProfileSettingsReadComplete) on frame 1!
++      const uint32_t queued_flag =
++          xe::load_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x4Cu));
++      if (queued_flag != 0u) {
++        ctx->r[3] = 0x81A93A64u;
++        ctx->lr = 0xBCBCBCBCu;
++        ks->processor()->ExecuteRaw(ctx->thread_state, 0x81A72384u);
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x48u),
++                                     0u);
++        const uint32_t cur_cnt =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(0x81AEE448u));
++        if (cur_cnt > 0u) {
++          xe::store_and_swap<uint32_t>(mem->TranslateVirtual(0x81AEE448u),
++                                       cur_cnt - 1u);
++        }
++        ctx->r[3] = 0x81A93A64u;
++        ctx->lr = 0xBCBCBCBCu;
++        ks->processor()->ExecuteRaw(ctx->thread_state, 0x81A72394u);
++      } else {
++        xe::store_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x48u),
++                                     0u);
++      }
++
++      const uint32_t hr = (err == 0u)
++                              ? 0u
++                              : (static_cast<int32_t>(err) < 0
++                                     ? err
++                                     : (0x80070000u | (err & 0xFFFFu)));
++      xe::store_and_swap<uint32_t>(mem->TranslateVirtual(this_va + 0x24u), hr);
++      ctx->r[1] = saved_r1;
++      ctx->lr = saved_lr;
++      ctx->r[3] = hr;
 +      return;
 +    }
 +
@@ -4131,9 +5568,10 @@ index 0000000..04f4adb
 +        ks->processor()->Execute(ctx->thread_state, slot->real_addr);
 +        return;
 +      }
-+      XELOGI("[UCH-Live] Intercepted {} (remote xuid={:016X}) -> opening Hub Profile",
++      XELOGI("[UCH-Live] Intercepted {} (remote xuid={:016X}) -> opening Hub Friend Gamercard",
 +             slot->name, target_xuid);
-+      SpawnConsoleBlade(&RunProfileBlade, slot->is_hud_module);
++      g_pending_gamercard_xuid.store(target_xuid);
++      SpawnConsoleBlade(&RunPendingFriendGamerCardBlade, slot->is_hud_module);
 +      ctx->r[3] = kXErrorSuccess;
 +      return;
 +    }
@@ -4443,11 +5881,17 @@ index 0000000..04f4adb
 +      const uint64_t orig_arg0 = ctx->r[3];
 +      const bool expose_online = ShouldExposeOnlineForSlot(slot);
 +      bool matches_active = false;
++      const uint64_t ox = GetActiveOnlineXuid();
++      const uint64_t lx = GetActiveLocalXuid();
 +      if (slot->kind == HookKind::kGetUserFlags) {
-+        matches_active = (orig_arg0 == 0ull && g_user0_signed_in.load());
++        matches_active =
++            g_user0_signed_in.load() &&
++            (orig_arg0 == 0ull || (ox != 0ull && orig_arg0 == ox) ||
++             (lx != 0ull && orig_arg0 == lx));
++        if (orig_arg0 != 0ull && orig_arg0 == ox && lx != 0ull) {
++          ctx->r[3] = lx;
++        }
 +      } else {
-+        const uint64_t ox = GetActiveOnlineXuid();
-+        const uint64_t lx = GetActiveLocalXuid();
 +        if (orig_arg0 != 0 && (orig_arg0 == ox || orig_arg0 == lx)) {
 +          matches_active = true;
 +          if (orig_arg0 == ox && lx != 0) {
@@ -4464,13 +5908,20 @@ index 0000000..04f4adb
 +        if ((fixed & 0x80000000u) != 0u) {
 +          fixed = 0u;
 +        }
-+        // Clear subscription tier bits 20..23 and online bits 0..1, set Universal Live
-+        fixed &= ~0x00F00003u;
++        // Clear subscription tier bits 20..23, parental control bit 24, and online bits 0..1
++        fixed &= ~0x01F00003u;
 +        fixed |= 0x00010002u;  // Live-enabled + signed-in online state
 +        fixed |= (g_is_gold.load() ? 6u : 3u) << 20u;
 +        ctx->r[3] = fixed;
 +      }
-+      if (slot->is_dash_module && cvars::uch_live_trace_dash) {
++      if (slot->is_gamerprofile_module) {
++        static std::atomic<int> gpuf_cnt{0};
++        if (gpuf_cnt.fetch_add(1) < 20) {
++          XELOGI("[UCH-GP-TRACE] {}({:X}) raw={:08X} -> ret={:08X}",
++                 slot->name, orig_arg0, raw_flags,
++                 static_cast<uint32_t>(ctx->r[3]));
++        }
++      } else if (slot->is_dash_module && cvars::uch_live_trace_dash) {
 +        static std::atomic<int> ufcnt{0};
 +        if (ufcnt.fetch_add(1) < 30) {
 +          XELOGI("[UCH-DASH-TRACE] {}({:X}) raw={:08X} -> ret={:08X}",
@@ -4665,7 +6116,13 @@ index 0000000..04f4adb
 +      if (user_idx == 0u && ShouldExposeOnlineForSlot(slot)) {
 +        ctx->r[3] = 1u;
 +      }
-+      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++      if (slot->is_gamerprofile_module) {
++        static std::atomic<int> gpio_cnt{0};
++        if (gpio_cnt.fetch_add(1) < 25) {
++          XELOGI("[UCH-GP-TRACE] XamUserIsOnlineEnabled(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_ret, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
++      } else if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +        static std::atomic<int> cnt{0};
 +        if (cnt.fetch_add(1) < 30) {
 +          XELOGI("[UCH-HUD-TRACE] XamUserIsOnlineEnabled(u={}) raw={} -> ret={} lr={:08X}",
@@ -4742,7 +6199,13 @@ index 0000000..04f4adb
 +          }
 +        }
 +      }
-+      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++      if (slot->is_gamerprofile_module) {
++        static std::atomic<int> gpss_cnt{0};
++        if (gpss_cnt.fetch_add(1) < 25) {
++          XELOGI("[UCH-GP-TRACE] XamUserGetSigninState(u={}) raw={} -> ret={} lr={:08X}",
++                 user_idx, raw_st, static_cast<uint32_t>(ctx->r[3]), lr);
++        }
++      } else if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +        static std::atomic<int> cnt{0};
 +        if (cnt.fetch_add(1) < 30) {
 +          XELOGI("[UCH-HUD-TRACE] XamUserGetSigninState(u={}) raw={} -> ret={} lr={:08X}",
@@ -4797,7 +6260,19 @@ index 0000000..04f4adb
 +          }
 +        }
 +      }
-+      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++      if (slot->is_gamerprofile_module) {
++        static std::atomic<int> gpx_cnt{0};
++        if (gpx_cnt.fetch_add(1) < 25) {
++          uint64_t out64 = 0;
++          if (xuid_ptr && ks && ks->memory()) {
++            out64 = xe::load_and_swap<uint64_t>(
++                ks->memory()->TranslateVirtual(xuid_ptr));
++          }
++          XELOGI("[UCH-GP-TRACE] XamUserGetXUID(u={}, mask={:X}) raw={:08X} -> ret={:08X} xuid={:016X} lr={:08X}",
++                 user_idx, type_mask, raw_ret, static_cast<uint32_t>(ctx->r[3]),
++                 out64, lr);
++        }
++      } else if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +        static std::atomic<int> cnt{0};
 +        if (cnt.fetch_add(1) < 40) {
 +          uint64_t out64 = 0;
@@ -4938,7 +6413,13 @@ index 0000000..04f4adb
 +          // and hud.xex require XONLINE_S_LOGON_CONNECTION_ESTABLISHED (0x001510F0)
 +          // to load live EPIX dashhome.xml and display the connected Xbox Guide.
 +          ctx->r[3] = kXOnlineLogonConnectionEstablished;
-+          if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++          if (slot->is_gamerprofile_module) {
++            static std::atomic<int> gpm_cnt{0};
++            if (gpm_cnt.fetch_add(1) < 20) {
++              XELOGI("[UCH-GP-TRACE] XMsgInProcessCall(FC, 58003) -> {:08X} lr={:08X}",
++                     kXOnlineLogonConnectionEstablished, lr);
++            }
++          } else if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +            static std::atomic<int> cnt{0};
 +            if (cnt.fetch_add(1) < 20) {
 +              XELOGI("[UCH-HUD-TRACE] XMsgInProcessCall(FC, 58003) -> {:08X} lr={:08X}",
@@ -4991,6 +6472,47 @@ index 0000000..04f4adb
 +                                       kXOnlineNatOpen);
 +          ctx->r[3] = kXErrorSuccess;
 +          return;
++        }
++        if (msg_id == 0x0005801Cu && buf_len >= 0x10000u && ks &&
++            ks->memory()) {
++          // XPresenceGetUserState (verified at xam 0x81828400 & gamerprofile
++          // 0x9011DAB4 -> XamGetUserStatus): packed 3-slot XLiveParam list at
++          // buf_len (count at +0x200 == 3):
++          //   [0] (+12) = uint64_t* pXuid
++          //   [1] (+28) = uint32_t* pState (bit0=ONLINE, bit2=APPEAR_OFFLINE,
++          //               bits16..19=0 ACTIVE -> XamGetUserStatus returns 0x0D!)
++          //   [2] (+44) = uint32_t* pTitleId
++          auto* mem = ks->memory();
++          const uint32_t pcount = xe::load_and_swap<uint32_t>(
++              mem->TranslateVirtual(buf_len + 0x200u));
++          if (pcount == 3u) {
++            const uint32_t state_ptr = xe::load_and_swap<uint32_t>(
++                mem->TranslateVirtual(buf_len + 28u));
++            const uint32_t tid_ptr = xe::load_and_swap<uint32_t>(
++                mem->TranslateVirtual(buf_len + 44u));
++            if (state_ptr) {
++              // Bit 0 (0x00000001) = Online & Active on Universal Live.
++              xe::store_and_swap<uint32_t>(mem->TranslateVirtual(state_ptr),
++                                           0x00000001u);
++            }
++            if (tid_ptr) {
++              uint32_t cur_tid = kDashboardTitleId;
++              if (auto tm = ks->GetExecutableModule()) {
++                if (tm->title_id() != 0u) cur_tid = tm->title_id();
++              }
++              xe::store_and_swap<uint32_t>(mem->TranslateVirtual(tid_ptr),
++                                           cur_tid);
++            }
++            static std::atomic<int> pres_cnt{0};
++            if (pres_cnt.fetch_add(1) < 20) {
++              XELOGI(
++                  "[UCH-Live] XMsgInProcessCall(FC, 5801C XPresenceGetUserState, "
++                  "mod='{}') -> state=0x00000001 (ONLINE_ACTIVE)",
++                  slot->mod_name);
++            }
++            ctx->r[3] = kXErrorSuccess;
++            return;
++          }
 +        }
 +        if (msg_id == 0x00058020u && buf_len >= 0x10000u && ks &&
 +            ks->memory()) {
@@ -5108,7 +6630,14 @@ index 0000000..04f4adb
 +                                     1u);
 +        ctx->r[3] = kXErrorSuccess;
 +      }
-+      if (slot->is_hud_module && cvars::uch_live_trace_hud) {
++      if (slot->is_gamerprofile_module) {
++        static std::atomic<int> gpm_all{0};
++        if (gpm_all.fetch_add(1) < 30) {
++          XELOGI("[UCH-GP-TRACE] XMsgInProcessCall({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
++                 app_id, msg_id, buf_ptr, buf_len,
++                 static_cast<uint32_t>(ctx->r[3]), lr);
++        }
++      } else if (slot->is_hud_module && cvars::uch_live_trace_hud) {
 +        static std::atomic<int> all_cnt{0};
 +        if (all_cnt.fetch_add(1) < 40) {
 +          XELOGI("[UCH-HUD-TRACE] XMsgInProcessCall({:X}, {:X}, {:X}, {:X}) -> {:08X} lr={:08X}",
@@ -5160,9 +6689,16 @@ index 0000000..04f4adb
 +              std::memcpy(ent + 8u, friends[i].gamertag.data(), n);
 +            }
 +            ent[8u + n] = '\0';
-+            // +24 (0x18): dwFriendState (0x1 = ONLINE, upper request bits = 0)
-+            xe::store_and_swap<uint32_t>(
-+                ent + 24u, friends[i].is_online ? 0x00000001u : 0x00000000u);
++            // +24 (0x18): dwFriendState (0x1 = ONLINE, 0x10 = RECEIVEDREQUEST,
++            // 0x20 = SENTREQUEST)
++            uint32_t fstate = 0u;
++            if (friends[i].is_pending_request) {
++              fstate = friends[i].is_incoming_request ? 0x00000010u
++                                                      : 0x00000020u;
++            } else if (friends[i].is_online) {
++              fstate = 0x00000001u;
++            }
++            xe::store_and_swap<uint32_t>(ent + 24u, fstate);
 +          }
 +        }
 +        if (ret_cnt_ptr) {
@@ -6053,7 +7589,8 @@ index 0000000..04f4adb
 +    MakeTrampolineTable(std::make_index_sequence<kMaxHookSlots>{});
 +
 +HookKind ClassifyXamExport(const std::string& name, bool is_game, bool is_hud,
-+                           bool is_dash, bool is_avatar_editor) {
++                           bool is_dash, bool is_avatar_editor,
++                           bool is_gamerprofile, bool is_guide_friends) {
 +  if (is_hud && (name == "XamUserLogon" || name == "XamUserLogonEx")) {
 +    return HookKind::kHudUserLogon;
 +  }
@@ -6063,16 +7600,20 @@ index 0000000..04f4adb
 +  if (uch_xhttp::IsXHttpOrDnsExport(name)) {
 +    return HookKind::kXHttpBridgeDispatch;
 +  }
-+  if ((is_dash || is_avatar_editor) && name == "XamQueryLiveHiveW") {
++  if ((is_dash || is_avatar_editor || is_gamerprofile) &&
++      name == "XamQueryLiveHiveW") {
 +    return HookKind::kQueryLiveHiveW;
 +  }
-+  if ((is_dash || is_avatar_editor) && name == "XamQueryLiveHiveA") {
++  if ((is_dash || is_avatar_editor || is_gamerprofile) &&
++      name == "XamQueryLiveHiveA") {
 +    return HookKind::kQueryLiveHiveA;
 +  }
-+  if ((is_dash || is_avatar_editor) && name == "XamGetLiveHiveValueW") {
++  if ((is_dash || is_avatar_editor || is_gamerprofile) &&
++      name == "XamGetLiveHiveValueW") {
 +    return HookKind::kGetLiveHiveValueW;
 +  }
-+  if ((is_dash || is_avatar_editor) && name == "XamGetLiveHiveValueA") {
++  if ((is_dash || is_avatar_editor || is_gamerprofile) &&
++      name == "XamGetLiveHiveValueA") {
 +    return HookKind::kGetLiveHiveValueA;
 +  }
 +  if (is_dash && name == "XamRequestToken") {
@@ -6084,10 +7625,13 @@ index 0000000..04f4adb
 +  if ((is_dash || is_avatar_editor) && name == "XamVerifyXSignerSignature") {
 +    return HookKind::kVerifyLocalManifestSignature;
 +  }
-+  if ((is_dash || is_hud || is_avatar_editor) && name == "XNotifyGetNext") {
++  if ((is_dash || is_hud || is_avatar_editor || is_gamerprofile ||
++       is_guide_friends) &&
++      name == "XNotifyGetNext") {
 +    return HookKind::kNotifyGetNext;
 +  }
-+  if ((is_dash || is_hud || is_game || is_avatar_editor) &&
++  if ((is_dash || is_hud || is_game || is_avatar_editor || is_gamerprofile ||
++       is_guide_friends) &&
 +      (name == "XNetLogonGetExtendedStatus" ||
 +       name == "NetDll_XnpLogonGetStatus" ||
 +       name == "XNetLogonGetMachineID" ||
@@ -6095,7 +7639,8 @@ index 0000000..04f4adb
 +       (is_dash && name == "NetDll_XNetGetTitleXnAddr"))) {
 +    return HookKind::kXNetLogonAdapter;
 +  }
-+  if (is_avatar_editor && name == "XamUserGetOnlineCountryFromXUID") {
++  if ((is_avatar_editor || is_gamerprofile) &&
++      name == "XamUserGetOnlineCountryFromXUID") {
 +    return HookKind::kGetOnlineCountryFromXuid;
 +  }
 +  if (is_avatar_editor && name == "XamUserProfileSync") {
@@ -6132,12 +7677,34 @@ index 0000000..04f4adb
 +  if (name == "XamShowPartyUI" || name == "XamShowPartyInviteUI") {
 +    return HookKind::kShowPartyUI;
 +  }
-+  if (is_dash && name == "XamLaunchAvatarEditor") {
++  if ((is_dash || is_gamerprofile) && name == "XamLaunchAvatarEditor") {
 +    return HookKind::kLaunchAvatarEditor;
 +  }
-+  if (is_dash && (name == "XamUserReadProfileSettings" ||
-+                  name == "XamUserReadProfileSettingsEx")) {
++  if ((is_dash || is_gamerprofile || is_guide_friends) &&
++      (name == "XamUserReadProfileSettings" ||
++       name == "XamUserReadProfileSettingsEx")) {
 +    return HookKind::kReadProfileSettings;
++  }
++  if (is_gamerprofile && name == "XamUserWriteProfileSettings") {
++    return HookKind::kWriteProfileSettings;
++  }
++  if (is_gamerprofile && name == "XamProfileRenameAccount") {
++    return HookKind::kProfileRenameAccount;
++  }
++  if (is_gamerprofile && name == "XamProfileEnumerate") {
++    return HookKind::kProfileEnumerate;
++  }
++  if (is_gamerprofile && name == "XamAppGetInterappWorkspace") {
++    return HookKind::kProfileInterappWorkspace;
++  }
++  if (is_gamerprofile && (name == "XamUserCreateTitlesPlayedEnumerator" ||
++                          name == "XamUserCreateAchievementEnumerator" ||
++                          name == "XamGetCachedGamerTagW")) {
++    return HookKind::kProfileTranslateXuid;
++  }
++  if (is_gamerprofile && (name == "XMsgStartIORequest" ||
++                          name == "XMsgStartIORequestEx")) {
++    return HookKind::kProfileMsgStartIoRequest;
 +  }
 +  if (name == "XamShowBeaconsUI") {
 +    return HookKind::kShowBeaconsUI;
@@ -6178,7 +7745,8 @@ index 0000000..04f4adb
 +  if (is_dash && name == "XamUserGetUsersMissingAvatars") {
 +    return HookKind::kGetUsersMissingAvatars;
 +  }
-+  if ((is_dash || is_avatar_editor) && name == "XamProfileGetLiveLegalLocale") {
++  if ((is_dash || is_avatar_editor || is_gamerprofile) &&
++      name == "XamProfileGetLiveLegalLocale") {
 +    return HookKind::kGetLiveLegalLocale;
 +  }
 +  if ((is_dash || is_hud) && name == "XamGetLanguageTypefacePatch") {
@@ -6205,13 +7773,14 @@ index 0000000..04f4adb
 +  if (name == "XamUserGetSigninInfo") {
 +    return HookKind::kGetSigninInfo;
 +  }
-+  if ((is_hud || is_game || is_avatar_editor ||
++  if ((is_hud || is_game || is_avatar_editor || is_gamerprofile ||
++       is_guide_friends ||
 +       (is_dash && (cvars::uch_live_dash_online_mode ||
 +                    cvars::uch_live_trace_dash))) &&
 +      name == "XMsgInProcessCall") {
 +    return HookKind::kXMsgInProcessCall;
 +  }
-+  if ((is_dash || is_hud) && name == "XamEnumerate") {
++  if ((is_dash || is_hud || is_guide_friends) && name == "XamEnumerate") {
 +    return HookKind::kXamEnumerate;
 +  }
 +  if (!is_game && name == "NetDll_XNetGetEthernetLinkStatus") {
@@ -6279,13 +7848,23 @@ index 0000000..04f4adb
 +         xe::utf8::equal_case(name, "AvatarEditor.xex");
 +}
 +
++bool IsGamerProfileModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "gamerprofile") ||
++         xe::utf8::equal_case(name, "gamerprofile.xex");
++}
++
++bool IsGuideFriendsModule(const std::string& name) {
++  return xe::utf8::equal_case(name, "Guide.Friends") ||
++         xe::utf8::equal_case(name, "Guide.Friends.xex");
++}
++
 +bool IsTargetSystemModule(const std::string& name) {
 +  return xe::utf8::equal_case(name, "dash") ||
 +         xe::utf8::equal_case(name, "dash.xex") ||
 +         IsHudSystemModule(name) ||
 +         IsAvatarEditorModule(name) ||
-+         xe::utf8::equal_case(name, "gamerprofile") ||
-+         xe::utf8::equal_case(name, "gamerprofile.xex") ||
++         IsGamerProfileModule(name) ||
++         IsGuideFriendsModule(name) ||
 +         xe::utf8::equal_case(name, "Xam.Community") ||
 +         xe::utf8::equal_case(name, "Xam.Community.xex") ||
 +         xe::utf8::equal_case(name, "signin") ||
@@ -6323,7 +7902,8 @@ index 0000000..04f4adb
 +      name.rfind("dash.ExtraAVCodecs", 0) == 0 ||
 +      name.rfind("dash.ClosedCaption", 0) == 0 ||
 +      name.rfind("dash.natal", 0) == 0 ||
-+      name.rfind("Guide.", 0) == 0 || name.rfind("nomni", 0) == 0 ||
++      (!IsGuideFriendsModule(name) && name.rfind("Guide.", 0) == 0) ||
++      name.rfind("nomni", 0) == 0 ||
 +      name.rfind("aac", 0) == 0) {
 +    return true;
 +  }
@@ -6533,6 +8113,43 @@ index 0000000..04f4adb
 +  SpawnConsoleBlade(&RunBeaconsBlade);
 +}
 +
++void TriggerEpixMarketplaceBlade(const std::string& trigger) {
++  if (!cvars::uch_live_enabled || g_stop.load() || trigger.empty()) {
++    return;
++  }
++  xe::Emulator* emu = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    emu = g_state.emulator;
++  }
++  if (!emu) {
++    return;
++  }
++  XELOGI("[UCH-Live] TriggerEpixMarketplaceBlade('{}')", trigger);
++  std::thread([emu, trigger]() {
++    WorkerGuard wg;
++    xe::threading::set_name("UCH-EpixMarket");
++    // Give dash.xex a moment to finish parsing the EPIX XML response cleanly
++    xe::threading::Sleep(std::chrono::milliseconds(180));
++    bool expected = false;
++    if (!g_dialog_open.compare_exchange_strong(expected, true)) {
++      return;
++    }
++    if (trigger == "active-downloads") {
++      RunActiveDownloadsBlade(emu);
++    } else if (trigger == "purchase-history") {
++      RunPurchaseHistoryBlade(emu);
++    } else if (trigger.rfind("marketplace-acquire:", 0) == 0) {
++      RunMarketplaceItemBlade(emu, trigger.substr(20), true);
++    } else if (trigger.rfind("marketplace-details:", 0) == 0) {
++      RunMarketplaceItemBlade(emu, trigger.substr(20), false);
++    } else if (trigger == "marketplace-browse") {
++      RunMarketplaceBlade(emu);
++    }
++    g_dialog_open.store(false);
++  }).detach();
++}
++
 +bool ResolveLiveHiveValue(const std::string& key, std::string* out_value) {
 +  if (!out_value) return false;
 +  const uint16_t hub_port = uch_xhttp::GetConfiguredHubPort();
@@ -6628,6 +8245,15 @@ index 0000000..04f4adb
 +                         ? g_state.cached_friends_online
 +                         : g_state.cached_friends_total;
 +    *out_value = std::to_string(n);
++    return true;
++  }
++  if (key == "UchSocialFriendsSubtitle") {
++    std::lock_guard<std::mutex> lock(g_state.mu);
++    const size_t total = g_state.cached_friends_total;
++    const size_t online = g_state.cached_friends_online;
++    *out_value = std::to_string(total) +
++                 (total == 1u ? " amigo, " : " amigos, ") +
++                 std::to_string(online) + " online";
 +    return true;
 +  }
 +  if (key == "UchSocialFriends") {
@@ -6997,6 +8623,10 @@ index 0000000..04f4adb
 +                       xe::utf8::equal_case(bound_name, "dash.xex");
 +  const bool is_avatar_editor =
 +      IsAvatarEditorModule(mod_name) || IsAvatarEditorModule(bound_name);
++  const bool is_gamerprofile =
++      IsGamerProfileModule(mod_name) || IsGamerProfileModule(bound_name);
++  const bool is_guide_friends =
++      IsGuideFriendsModule(mod_name) || IsGuideFriendsModule(bound_name);
 +  if (is_avatar_editor) {
 +    g_avatar_editor_conn_notify_pending.store(true);
 +  }
@@ -7025,8 +8655,9 @@ index 0000000..04f4adb
 +      auto* ex = er->GetExportByOrdinal(lib.name, fn.ordinal);
 +      if (!ex || !ex->name) continue;
 +      const std::string exp_name(ex->name);
-+      const HookKind kind = ClassifyXamExport(exp_name, is_game, is_hud,
-+                                              is_dash, is_avatar_editor);
++      const HookKind kind = ClassifyXamExport(
++          exp_name, is_game, is_hud, is_dash, is_avatar_editor,
++          is_gamerprofile, is_guide_friends);
 +      if (kind == HookKind::kNone) continue;
 +
 +      const uint32_t w0 = xe::load_and_swap<uint32_t>(
@@ -7066,6 +8697,8 @@ index 0000000..04f4adb
 +      g_slots[slot_idx].is_hud_module = is_hud;
 +      g_slots[slot_idx].is_dash_module = is_dash;
 +      g_slots[slot_idx].is_avatar_editor = is_avatar_editor;
++      g_slots[slot_idx].is_gamerprofile_module = is_gamerprofile;
++      g_slots[slot_idx].is_guide_friends_module = is_guide_friends;
 +      g_slots[slot_idx].is_game_module = is_game;
 +      g_slots[slot_idx].mod_name = mod_name;
 +      g_slots[slot_idx].name = exp_name;
@@ -7085,6 +8718,82 @@ index 0000000..04f4adb
 +  XELOGI("[UCH-Live] Armed {} in-console xam.xex bridge hook(s) on {} module '{}': [{}]",
 +         installed, is_game ? "game" : (is_hud ? "guide/hud" : "system"),
 +         mod_name, armed_names);
++
++  // Arm surgical in-memory hooks on Retail 17559 xam.xex's XuiGamerCard
++  // MeGamercardWorker + CProfileSettingsReader ONCE before hud/gamerprofile
++  // instantiate any Gamercard, verified by exact base address and PPC
++  // instruction signatures so non-17559 builds are safely skipped.
++  if ((is_dash || is_hud || is_gamerprofile) && emulator->processor()) {
++    static std::atomic<bool> g_xam_gamercard_armed{false};
++    bool expected = false;
++    if (g_xam_gamercard_armed.compare_exchange_strong(expected, true)) {
++      auto* proc = emulator->processor();
++      // Must query a CODE address inside xam.xex (.text 0x81670000..0x81A80000);
++      // 0x815F0000 is RODATA and outside XexModule::ContainsAddress!
++      auto* xam_cpu_mod = proc->LookupModule(0x818C86E0u);
++      int xam_gc_installed = 0;
++      auto arm_xam_fn = [&](uint32_t va, uint32_t exp_w0, uint32_t exp_w1,
++                            HookKind kind, const char* label) {
++        if (!xam_cpu_mod) return;
++        const uint32_t cur_w0 =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(va));
++        const uint32_t cur_w1 =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(va + 4u));
++        if (cur_w0 != exp_w0 || cur_w1 != exp_w1) {
++          XELOGW(
++              "[UCH-Live] Skipping XamGamerCard hook {} at {:08X} (sig "
++              "{:08X}/{:08X} != {:08X}/{:08X})",
++              label, va, cur_w0, cur_w1, exp_w0, exp_w1);
++          return;
++        }
++        const size_t slot_idx = g_slots_used.fetch_add(1);
++        if (slot_idx >= kMaxHookSlots) return;
++        g_slots[slot_idx].kind = kind;
++        g_slots[slot_idx].real_addr = va;
++        g_slots[slot_idx].thunk_va = va;
++        g_slots[slot_idx].is_hud_module = true;
++        g_slots[slot_idx].mod_name = "xam";
++        g_slots[slot_idx].name = label;
++        if (!kernel::xboxkrnl::GuidePatchWord(va, cur_w0, 0x44000042u,
++                                              "UchXamGamerCard") ||
++            !kernel::xboxkrnl::GuidePatchWord(va + 4u, cur_w1, 0x4E800020u,
++                                              "UchXamGamerCard")) {
++          return;
++        }
++        auto* fn = proc->LookupFunction(xam_cpu_mod, va);
++        if (fn && fn->is_guest()) {
++          static_cast<xe::cpu::GuestFunction*>(fn)->SetupExtern(
++              g_trampolines[slot_idx], nullptr);
++          ++xam_gc_installed;
++        }
++      };
++
++      // 1) 0x818C86E0: MeGamercardWorker XamGetUserStatus -> 0x0D (Online)
++      arm_xam_fn(0x818C86E0u, 0x7D8802A6u, 0x9181FFF8u,
++                 HookKind::kXamGamerCardUserStatus, "XamGamerCardUserStatus");
++      // 2) 0x818C79B8: CProfileSettingsReader::DoRead -> Universal Live overlay
++      arm_xam_fn(0x818C79B8u, 0x7D8802A6u, 0x4BE65A11u,
++                 HookKind::kXamGamerCardProfileDoRead,
++                 "XamGamerCardProfileDoRead");
++      // 3) 0x8172BF24: MeGamercardWorker online-only branch bl XamUserGetMembershipTier
++      //    -> li r3, 6 (Gold membership banner on onlineBaseScene)
++      if (xam_cpu_mod) {
++        const uint32_t tier_call =
++            xe::load_and_swap<uint32_t>(mem->TranslateVirtual(0x8172BF24u));
++        if (tier_call == 0x4BFAED25u) {
++          if (kernel::xboxkrnl::GuidePatchWord(0x8172BF24u, tier_call,
++                                               0x38600006u,
++                                               "UchXamGamerCardTier")) {
++            ++xam_gc_installed;
++          }
++        }
++      }
++      XELOGI(
++          "[UCH-Live] Armed {} Retail 17559 xam.xex XuiGamerCard online "
++          "bridge hook(s) (Rep / Gamerscore / Zone / Gold)",
++          xam_gc_installed);
++    }
++  }
 +
 +  // Phase B: When a real Xbox 360 game is launched dynamically from Retail
 +  // Metro 17559 `Meus Jogos` via XexLoadExecutable, reload Xenia's SPA XDBF
@@ -7150,6 +8859,14 @@ index 0000000..04f4adb
 +      uint32_t hub_orig_size = 0u;
 +      uint32_t hub_offset = 0u;
 +      bool found_hub = false;
++      uint32_t main_size_pos = 0u;
++      uint32_t main_orig_size = 0u;
++      uint32_t main_offset = 0u;
++      bool found_main = false;
++      uint32_t meview_size_pos = 0u;
++      uint32_t meview_orig_size = 0u;
++      uint32_t meview_offset = 0u;
++      bool found_meview = false;
 +      for (uint16_t i = 0; i < num_files && pos + 9u < 4096u; ++i) {
 +        const uint32_t fsz = xe::load_and_swap<uint32_t>(xuiz + pos);
 +        const uint32_t foff = xe::load_and_swap<uint32_t>(xuiz + pos + 4u);
@@ -7160,6 +8877,17 @@ index 0000000..04f4adb
 +          hub_orig_size = fsz;
 +          hub_offset = foff;
 +          found_hub = true;
++        } else if (nlen == 8u && std::memcmp(fname, "main.lub", 8) == 0) {
++          main_size_pos = pos;
++          main_orig_size = fsz;
++          main_offset = foff;
++          found_main = true;
++        } else if (nlen == 15u &&
++                   std::memcmp(fname, "MeViewScene.lub", 15) == 0) {
++          meview_size_pos = pos;
++          meview_orig_size = fsz;
++          meview_offset = foff;
++          found_meview = true;
 +        }
 +        pos += 9u + static_cast<uint32_t>(nlen);
 +      }
@@ -7380,12 +9108,43 @@ index 0000000..04f4adb
 +          k.nval = d;
 +          return k;
 +        };
++        auto knil = []() -> LuaConst {
++          LuaConst k;
++          k.type = 0u;
++          return k;
++        };
 +        static constexpr uint32_t kOpMove = 0, kOpLoadK = 1, kOpLoadBool = 2,
 +                                  kOpLoadNil = 3, kOpGetUpval = 4,
 +                                  kOpGetGlobal = 5, kOpGetTable = 6,
-+                                  kOpSetTable = 9, kOpSelf = 11, kOpJmp = 22,
++                                  kOpSetTable = 9, kOpNewTable = 10,
++                                  kOpSelf = 11, kOpJmp = 22, kOpEq = 23,
 +                                  kOpLt = 24, kOpTest = 26, kOpCall = 28,
-+                                  kOpReturn = 30, kOpClosure = 36;
++                                  kOpTailCall = 29, kOpReturn = 30,
++                                  kOpSetList = 34, kOpClosure = 36;
++
++        auto make_navigate_app_proto = [&](const LuaProto& orig_p,
++                                           const char* app_pkg,
++                                           const char* dest_arg) {
++          LuaProto p;
++          p.has_src = orig_p.has_src;
++          p.src = orig_p.src;
++          p.l1 = orig_p.l1;
++          p.l2 = orig_p.l2;
++          p.maxstack = 5u;
++          p.code = {
++              abx(kOpGetGlobal, 0, 0),       // 0: App
++              abc(kOpGetTable, 0, 0, 257),   // 1: .UI
++              abc(kOpGetTable, 0, 0, 258),   // 2: .NavigateToApp
++              abx(kOpLoadK, 1, 3),           // 3: app_pkg
++              abx(kOpLoadK, 2, 4),           // 4: dest_arg
++              abc(kOpCall, 0, 3, 1),         // 5: call
++              abc(kOpReturn, 0, 1, 0),       // 6: return
++          };
++          p.ks = {kstr("App"), kstr("UI"), kstr("NavigateToApp"), kstr(app_pkg),
++                  kstr(dest_arg)};
++          p.lineinfo.assign(p.code.size(), p.l1);
++          return p;
++        };
 +
 +        auto make_social_int_proto = [&](const LuaProto& orig_p,
 +                                         const char* mod_name,
@@ -7531,13 +9290,39 @@ index 0000000..04f4adb
 +          for (auto& pr : f->protos) self(self, &pr);
 +        };
 +
++        auto write_ro_span = [](uint8_t* dst, const void* src,
++                                size_t n) -> bool {
++          const uintptr_t base =
++              reinterpret_cast<uintptr_t>(dst) & ~uintptr_t(0xFFFull);
++          const uintptr_t end =
++              (reinterpret_cast<uintptr_t>(dst) + n + 0xFFFull) &
++              ~uintptr_t(0xFFFull);
++          const size_t span = static_cast<size_t>(end - base);
++          xe::memory::PageAccess old_access =
++              xe::memory::PageAccess::kReadOnly;
++          if (!xe::memory::Protect(reinterpret_cast<void*>(base), span,
++                                   xe::memory::PageAccess::kReadWrite,
++                                   &old_access)) {
++            return false;
++          }
++          std::memcpy(dst, src, n);
++          xe::memory::Protect(reinterpret_cast<void*>(base), span, old_access,
++                              nullptr);
++          return true;
++        };
++
++        // 1. HubChannel.lub: Friends tile navigates natively into Retail 17559
++        //    social app ("destination=friends"), Avatar Store launches
++        //    AvatarEditor.xex, Activity Feed opens Beacons, and SetActive
++        //    refreshes the live friend count badge from SQLite.
 +        LuaProto root;
 +        int patched_protos = 0;
 +        if (parse_lub(orig_ptr, hub_orig_size, &root)) {
 +          for (auto& pr : root.protos) {
 +            if (pr.l1 == 353u && pr.protos.size() == 4u) {
-+              pr.protos[0] = make_social_int_proto(
-+                  pr.protos[0], "Social", "ShowPartyInviteUI", 0.0);
++              pr.protos[0] = make_navigate_app_proto(
++                  pr.protos[0], "builtin.social.lua.offline.xzp",
++                  "destination=friends");
 +              pr.protos[1] = make_social_int_proto(
 +                  pr.protos[1], "Social", "LaunchAvatarEditor", 0.0);
 +              pr.protos[3] = make_social_int_proto(
@@ -7554,26 +9339,6 @@ index 0000000..04f4adb
 +          strip_locvars(strip_locvars, &root);
 +          const std::vector<uint8_t> patched = serialize_lub(orig_ptr, root);
 +          if (patched_protos == 5 && patched.size() <= hub_orig_size) {
-+            auto write_ro_span = [](uint8_t* dst, const void* src,
-+                                    size_t n) -> bool {
-+              const uintptr_t base =
-+                  reinterpret_cast<uintptr_t>(dst) & ~uintptr_t(0xFFFull);
-+              const uintptr_t end =
-+                  (reinterpret_cast<uintptr_t>(dst) + n + 0xFFFull) &
-+                  ~uintptr_t(0xFFFull);
-+              const size_t span = static_cast<size_t>(end - base);
-+              xe::memory::PageAccess old_access =
-+                  xe::memory::PageAccess::kReadOnly;
-+              if (!xe::memory::Protect(reinterpret_cast<void*>(base), span,
-+                                       xe::memory::PageAccess::kReadWrite,
-+                                       &old_access)) {
-+                return false;
-+              }
-+              std::memcpy(dst, src, n);
-+              xe::memory::Protect(reinterpret_cast<void*>(base), span,
-+                                  old_access, nullptr);
-+              return true;
-+            };
 +            uint32_t new_len_be =
 +                xe::byte_swap(static_cast<uint32_t>(patched.size()));
 +            const bool ok_sz = write_ro_span(xuiz + hub_size_pos, &new_len_be,
@@ -7602,6 +9367,399 @@ index 0000000..04f4adb
 +        } else {
 +          XELOGW("[UCH-Live] Skipping Social RAM upgrade (HubChannel.lub parse "
 +                 "failed)");
++        }
++
++        // 2. main.lub: route _mode == "friends" -> MeViewScene (which renders
++        //    authentic Retail 17559 social#FriendsLayout1.xur when
++        //    Driver._mode == "friends", and leaves "meview" 100% untouched).
++        if (found_main && main_orig_size >= 64u) {
++          const uint8_t* main_ptr = xuiz + data_start + main_offset;
++          LuaProto main_root;
++          bool main_patched = false;
++          if (parse_lub(main_ptr, main_orig_size, &main_root)) {
++            for (auto& pr : main_root.protos) {
++              if (pr.l1 == 185u) {
++                for (auto& k : pr.ks) {
++                  if (k.type == 4u && k.has_sval && k.sval == "FriendsScene") {
++                    k.sval = "MeViewScene";
++                    main_patched = true;
++                  }
++                }
++              }
++            }
++            if (main_patched) {
++              strip_locvars(strip_locvars, &main_root);
++              const std::vector<uint8_t> patched_main =
++                  serialize_lub(main_ptr, main_root);
++              if (patched_main.size() <= main_orig_size) {
++                uint32_t new_len_be =
++                    xe::byte_swap(static_cast<uint32_t>(patched_main.size()));
++                const bool ok =
++                    write_ro_span(xuiz + main_size_pos, &new_len_be,
++                                  sizeof(new_len_be)) &&
++                    write_ro_span(xuiz + data_start + main_offset,
++                                  patched_main.data(), patched_main.size());
++                XELOGI(
++                    "[UCH-Live] Upgraded Retail 17559 Social main.lub in RAM "
++                    "(friends -> MeViewScene: {} -> {} bytes, ok={})",
++                    main_orig_size, patched_main.size(), ok);
++              }
++            }
++          }
++        }
++
++        // 3. MeViewScene.lub: when Driver._mode == "friends", render the
++        //    authentic Retail 17559 3D Friends stage (social#FriendsLayout1.xur
++        //    + 3 left Metro tiles: Grupos, Avisos & Atividades, Adicionar Amigo
++        //    + 3D Xbox 360 Avatar & Diorama + top-right "amigos / X amigos, Y
++        //    online"). When Driver._mode == "meview", delegate 100% to the
++        //    original Retail MeViewScene closures.
++        if (found_meview && meview_orig_size >= 64u) {
++          const uint8_t* mv_ptr = xuiz + data_start + meview_offset;
++          LuaProto mv_root;
++          if (parse_lub(mv_ptr, meview_orig_size, &mv_root)) {
++            auto make_friends_desc_wrapper = [&](LuaProto orig_p) {
++              LuaProto p;
++              p.has_src = orig_p.has_src;
++              p.src = orig_p.src;
++              p.l1 = orig_p.l1;
++              p.l2 = orig_p.l2;
++              p.nparams = 2u;  // R0=self, R1=scene
++              p.maxstack = 12u;
++              p.ks = {
++                  kstr("Driver"),                             // 0
++                  kstr("_mode"),                              // 1
++                  kstr("friends"),                            // 2
++                  knum(1.0),                                  // 3
++                  kstr("PanelObject"),                        // 4
++                  kstr("_NewButton"),                         // 5
++                  kstr("Params"),                             // 6
++                  kstr("SlotType"),                           // 7
++                  kstr("button"),                             // 8
++                  kstr("NameStringId"),                       // 9
++                  kstr("Icon"),                               // 10
++                  kstr("PressAction"),                        // 11
++                  kstr("PressParams"),                        // 12
++                  kstr("Social"),                             // 13
++                  kstr("ShowPartyUI"),                        // 14
++                  kstr("ShowPartyInviteUI"),                  // 15
++                  kstr("1"),                                  // 16
++                  knum(112.0),                                // 17: Grupos
++                  kstr("common://ico_64x_StartParty.png"),    // 18
++                  kstr("2"),                                  // 19
++                  knum(22.0),                                 // 20: Avisos & Ativ.
++                  kstr("common://ico_64x_Beacon.png"),        // 21
++                  kstr("3"),                                  // 22
++                  knum(12.0),                                 // 23: Adicionar Amigo
++                  kstr("common://ico_64x_AddFriends.png"),    // 24
++                  knum(0.0),                                  // 25
++                  kstr("4"),                                  // 26
++                  kstr("_NewMeViewAvatarSlotScene"),          // 27
++              };
++              auto& c = p.code;
++              // If Driver._mode ~= "friends", jump to orig_p tailcall
++              c.push_back(abx(kOpGetGlobal, 2, 0));           // 0: Driver
++              c.push_back(abc(kOpGetTable, 2, 2, 256 + 1));   // 1: ._mode
++              c.push_back(abc(kOpEq, 0, 2, 256 + 2));         // 2: == "friends"
++              const size_t jmp_to_orig_idx = c.size();
++              c.push_back(0u);  // placeholder JMP to orig_p
++
++              // R2 = {}; R3 = {}; R2[1] = R3
++              c.push_back(abc(kOpNewTable, 2, 1, 0));
++              c.push_back(abc(kOpNewTable, 3, 0, 4));
++              c.push_back(abc(kOpSetTable, 2, 256 + 3, 3));
++
++              auto emit_btn = [&](uint32_t slot_k, uint32_t name_k,
++                                  uint32_t icon_k, uint32_t fn_k,
++                                  uint32_t arg_k) {
++                // R4 = desc table; R3[slot_k] = R4
++                c.push_back(abc(kOpNewTable, 4, 0, 4));
++                c.push_back(abx(kOpGetGlobal, 5, 5));  // _NewButton
++                c.push_back(abc(kOpSetTable, 4, 256 + 4, 5));
++                // R5 = Params = { R6 }
++                c.push_back(abc(kOpNewTable, 5, 1, 0));
++                c.push_back(abc(kOpNewTable, 6, 0, 3));
++                c.push_back(abc(kOpSetTable, 6, 256 + 7, 256 + 8));
++                c.push_back(abc(kOpSetTable, 6, 256 + 9, 256 + name_k));
++                c.push_back(abc(kOpSetTable, 6, 256 + 10, 256 + icon_k));
++                c.push_back(abc(kOpSetList, 5, 1, 1));
++                c.push_back(abc(kOpSetTable, 4, 256 + 6, 5));
++                // PressAction = Social[fn_k]
++                c.push_back(abx(kOpGetGlobal, 5, 13));
++                c.push_back(abc(kOpGetTable, 5, 5, 256 + fn_k));
++                c.push_back(abc(kOpSetTable, 4, 256 + 11, 5));
++                // PressParams = { K[arg_k] }
++                c.push_back(abc(kOpNewTable, 5, 1, 0));
++                c.push_back(abx(kOpLoadK, 6, arg_k));
++                c.push_back(abc(kOpSetList, 5, 1, 1));
++                c.push_back(abc(kOpSetTable, 4, 256 + 12, 5));
++                // R3[K[slot_k]] = R4
++                c.push_back(abc(kOpSetTable, 3, 256 + slot_k, 4));
++              };
++
++              // Slot "1": Grupos (Parties) -> Social.ShowPartyUI(1)
++              emit_btn(16, 17, 18, 14, 3);
++              // Slot "2": Avisos & Atividades -> Social.ShowPartyUI(0)
++              emit_btn(19, 20, 21, 14, 25);
++              // Slot "3": Adicionar Amigo -> Social.ShowPartyInviteUI(1)
++              emit_btn(22, 23, 24, 15, 3);
++
++              // Slot "4": 3D Xbox 360 Avatar + 3D Diorama
++              c.push_back(abc(kOpNewTable, 4, 0, 2));
++              c.push_back(abx(kOpGetGlobal, 5, 27));  // _NewMeViewAvatarSlotScene
++              c.push_back(abc(kOpSetTable, 4, 256 + 4, 5));
++              c.push_back(abc(kOpNewTable, 5, 0, 0));  // Params = {}
++              c.push_back(abc(kOpSetTable, 4, 256 + 6, 5));
++              c.push_back(abc(kOpSetTable, 3, 256 + 26, 4));
++
++              c.push_back(abc(kOpReturn, 2, 2, 0));  // return R2
++
++              // Original MeViewScene:CreateSceneDescription(self, scene)
++              const int32_t orig_pc = static_cast<int32_t>(c.size());
++              c[jmp_to_orig_idx] = asbx(
++                  kOpJmp, 0, orig_pc - static_cast<int32_t>(jmp_to_orig_idx) - 1);
++              c.push_back(abx(kOpClosure, 2, 0));
++              c.push_back(abc(kOpMove, 3, 0, 0));
++              c.push_back(abc(kOpMove, 4, 1, 0));
++              c.push_back(abc(kOpTailCall, 2, 3, 0));
++              c.push_back(abc(kOpReturn, 2, 0, 0));
++
++              p.protos.push_back(std::move(orig_p));
++              p.lineinfo.assign(p.code.size(), p.l1);
++              return p;
++            };
++
++            auto make_friends_templates_wrapper = [&](LuaProto orig_p) {
++              LuaProto p;
++              p.has_src = orig_p.has_src;
++              p.src = orig_p.src;
++              p.l1 = orig_p.l1;
++              p.l2 = orig_p.l2;
++              p.nups = orig_p.nups;  // 1 (upval 0 = templates)
++              p.upnames = orig_p.upnames;
++              p.nparams = 1u;  // R0 = self
++              p.maxstack = 6u;
++              p.ks = {
++                  kstr("Driver"),                    // 0
++                  kstr("_mode"),                     // 1
++                  kstr("friends"),                   // 2
++                  knum(1.0),                         // 3
++                  kstr("social#FriendsLayout1.xur"), // 4
++                  knum(2.0),                         // 5
++                  knil(),                            // 6
++                  kstr("_scene"),                    // 7
++                  kstr("GamerpicLayer"),             // 8
++                  kstr("SetShow"),                   // 9
++                  kstr("social#MeViewLayout1.xur"),  // 10
++                  kstr("social#MeViewLayout2.xur"),  // 11
++                  kstr("_templates"),                // 12
++                  kstr("GetChildById"),              // 13
++                  kstr("NoFriendsScene"),            // 14
++              };
++              auto& c = p.code;
++              c.push_back(abx(kOpGetGlobal, 1, 0));          // 0: Driver
++              c.push_back(abc(kOpGetTable, 1, 1, 256 + 1));  // 1: ._mode
++              c.push_back(abc(kOpEq, 0, 1, 256 + 2));        // 2: == "friends"
++              const size_t jmp_meview = c.size();
++              c.push_back(0u);  // -> meview_branch
++
++              // friends branch: templates = { "social#FriendsLayout1.xur" }
++              c.push_back(abc(kOpGetUpval, 1, 0, 0));
++              c.push_back(abc(kOpSetTable, 1, 256 + 3, 256 + 4));
++              c.push_back(abc(kOpSetTable, 1, 256 + 5, 256 + 6));
++              // Hide GamerpicLayer (REF-1 has clean friends title without pic)
++              c.push_back(abc(kOpGetTable, 1, 0, 256 + 7));
++              c.push_back(abc(kOpGetTable, 1, 1, 256 + 8));
++              c.push_back(abc(kOpTest, 1, 0, 0));
++              c.push_back(asbx(kOpJmp, 0, 3));
++              c.push_back(abc(kOpSelf, 1, 1, 256 + 9));
++              c.push_back(abc(kOpLoadBool, 3, 0, 0));
++              c.push_back(abc(kOpCall, 1, 3, 1));
++              const size_t jmp_call_orig = c.size();
++              c.push_back(0u);  // -> call_orig
++
++              // meview branch: restore { MeViewLayout1, MeViewLayout2 }
++              const int32_t meview_pc = static_cast<int32_t>(c.size());
++              c[jmp_meview] = asbx(
++                  kOpJmp, 0, meview_pc - static_cast<int32_t>(jmp_meview) - 1);
++              c.push_back(abc(kOpGetUpval, 1, 0, 0));
++              c.push_back(abc(kOpSetTable, 1, 256 + 3, 256 + 10));
++              c.push_back(abc(kOpSetTable, 1, 256 + 5, 256 + 11));
++
++              // Call original CreateTemplates(self)
++              const int32_t call_orig_pc = static_cast<int32_t>(c.size());
++              c[jmp_call_orig] = asbx(
++                  kOpJmp, 0,
++                  call_orig_pc - static_cast<int32_t>(jmp_call_orig) - 1);
++              c.push_back(abx(kOpClosure, 1, 0));
++              c.push_back(abc(kOpGetUpval, 0, 0, 0));  // pass upval 0
++              c.push_back(abc(kOpMove, 2, 0, 0));
++              c.push_back(abc(kOpCall, 1, 2, 1));
++
++              // In friends mode, hide NoFriendsScene overlay
++              c.push_back(abx(kOpGetGlobal, 1, 0));
++              c.push_back(abc(kOpGetTable, 1, 1, 256 + 1));
++              c.push_back(abc(kOpEq, 0, 1, 256 + 2));
++              const size_t jmp_done1 = c.size();
++              c.push_back(0u);
++              c.push_back(abc(kOpGetTable, 1, 0, 256 + 12));
++              c.push_back(abc(kOpGetTable, 1, 1, 256 + 3));
++              c.push_back(abc(kOpSelf, 1, 1, 256 + 13));
++              c.push_back(abx(kOpLoadK, 3, 14));
++              c.push_back(abc(kOpCall, 1, 3, 2));
++              c.push_back(abc(kOpTest, 1, 0, 0));
++              const size_t jmp_done2 = c.size();
++              c.push_back(0u);
++              c.push_back(abc(kOpSelf, 1, 1, 256 + 9));
++              c.push_back(abc(kOpLoadBool, 3, 0, 0));
++              c.push_back(abc(kOpCall, 1, 3, 1));
++
++              const int32_t done_pc = static_cast<int32_t>(c.size());
++              c[jmp_done1] = asbx(
++                  kOpJmp, 0, done_pc - static_cast<int32_t>(jmp_done1) - 1);
++              c[jmp_done2] = asbx(
++                  kOpJmp, 0, done_pc - static_cast<int32_t>(jmp_done2) - 1);
++              c.push_back(abc(kOpReturn, 0, 1, 0));
++
++              p.protos.push_back(std::move(orig_p));
++              p.lineinfo.assign(p.code.size(), p.l1);
++              return p;
++            };
++
++            auto make_friends_userdata_wrapper = [&](LuaProto orig_p) {
++              LuaProto coro;
++              coro.has_src = orig_p.has_src;
++              coro.src = orig_p.src;
++              coro.l1 = orig_p.l1;
++              coro.l2 = orig_p.l2;
++              coro.nups = 1u;  // upval 0 = self
++              coro.nparams = 0u;
++              coro.maxstack = 6u;
++              coro.ks = {
++                  kstr("Util"),                       // 0
++                  kstr("SetSceneTitle"),              // 1
++                  kstr("_scene"),                     // 2
++                  kstr("hub"),                        // 3
++                  kstr("GetString"),                  // 4
++                  knum(154.0),                        // 5: "amigos"
++                  kstr("SetSceneSubtitle"),           // 6
++                  kstr("Xbox"),                       // 7
++                  kstr("System"),                     // 8
++                  kstr("GetLiveHiveValue"),           // 9
++                  kstr("UchSocialFriendsSubtitle"),   // 10
++              };
++              coro.code = {
++                  // Util.SetSceneTitle(self._scene.hub, Util.GetString(154))
++                  abx(kOpGetGlobal, 0, 0),
++                  abc(kOpGetTable, 0, 0, 256 + 1),
++                  abc(kOpGetUpval, 1, 0, 0),
++                  abc(kOpGetTable, 1, 1, 256 + 2),
++                  abc(kOpGetTable, 1, 1, 256 + 3),
++                  abx(kOpGetGlobal, 2, 0),
++                  abc(kOpGetTable, 2, 2, 256 + 4),
++                  abx(kOpLoadK, 3, 5),
++                  abc(kOpCall, 2, 2, 2),
++                  abc(kOpCall, 0, 3, 1),
++                  // Util.SetSceneSubtitle(self._scene.hub,
++                  //     Xbox.System.GetLiveHiveValue("UchSocialFriendsSubtitle"))
++                  abx(kOpGetGlobal, 0, 0),
++                  abc(kOpGetTable, 0, 0, 256 + 6),
++                  abc(kOpGetUpval, 1, 0, 0),
++                  abc(kOpGetTable, 1, 1, 256 + 2),
++                  abc(kOpGetTable, 1, 1, 256 + 3),
++                  abx(kOpGetGlobal, 2, 7),
++                  abc(kOpGetTable, 2, 2, 256 + 8),
++                  abc(kOpGetTable, 2, 2, 256 + 9),
++                  abx(kOpLoadK, 3, 10),
++                  abc(kOpCall, 2, 2, 2),
++                  abc(kOpCall, 0, 3, 1),
++                  abc(kOpReturn, 0, 1, 0),
++              };
++              coro.lineinfo.assign(coro.code.size(), coro.l1);
++              coro.upnames.push_back({true, "self"});
++
++              LuaProto p;
++              p.has_src = orig_p.has_src;
++              p.src = orig_p.src;
++              p.l1 = orig_p.l1;
++              p.l2 = orig_p.l2;
++              p.nparams = 1u;  // R0 = self
++              p.maxstack = 6u;
++              p.ks = {
++                  kstr("Driver"),   // 0
++                  kstr("_mode"),    // 1
++                  kstr("friends"),  // 2
++                  kstr("_scene"),   // 3
++                  kstr("Start"),    // 4
++              };
++              p.code = {
++                  abx(kOpGetGlobal, 1, 0),
++                  abc(kOpGetTable, 1, 1, 256 + 1),
++                  abc(kOpEq, 0, 1, 256 + 2),
++                  asbx(kOpJmp, 0, 6),  // -> 10 (orig)
++                  abc(kOpGetTable, 1, 0, 256 + 3),
++                  abc(kOpSelf, 1, 1, 256 + 4),
++                  abx(kOpClosure, 3, 1),  // coro
++                  abc(kOpMove, 0, 0, 0),  // upval 0 = self
++                  abc(kOpCall, 1, 3, 1),
++                  abc(kOpReturn, 0, 1, 0),
++                  // 10: orig_p(self)
++                  abx(kOpClosure, 1, 0),
++                  abc(kOpMove, 2, 0, 0),
++                  abc(kOpTailCall, 1, 2, 0),
++                  abc(kOpReturn, 1, 0, 0),
++              };
++              p.protos.push_back(std::move(orig_p));
++              p.protos.push_back(std::move(coro));
++              p.lineinfo.assign(p.code.size(), p.l1);
++              return p;
++            };
++
++            int mv_patched = 0;
++            for (auto& pr : mv_root.protos) {
++              if (pr.l1 == 149u) {
++                pr = make_friends_desc_wrapper(std::move(pr));
++                ++mv_patched;
++              } else if (pr.l1 == 446u) {
++                pr = make_friends_templates_wrapper(std::move(pr));
++                ++mv_patched;
++              } else if (pr.l1 == 499u) {
++                pr = make_friends_userdata_wrapper(std::move(pr));
++                ++mv_patched;
++              }
++            }
++            if (mv_patched == 3) {
++              auto strip_debug_info = [](auto&& self, LuaProto* f) -> void {
++                f->has_src = false;
++                f->src.clear();
++                f->lineinfo.clear();
++                f->locvars.clear();
++                f->upnames.clear();
++                for (auto& pr : f->protos) self(self, &pr);
++              };
++              strip_debug_info(strip_debug_info, &mv_root);
++              const std::vector<uint8_t> patched_mv =
++                  serialize_lub(mv_ptr, mv_root);
++              if (patched_mv.size() <= meview_orig_size) {
++                uint32_t new_len_be =
++                    xe::byte_swap(static_cast<uint32_t>(patched_mv.size()));
++                const bool ok =
++                    write_ro_span(xuiz + meview_size_pos, &new_len_be,
++                                  sizeof(new_len_be)) &&
++                    write_ro_span(xuiz + data_start + meview_offset,
++                                  patched_mv.data(), patched_mv.size());
++                XELOGI(
++                    "[UCH-Live] Upgraded Retail 17559 MeViewScene.lub in RAM "
++                    "(native 3D FriendsLayout1 stage: {} -> {} bytes, ok={})",
++                    meview_orig_size, patched_mv.size(), ok);
++              } else {
++                XELOGW(
++                    "[UCH-Live] MeViewScene.lub RAM upgrade exceeded budget "
++                    "({} > {} bytes)",
++                    patched_mv.size(), meview_orig_size);
++              }
++            }
++          }
 +        }
 +      }
 +    }
@@ -7846,10 +10004,10 @@ index 0000000..04f4adb
 +}  // namespace xe
 diff --git a/src/xenia/kernel/uch_live_bridge.h b/src/xenia/kernel/uch_live_bridge.h
 new file mode 100644
-index 0000000..7381b11
+index 0000000..addaa7e
 --- /dev/null
 +++ b/src/xenia/kernel/uch_live_bridge.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,137 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — In-Console Xbox Live Bridge for Xenia Guide HUD
@@ -7980,6 +10138,7 @@ index 0000000..7381b11
 +void OpenAchievementsBlade(xe::Emulator* emulator);
 +void OpenPartyBlade(xe::Emulator* emulator);
 +void OpenBeaconsBlade(xe::Emulator* emulator);
++void TriggerEpixMarketplaceBlade(const std::string& trigger);
 +
 +}  // namespace uch
 +}  // namespace kernel
@@ -7988,10 +10147,10 @@ index 0000000..7381b11
 +#endif  // XENIA_KERNEL_UCH_LIVE_BRIDGE_H_
 diff --git a/src/xenia/kernel/uch_xhttp_bridge.cc b/src/xenia/kernel/uch_xhttp_bridge.cc
 new file mode 100644
-index 0000000..9603cd9
+index 0000000..47375f2
 --- /dev/null
 +++ b/src/xenia/kernel/uch_xhttp_bridge.cc
-@@ -0,0 +1,1483 @@
+@@ -0,0 +1,1496 @@
 +/**
 + ******************************************************************************
 + * Universal Console Hub — Universal Live XHttp Local Redirector & Isolation
@@ -8286,6 +10445,19 @@ index 0000000..9603cd9
 +      if (out_content_type) {
 +        *out_content_type = xe::to_utf8(
 +            std::u16string(reinterpret_cast<const char16_t*>(ct_buf)));
++      }
++    }
++
++    wchar_t trig_buf[256] = {};
++    DWORD trig_sz = sizeof(trig_buf);
++    if (WinHttpQueryHeaders(h_req, WINHTTP_QUERY_CUSTOM, L"X-UCH-Trigger-Blade",
++                            trig_buf, &trig_sz, WINHTTP_NO_HEADER_INDEX) &&
++        trig_sz > 0) {
++      const std::string trig = xe::to_utf8(
++          std::u16string(reinterpret_cast<const char16_t*>(trig_buf)));
++      if (!trig.empty()) {
++        XELOGI("[UCH-XHttp] Received X-UCH-Trigger-Blade='{}'", trig);
++        uch::TriggerEpixMarketplaceBlade(trig);
 +      }
 +    }
 +
@@ -13824,7 +15996,7 @@ index bbfaff2..7e77306 100644
    if (!ok) {
      const auto& alt = g_hv_keys[kAlternate[key_type]];
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
-index 88f340e..1decdcd 100644
+index 88f340e..3bc8742 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
 +++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
 @@ -842,6 +842,8 @@ static X_STATUS GuideCdRomIoctl(uint32_t code, lpvoid_t out, uint32_t out_len,
@@ -13860,6 +16032,58 @@ index 88f340e..1decdcd 100644
  dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size,
                                        const ppc_context_t& ctx) {
    if (!params || params_size != 0x58) {
+@@ -1271,20 +1283,41 @@ dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size,
+   folder += ".stfs";
+   auto* fs = kernel_state()->file_system();
+ 
+-  // Phase 1099z161: a REAL package on a read-only device (the system update's
+-  // FFFE07DF packages in SystemExtPartition) is mounted with Xenia's own STFS
+-  // reader instead of the folder model, which only suits packages this
+-  // emulator creates and writes (profiles, saves). Without it the avatar
+-  // asset pack mounted as an empty folder and the Avatar Editor could not open
+-  // AvatarAssetPack:\AvatarAssetPack.toc.
++  // Phase 1099z161 + Phase C Marketplace: a REAL single-file STFS package
++  // (system update FFFE07DF packages OR user-installed DLC 00000002 / TU
++  // 000B0000 / Theme 00030000 / Avatar 00009000 / Demo 00080000 on virtual HDD)
++  // must be mounted with Xenia's own STFS reader instead of the folder model,
++  // which only suits packages this emulator creates and writes (profiles, saves,
++  // caches that have a sibling `.stfs` folder or header-only CON <= padded_hdr).
+   bool real_package = false;
+-  if (read_only_source && !std::filesystem::exists(folder, ec)) {
++  if (!std::filesystem::exists(folder, ec)) {
+     std::ifstream in(package_path, std::ios::binary);
+     char magic[4] = {};
+     in.read(magic, 4);
+-    real_package = in.gcount() == 4 && (std::memcmp(magic, "PIRS", 4) == 0 ||
+-                                        std::memcmp(magic, "CON ", 4) == 0 ||
+-                                        std::memcmp(magic, "LIVE", 4) == 0);
++    const bool is_live_or_pirs =
++        in.gcount() == 4 &&
++        (std::memcmp(magic, "PIRS", 4) == 0 ||
++         std::memcmp(magic, "LIVE", 4) == 0);
++    const bool is_con =
++        in.gcount() == 4 && std::memcmp(magic, "CON ", 4) == 0;
++    if (is_live_or_pirs || is_con) {
++      const uint64_t file_sz = std::filesystem::file_size(package_path, ec);
++      uint32_t header_sz = 0;
++      if (!ec && file_sz >= 0x3A0) {
++        in.seekg(0x340, std::ios::beg);
++        uint8_t hbuf[4] = {};
++        in.read(reinterpret_cast<char*>(hbuf), 4);
++        header_sz = (uint32_t(hbuf[0]) << 24) | (uint32_t(hbuf[1]) << 16) |
++                    (uint32_t(hbuf[2]) << 8) | uint32_t(hbuf[3]);
++      }
++      const uint64_t padded_hdr =
++          header_sz >= 0x971Au
++              ? xe::round_up<uint64_t>(header_sz, 0x1000ull)
++              : 0xA000ull;
++      if (read_only_source || is_live_or_pirs || (!ec && file_sz > padded_hdr)) {
++        real_package = true;
++      }
++    }
+   }
+   if (real_package) {
+     if (!fs->ResolvePath(device_name)) {
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h b/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
 index e496fa1..1c7a56a 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_strings.h
