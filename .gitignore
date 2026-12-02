@@ -20,6 +20,11 @@ src-tauri/gen/
 *.sqlite
 *.sqlite3
 
+# AI / Agent local files
+.agents/
+GEMINI.md
+docs/agents/
+
 # Logs & temporary files
 logs/
 *.log

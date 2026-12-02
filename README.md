@@ -58,7 +58,7 @@ Entre os recursos desenvolvidos estão:
 - [Matriz Honesta de Compatibilidade Universal Live](docs/UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md)
 - [Patch do Fork Xenia](docs/xenia-fork/README.md)
 - [Integração SystemUpdate 17559](docs/SYSTEMUPDATE_17559_INTEGRATION.md) · [Avatares](docs/AVATAR_SYSTEM.md) · [Xbox Guide](docs/XBOX_GUIDE_INTEGRATION.md)
-- [Schema do Banco de Dados](docs/DATABASE_SCHEMA.md) · [Testes](docs/TESTING.md) · [Limitações Conhecidas](docs/KNOWN_LIMITATIONS.md)
+- [Schema do Banco de Dados](docs/DATABASE_SCHEMA.md) · [Limitações Conhecidas](docs/KNOWN_LIMITATIONS.md)
 
 ## Filosofia do projeto
 
