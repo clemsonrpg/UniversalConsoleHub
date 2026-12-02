@@ -1,15 +1,23 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
+  Copy,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   Globe,
   KeyRound,
+  Link2,
   Pause,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
+  Server,
   Shield,
   ShoppingBag,
   Sparkles,
@@ -28,18 +36,25 @@ import {
 import type {
   ConnectedFeatureMatrixItem,
   ConnectedFeatureStatus,
+  FieldTestReport,
   IssuedXboxAuthTokenDto,
   MarketplaceContentType,
   MarketplaceItemRecord,
+  NetworkDiagnosticReport,
   NetworkLayerProbe,
+  PairXboxLanPeerRequest,
   RegisterMarketplaceItemRequest,
   SaveXboxAvatarRequest,
   SaveXboxPrivacyRequest,
+  UniversalLiveConnectivityMode,
+  UniversalLiveNetworkConfig,
+  UniversalLiveNetworkScope,
   XboxAchievementComparisonDto,
   XboxAuthSessionRecord,
   XboxAvatarProfileRecord,
   XboxDownloadRecord,
   XboxFriendRequestRecord,
+  XboxLanNetworkOverviewDto,
   XboxLiveProfile,
   XboxNetworkStatusDto,
   XboxProfilePrivacyRecord,
@@ -477,14 +492,69 @@ export function XboxAvatarEditorPanel({
 }
 
 // =============================================================================
-// 2. 4-LAYER REAL NETWORK DIAGNOSTICS, OWN AUTH TOKENS, PRIVACY & LOGS
+// 2. 4-LAYER REAL NETWORK DIAGNOSTICS, CROSS-PC LAN/INTERNET, AUTH & LOGS
 // =============================================================================
+
+const NETWORK_SCOPE_LABELS: Record<UniversalLiveNetworkScope, string> = {
+  local_loopback: 'Loopback Local (127.0.0.1)',
+  same_lan: 'Mesma Rede Local (LAN)',
+  internet_relay: 'Internet via Relay UDP (UCHR)',
+};
+
+const NAT_CLASSIFICATION_LABELS: Record<string, string> = {
+  loopback_only: 'Somente Loopback Local',
+  lan_private: 'Rede Local Privada (LAN)',
+  public_open_or_cone: 'Aberto / Cone (porta preservada)',
+  public_symmetric_or_pat: 'Estrito / Simétrico (PAT — porta alterada)',
+  unreachable: 'Inacessível / Sem resposta',
+};
+
+const FIELD_TEST_VERDICT_LABELS: Record<string, { label: string; kind: 'ok' | 'warn' | 'err' }> = {
+  pass_internet_ready: { label: 'APROVADO · Pronto para Internet (Relay + HMAC)', kind: 'ok' },
+  pass_lan_ready: { label: 'APROVADO · Pronto para Rede Local (LAN)', kind: 'ok' },
+  pass_local_loopback_only: { label: 'PARCIAL · Somente Loopback Local', kind: 'warn' },
+  degraded_action_required: { label: 'DEGRADADO · Ação Necessária', kind: 'err' },
+};
+
+const LAN_TRUST_LABELS: Record<string, string> = {
+  paired: 'Pareado',
+  discovered: 'Descoberto',
+  pairing_pending_in: 'Pareamento Recebido',
+  pairing_pending_out: 'Pareamento Enviado',
+  revoked: 'Revogado',
+};
+
+const WINDOWS_FIREWALL_PORTS: ReadonlyArray<{ port: number; protocol: 'UDP' | 'TCP'; label: string }> = [
+  { port: 1000, protocol: 'UDP', label: 'QNet / VDP (Minecraft, CoD)' },
+  { port: 3074, protocol: 'UDP', label: 'System Link Principal' },
+  { port: 3174, protocol: 'UDP', label: 'System Link Secundária' },
+  { port: 36091, protocol: 'TCP', label: 'Sync Peer Hub (LAN/Internet)' },
+  { port: 36092, protocol: 'UDP', label: 'Descoberta LAN (Multicast)' },
+  { port: 36093, protocol: 'UDP', label: 'UDP Relay (UCHR)' },
+];
+
+const FIELD_TEST_PS_COMMAND =
+  'powershell -ExecutionPolicy Bypass -File scripts/uch_field_test_multiplayer.ps1 -PeerHost <IP_DO_OUTRO_PC>';
+
+function extractPortFromUrlOrHost(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /:(\d{1,5})(?:\/|$)/.exec(trimmed);
+  if (!match || !match[1]) return null;
+  const port = Number.parseInt(match[1], 10);
+  return Number.isFinite(port) && port > 0 && port <= 65535 ? port : null;
+}
 
 export interface XboxNetworkAndApiPanelProps {
   activeProfile: XboxLiveProfile | null;
   network: XboxNetworkStatusDto | null;
   authSessions: XboxAuthSessionRecord[];
   privacy: XboxProfilePrivacyRecord | null;
+  lanOverview?: XboxLanNetworkOverviewDto | null;
+  networkConfig?: UniversalLiveNetworkConfig | null;
+  networkDiagnostics?: NetworkDiagnosticReport | null;
+  fieldTestReport?: FieldTestReport | null;
   busy: boolean;
   onProbeNetwork: () => Promise<void>;
   onIssueAuthToken: (
@@ -493,6 +563,13 @@ export interface XboxNetworkAndApiPanelProps {
   ) => Promise<IssuedXboxAuthTokenDto>;
   onRevokeAuthToken: (sessionId: string) => Promise<void>;
   onSavePrivacy: (request: SaveXboxPrivacyRequest) => Promise<void>;
+  onRotateLanPairingCode?: () => Promise<void>;
+  onPairLanPeer?: (request: PairXboxLanPeerRequest) => Promise<void>;
+  onRevokeLanPeer?: (peerInstallationId: string) => Promise<void>;
+  onReconcileLanPeers?: () => Promise<void>;
+  onSaveNetworkConfig?: (config: UniversalLiveNetworkConfig) => Promise<void>;
+  onRunNetworkDiagnostics?: () => Promise<void>;
+  onRunNetworkFieldTest?: () => Promise<void>;
 }
 
 export function XboxNetworkAndApiPanel({
@@ -500,14 +577,43 @@ export function XboxNetworkAndApiPanel({
   network,
   authSessions,
   privacy,
+  lanOverview = null,
+  networkConfig = null,
+  networkDiagnostics = null,
+  fieldTestReport = null,
   busy,
   onProbeNetwork,
   onIssueAuthToken,
   onRevokeAuthToken,
   onSavePrivacy,
+  onRotateLanPairingCode,
+  onPairLanPeer,
+  onRevokeLanPeer,
+  onReconcileLanPeers,
+  onSaveNetworkConfig,
+  onRunNetworkDiagnostics,
+  onRunNetworkFieldTest,
 }: XboxNetworkAndApiPanelProps) {
   const [deviceLabel, setDeviceLabel] = useState('Cliente Local / Xenia Netplay');
   const [freshToken, setFreshToken] = useState<string | null>(null);
+
+  // Cross-PC LAN & Internet Pairing state
+  const [revealLocalPin, setRevealLocalPin] = useState(false);
+  const [peerEndpointInput, setPeerEndpointInput] = useState('');
+  const [peerPinInput, setPeerPinInput] = useState('');
+
+  // Relay & Internet access config state
+  const [connectivityMode, setConnectivityMode] = useState<UniversalLiveConnectivityMode>('auto');
+  const [publicRelayInput, setPublicRelayInput] = useState('');
+  const [publicHubInput, setPublicHubInput] = useState('');
+  const [copiedCommand, setCopiedCommand] = useState(false);
+
+  useEffect(() => {
+    if (!networkConfig) return;
+    setConnectivityMode(networkConfig.connectivityMode);
+    setPublicRelayInput(networkConfig.publicRelayEndpoint);
+    setPublicHubInput(networkConfig.publicHubEndpoint);
+  }, [networkConfig]);
 
   const [loadedPrivKey, setLoadedPrivKey] = useState<string | null>(null);
   const [onlineVis, setOnlineVis] = useState('everyone');
@@ -533,11 +639,79 @@ export function XboxNetworkAndApiPanel({
     ? [network.hostInternet, network.xeniaProcess, network.hubLocalApi, network.peerLan]
     : [];
 
+  const activeDiag: NetworkDiagnosticReport | null =
+    fieldTestReport?.diagnostics ?? networkDiagnostics;
+
+  const portConflicts = useMemo(() => {
+    const conflicts: string[] = [];
+    const boundApiPort = extractPortFromUrlOrHost(network?.localApiBaseUrl);
+    if (boundApiPort !== null && boundApiPort !== 36090) {
+      conflicts.push(`API Local vinculada na porta ${boundApiPort} (padrão: 36090)`);
+    }
+    const boundLanPort = lanOverview?.identity.lanHttpPort;
+    if (boundLanPort !== undefined && boundLanPort > 0 && boundLanPort !== 36091) {
+      conflicts.push(`Servidor Peer LAN vinculado na porta TCP ${boundLanPort} (padrão: 36091)`);
+    }
+    const localRelayEp =
+      activeDiag && !activeDiag.configuredPublicRelay
+        ? activeDiag.relayProbe.testedEndpoint ?? activeDiag.effectiveRelayEndpoint
+        : null;
+    const boundRelayPort = extractPortFromUrlOrHost(localRelayEp);
+    if (boundRelayPort !== null && boundRelayPort !== 36093) {
+      conflicts.push(`UDP Relay local vinculado na porta UDP ${boundRelayPort} (padrão: 36093)`);
+    }
+    return conflicts;
+  }, [network?.localApiBaseUrl, lanOverview?.identity.lanHttpPort, activeDiag]);
+
+  const udpPortMap = useMemo(() => {
+    const map = new Map<number, { status: string; detail: string }>();
+    for (const item of activeDiag?.udpPorts ?? []) {
+      map.set(item.port, { status: item.status, detail: item.detail });
+    }
+    return map;
+  }, [activeDiag]);
+
   const handleIssueToken = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeProfile) return;
     const issued = await onIssueAuthToken(activeProfile.id, deviceLabel);
     setFreshToken(issued.bearerToken);
+  };
+
+  const handlePairPeerSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onPairLanPeer) return;
+    const trimmedEp = peerEndpointInput.trim();
+    const trimmedPin = peerPinInput.trim();
+    if (!trimmedEp || !trimmedPin) return;
+    await onPairLanPeer({
+      peerIp: trimmedEp,
+      peerPort: null,
+      pairingCode: trimmedPin,
+    });
+    setPeerPinInput('');
+  };
+
+  const handleSaveNetworkConfigSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onSaveNetworkConfig) return;
+    await onSaveNetworkConfig({
+      connectivityMode,
+      publicRelayEndpoint: publicRelayInput.trim(),
+      publicHubEndpoint: publicHubInput.trim(),
+    });
+  };
+
+  const handleCopyFieldTestCommand = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(FIELD_TEST_PS_COMMAND);
+        setCopiedCommand(true);
+        setTimeout(() => setCopiedCommand(false), 2500);
+      }
+    } catch {
+      // Clipboard may be unavailable in headless test environments
+    }
   };
 
   const handleSavePrivacy = async (e: FormEvent) => {
@@ -604,6 +778,449 @@ export function XboxNetworkAndApiPanel({
               <p className={styles.muted}>{probe.detail}</p>
             </article>
           ))}
+        </div>
+      </section>
+
+      <div className={styles.gridTwo}>
+        <section className={styles.tile} aria-label="Pareamento entre Computadores LAN e Internet">
+          <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+            <h2 className={styles.tileTitle}>
+              <Link2 size={15} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
+              Pareamento entre Computadores (LAN &amp; Internet)
+            </h2>
+            <span className={lanOverview?.lanServerRunning ? styles.badgeGreen : styles.badgeSlate}>
+              {lanOverview?.lanServerRunning ? 'Servidor Peer Ativo' : 'Servidor Peer Inativo'}
+            </span>
+          </div>
+
+          <div className={styles.profileCard}>
+            <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+              <div>
+                <div className={styles.muted}>IP Local &amp; Porta Peer</div>
+                <div className={styles.mono} style={{ fontSize: 13 }}>
+                  {lanOverview?.identity.localLanIp ?? '127.0.0.1'}:
+                  {lanOverview?.identity.lanHttpPort ?? 36091}
+                  {' · '}System Link UDP {lanOverview?.identity.systemLinkPort ?? 3074}
+                </div>
+              </div>
+              <span className={lanOverview?.discoveryRunning ? styles.badgeGreen : styles.badgeSlate}>
+                {lanOverview?.discoveryRunning ? 'Descoberta LAN OK' : 'Descoberta Offline'}
+              </span>
+            </div>
+
+            <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+              <div>
+                <div className={styles.muted}>PIN Local de Pareamento (6 dígitos)</div>
+                <div className={styles.mono} style={{ fontSize: 15, letterSpacing: '0.16em' }}>
+                  {revealLocalPin
+                    ? (lanOverview?.identity.pairingCode ?? '------')
+                    : '••••••'}
+                </div>
+                {lanOverview?.identity.pairingCodeExpiresAt ? (
+                  <div className={styles.muted} style={{ fontSize: 11 }}>
+                    Expira em: {lanOverview.identity.pairingCodeExpiresAt}
+                  </div>
+                ) : null}
+              </div>
+              <div className={styles.rowActions}>
+                <button
+                  type="button"
+                  className={styles.btnSlate}
+                  aria-pressed={revealLocalPin}
+                  disabled={!lanOverview}
+                  onClick={() => setRevealLocalPin((prev) => !prev)}
+                >
+                  {revealLocalPin ? (
+                    <EyeOff size={14} aria-hidden="true" />
+                  ) : (
+                    <Eye size={14} aria-hidden="true" />
+                  )}
+                  <span>{revealLocalPin ? 'Ocultar PIN' : 'Mostrar PIN'}</span>
+                </button>
+                {onRotateLanPairingCode ? (
+                  <button
+                    type="button"
+                    className={styles.btnSlate}
+                    disabled={busy}
+                    onClick={() => void onRotateLanPairingCode()}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Gerar Novo PIN</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <form className={styles.formStack} onSubmit={(e) => void handlePairPeerSubmit(e)}>
+            <div className={styles.fieldRow}>
+              <label className={styles.label}>
+                Endereço do PC Remoto (IP, host:porta, http/https)
+                <input
+                  className={`${styles.input} ${styles.mono}`}
+                  required
+                  placeholder="192.168.1.42 ou https://hub.exemplo.com"
+                  value={peerEndpointInput}
+                  onChange={(e) => setPeerEndpointInput(e.target.value)}
+                />
+              </label>
+              <label className={styles.label}>
+                PIN do PC Remoto (6 dígitos)
+                <input
+                  className={`${styles.input} ${styles.mono}`}
+                  required
+                  maxLength={6}
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="000000"
+                  value={peerPinInput}
+                  onChange={(e) => setPeerPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                />
+              </label>
+            </div>
+            <div className={styles.rowActions}>
+              <button
+                type="submit"
+                className={styles.btnXbox}
+                disabled={busy || !onPairLanPeer || peerEndpointInput.trim().length === 0 || peerPinInput.trim().length !== 6}
+              >
+                <Link2 size={14} aria-hidden="true" />
+                <span>Parear PC</span>
+              </button>
+              {onReconcileLanPeers ? (
+                <button
+                  type="button"
+                  className={styles.btnSlate}
+                  disabled={busy}
+                  onClick={() => void onReconcileLanPeers()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>Sincronizar Peers</span>
+                </button>
+              ) : null}
+            </div>
+          </form>
+
+          <div className={styles.listStack}>
+            {!lanOverview || lanOverview.peers.length === 0 ? (
+              <p className={styles.muted}>
+                Nenhum computador pareado ou descoberto na rede ainda.
+              </p>
+            ) : (
+              lanOverview.peers.map((peer) => {
+                const endpointLabel =
+                  peer.lastIp.startsWith('http://') || peer.lastIp.startsWith('https://')
+                    ? peer.lastIp
+                    : `${peer.lastIp}:${peer.lanHttpPort}`;
+                return (
+                  <article key={peer.installationId} className={styles.profileCard}>
+                    <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+                      <div>
+                        <strong>{peer.displayName}</strong>{' '}
+                        <span className={`${styles.muted} ${styles.mono}`}>{endpointLabel}</span>
+                        <div className={styles.muted}>
+                          {peer.activeGamertag ? `Gamertag: ${peer.activeGamertag} · ` : ''}
+                          Visto em: {peer.lastSeenAt}
+                        </div>
+                      </div>
+                      <div className={styles.rowActions}>
+                        <span className={peer.isOnline ? styles.badgeGreen : styles.badgeSlate}>
+                          {peer.isOnline ? 'Online' : 'Offline'}
+                        </span>
+                        <span
+                          className={
+                            peer.trustStatus === 'paired'
+                              ? styles.badgeGreen
+                              : peer.trustStatus === 'revoked'
+                                ? styles.badgeRed
+                                : styles.badgeAmber
+                          }
+                        >
+                          {LAN_TRUST_LABELS[peer.trustStatus] ?? peer.trustStatus}
+                        </span>
+                        {peer.trustStatus === 'paired' && onRevokeLanPeer ? (
+                          <button
+                            type="button"
+                            className={styles.btnDanger}
+                            disabled={busy}
+                            onClick={() => void onRevokeLanPeer(peer.installationId)}
+                          >
+                            Revogar
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        <section className={styles.tile} aria-label="Configuração de Relay e Acesso via Internet">
+          <h2 className={`${styles.tileTitle} ${styles.tileTitleGold}`}>
+            <Server size={15} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
+            Configuração de Relay &amp; Acesso via Internet
+          </h2>
+
+          <form className={styles.formStack} onSubmit={(e) => void handleSaveNetworkConfigSubmit(e)}>
+            <label className={styles.label}>
+              Modo de Conectividade Multiplayer
+              <select
+                className={styles.select}
+                value={connectivityMode}
+                onChange={(e) =>
+                  setConnectivityMode(e.target.value as UniversalLiveConnectivityMode)
+                }
+              >
+                <option value="auto">Automático (LAN direta + Relay Internet se configurado)</option>
+                <option value="lan">Somente Rede Local (LAN / System Link)</option>
+                <option value="internet_relay">Internet via Relay UDP (UCHR)</option>
+                <option value="local_only">Somente Local (Loopback 127.0.0.1)</option>
+              </select>
+            </label>
+
+            <label className={styles.label}>
+              Public Relay Endpoint (opcional · host:36093)
+              <input
+                className={`${styles.input} ${styles.mono}`}
+                placeholder="Ex.: relay.seudominio.com:36093"
+                value={publicRelayInput}
+                onChange={(e) => setPublicRelayInput(e.target.value)}
+              />
+            </label>
+
+            <label className={styles.label}>
+              Public Hub Endpoint (opcional · https://...)
+              <input
+                className={`${styles.input} ${styles.mono}`}
+                placeholder="Ex.: https://hub.seudominio.com"
+                value={publicHubInput}
+                onChange={(e) => setPublicHubInput(e.target.value)}
+              />
+            </label>
+
+            <div>
+              <button
+                type="submit"
+                className={styles.btnGold}
+                disabled={busy || !onSaveNetworkConfig}
+              >
+                <Radio size={14} aria-hidden="true" />
+                <span>Salvar Configuração</span>
+              </button>
+            </div>
+          </form>
+
+          <div className={styles.bannerNotice}>
+            <div>
+              <strong>Sem Xbox Live Oficial (officialMicrosoftLive: false):</strong> toda a rede
+              multiplayer roda exclusivamente nos seus próprios Hubs e Relay UDP autohospedado —
+              nenhum servidor da Microsoft é contatado.
+            </div>
+            <div style={{ marginTop: 6 }}>
+              <strong>Chat de Voz Nativo (XHV):</strong> não é emulado pelo Xenia Canary. Para
+              conversa por voz em grupos e partidas, utilize um aplicativo externo como{' '}
+              <strong>Discord</strong> ou <strong>Mumble</strong>.
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section className={styles.tile} aria-label="Diagnóstico de Rede, Portas e Field Test">
+        <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+          <h2 className={styles.tileTitle}>
+            <Activity size={15} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
+            Diagnóstico de Rede, Portas &amp; Field Test
+          </h2>
+          <div className={styles.rowActions}>
+            <button
+              type="button"
+              className={styles.btnSlate}
+              disabled={busy || !onRunNetworkDiagnostics}
+              onClick={() => void onRunNetworkDiagnostics?.()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>Executar Diagnóstico</span>
+            </button>
+            <button
+              type="button"
+              className={styles.btnXbox}
+              disabled={busy || !onRunNetworkFieldTest}
+              onClick={() => void onRunNetworkFieldTest?.()}
+            >
+              <Activity size={14} aria-hidden="true" />
+              <span>Rodar Field Test (Relay + HMAC)</span>
+            </button>
+          </div>
+        </div>
+
+        {portConflicts.length > 0 ? (
+          <div className={styles.bannerErr} role="alert">
+            <AlertTriangle size={14} aria-hidden="true" style={{ marginRight: 6, verticalAlign: 'middle' }} />
+            <strong>Aviso de conflito de porta padrão:</strong> {portConflicts.join(' · ')}
+          </div>
+        ) : null}
+
+        {activeDiag ? (
+          <div className={styles.profileCard}>
+            <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+              <div className={styles.rowActions}>
+                <span className={styles.badgeSlate}>
+                  Escopo: {NETWORK_SCOPE_LABELS[activeDiag.scope] ?? activeDiag.scope}
+                </span>
+                <span className={activeDiag.summaryReadyForLan ? styles.badgeGreen : styles.badgeAmber}>
+                  {activeDiag.summaryReadyForLan ? 'LAN Pronta' : 'LAN Pendente'}
+                </span>
+                <span className={activeDiag.summaryReadyForInternet ? styles.badgeGreen : styles.badgeSlate}>
+                  {activeDiag.summaryReadyForInternet ? 'Internet Relay Pronto' : 'Internet Não Confirmada'}
+                </span>
+              </div>
+              {fieldTestReport ? (
+                <span
+                  className={
+                    FIELD_TEST_VERDICT_LABELS[fieldTestReport.overallVerdict]?.kind === 'ok'
+                      ? styles.badgeGreen
+                      : FIELD_TEST_VERDICT_LABELS[fieldTestReport.overallVerdict]?.kind === 'warn'
+                        ? styles.badgeAmber
+                        : styles.badgeRed
+                  }
+                >
+                  {FIELD_TEST_VERDICT_LABELS[fieldTestReport.overallVerdict]?.label ??
+                    fieldTestReport.overallVerdict}
+                </span>
+              ) : null}
+            </div>
+
+            <div className={styles.gridTwo}>
+              <div>
+                <div className={styles.muted}>Classificação NAT &amp; Relay UCHR</div>
+                <div style={{ fontSize: 13 }}>
+                  <strong>
+                    {NAT_CLASSIFICATION_LABELS[activeDiag.relayProbe.natClassification] ??
+                      activeDiag.relayProbe.natClassification}
+                  </strong>
+                  {activeDiag.relayProbe.rttMs !== null
+                    ? ` · RTT ${activeDiag.relayProbe.rttMs} ms`
+                    : ''}
+                </div>
+                <div className={`${styles.muted} ${styles.mono}`} style={{ fontSize: 11 }}>
+                  Relay efetivo: {activeDiag.effectiveRelayEndpoint ?? 'indisponível'} (
+                  {activeDiag.effectiveRelaySource})
+                  {activeDiag.relayProbe.reflexiveAddr
+                    ? ` · Reflexivo: ${activeDiag.relayProbe.reflexiveAddr}`
+                    : ''}
+                </div>
+              </div>
+
+              <div>
+                <div className={styles.muted}>Eco Bidirecional Relay &amp; Peers HMAC</div>
+                {fieldTestReport?.relayBidirectionalEcho ? (
+                  <div style={{ fontSize: 13 }}>
+                    <strong>
+                      {fieldTestReport.relayBidirectionalEcho.packetsReceived}/
+                      {fieldTestReport.relayBidirectionalEcho.packetsSent} pacotes
+                    </strong>{' '}
+                    ({fieldTestReport.relayBidirectionalEcho.packetLossPercent.toFixed(1)}% perda
+                    {fieldTestReport.relayBidirectionalEcho.avgRttMs !== null
+                      ? `, média ${fieldTestReport.relayBidirectionalEcho.avgRttMs} ms`
+                      : ''}
+                    )
+                  </div>
+                ) : (
+                  <div className={styles.muted} style={{ fontSize: 12 }}>
+                    Execute o Field Test para medir eco bidirecional A↔B (4/4) no Relay UDP.
+                  </div>
+                )}
+                <div className={styles.muted} style={{ fontSize: 11 }}>
+                  Peers pareados verificados:{' '}
+                  {activeDiag.peerProbes.filter((p) => p.healthOk && p.hmacVerified).length}/
+                  {activeDiag.peerProbes.length} · officialMicrosoftLive:{' '}
+                  {String(activeDiag.officialMicrosoftLive)}
+                </div>
+              </div>
+            </div>
+
+            {fieldTestReport && fieldTestReport.checks.length > 0 ? (
+              <div className={styles.listStack}>
+                {fieldTestReport.checks.map((chk) => (
+                  <div
+                    key={`${chk.name}-${chk.scope}`}
+                    className={styles.rowActions}
+                    style={{ justifyContent: 'space-between', fontSize: 12 }}
+                  >
+                    <span className={styles.mono}>
+                      {chk.passed ? '✓' : '✗'} {chk.name}
+                    </span>
+                    <span className={styles.muted}>
+                      {chk.detail}
+                      {chk.latencyMs !== null ? ` (${chk.latencyMs} ms)` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {activeDiag.guidance.length > 0 ? (
+              <div className={styles.listStack}>
+                {activeDiag.guidance.map((g) => (
+                  <div key={`${g.category}-${g.title}`} className={styles.bannerNotice}>
+                    <strong>{g.title}:</strong> {g.detail}
+                    {g.commandHint ? (
+                      <div className={styles.mono} style={{ fontSize: 11, marginTop: 4 }}>
+                        {g.commandHint}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <p className={styles.muted}>
+            Clique em <strong>Executar Diagnóstico</strong> para sondar portas, NAT e Relay UDP, ou{' '}
+            <strong>Rodar Field Test (Relay + HMAC)</strong> para validar eco bidirecional e peers
+            pareados.
+          </p>
+        )}
+
+        <div className={styles.profileCard}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#dbe4ec' }}>
+            Portas do Firewall do Windows (Multiplayer entre 2 PCs)
+          </div>
+          <div className={styles.rowActions}>
+            {WINDOWS_FIREWALL_PORTS.map((fp) => {
+              const probe = udpPortMap.get(fp.port);
+              const badgeCls =
+                probe?.status === 'permission_denied' || probe?.status === 'error'
+                  ? styles.badgeRed
+                  : probe?.status === 'in_use_by_active_service' || probe?.status === 'available'
+                    ? styles.badgeGreen
+                    : styles.badgeSlate;
+              return (
+                <span
+                  key={`${fp.protocol}-${fp.port}`}
+                  className={badgeCls}
+                  title={probe ? `${fp.label} — ${probe.detail}` : fp.label}
+                >
+                  {fp.port}/{fp.protocol}
+                </span>
+              );
+            })}
+          </div>
+          <div className={styles.rowActions} style={{ justifyContent: 'space-between' }}>
+            <code className={styles.mono} style={{ fontSize: 11, wordBreak: 'break-all' }}>
+              {FIELD_TEST_PS_COMMAND}
+            </code>
+            <button
+              type="button"
+              className={styles.btnSlate}
+              onClick={() => void handleCopyFieldTestCommand()}
+            >
+              <Copy size={13} aria-hidden="true" />
+              <span>{copiedCommand ? 'Copiado!' : 'Copiar Comando'}</span>
+            </button>
+          </div>
         </div>
       </section>
 

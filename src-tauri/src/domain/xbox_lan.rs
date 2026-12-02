@@ -87,13 +87,37 @@ pub struct LanPeerRecord {
 }
 
 /// Secret credentials for a paired peer — strictly server-side, NEVER serialized to UI/IPC/logs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LanPeerAuthMaterial {
     pub peer: LanPeerRecord,
     pub shared_secret_hex: Option<String>,
     pub inbound_token_hash: Option<String>,
     pub outbound_session_token: Option<String>,
     pub pending_pairing_nonce: Option<String>,
+}
+
+impl std::fmt::Debug for LanPeerAuthMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanPeerAuthMaterial")
+            .field("peer", &self.peer)
+            .field(
+                "shared_secret_hex",
+                &self.shared_secret_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "inbound_token_hash",
+                &self.inbound_token_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "outbound_session_token",
+                &self.outbound_session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "pending_pairing_nonce",
+                &self.pending_pairing_nonce.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

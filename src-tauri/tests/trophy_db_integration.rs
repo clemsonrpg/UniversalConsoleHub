@@ -36,7 +36,7 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, 12);
 
         let mut stmt = conn
             .prepare(
@@ -48,7 +48,7 @@ fn upgrades_v3_to_v4_with_25_strict_tables_and_idempotent_earliest_unlock_preser
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
+        assert_eq!(tables.len(), 66, "expected 66 STRICT tables at v12");
         assert!(tables.contains("trophy_sets"));
         assert!(tables.contains("xbox_live_profiles"));
         Ok(())

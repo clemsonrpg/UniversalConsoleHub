@@ -217,6 +217,11 @@ pub fn run() {
             ipc::commands::invite_xbox_lan_peer_to_session,
             ipc::commands::respond_xbox_lan_session_invite,
             ipc::commands::reconcile_xbox_lan_peers,
+            // Universal Live Cross-PC / Internet Network Config & Diagnostics
+            ipc::commands::get_universal_live_network_config,
+            ipc::commands::update_universal_live_network_config,
+            ipc::commands::run_universal_live_network_diagnostics,
+            ipc::commands::run_universal_live_network_field_test,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal Console Hub");

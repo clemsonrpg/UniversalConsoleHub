@@ -36,7 +36,13 @@ const TINY_PNG: &[u8] = &[
 const TINY_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
 
-fn http_call(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, serde_json::Value) {
+fn http_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("valid addr");
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect local HTTP");
@@ -44,8 +50,9 @@ fn http_call(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, s
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
     let body_bytes = body.unwrap_or("").as_bytes();
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\n"
+    );
     if !body_bytes.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
@@ -208,7 +215,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10, "schema must be v10");
+        assert_eq!(ver, 12, "schema must be v12");
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -219,7 +226,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
+        assert_eq!(tables.len(), 66, "expected 66 STRICT tables at v12");
         for tbl in [
             "xbox_live_achievement_catalog",
             "xbox_live_achievement_sync_events",
@@ -279,6 +286,15 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         .respond_friend_request(&fr.id, &p2.id, "accept")
         .expect("accept friend request");
 
+    let tok_p1 = "tok_phase_b_p1";
+    let tok_p2 = "tok_phase_b_p2";
+    connected_repo
+        .create_auth_session(&p1.id, tok_p1, "Phase B Test P1", 1)
+        .expect("create p1 auth session");
+    connected_repo
+        .create_auth_session(&p2.id, tok_p2, "Phase B Test P2", 1)
+        .expect("create p2 auth session");
+
     let port = 36990;
     let http =
         XboxLiveHttpServer::start_with_console_downloader_and_lan(db.clone(), port, None, None)
@@ -327,6 +343,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/catalog",
+        tok_p1,
         Some(&catalog_body.to_string()),
     );
     assert_eq!(st, 200, "catalog POST failed: {cat_resp}");
@@ -348,6 +365,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/unlock",
+        tok_p1,
         Some(&unlock_body.to_string()),
     );
     assert_eq!(st, 200, "valid unlock failed: {u1}");
@@ -383,6 +401,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/unlock",
+        tok_p1,
         Some(&unlock_body.to_string()),
     );
     assert_eq!(st, 200);
@@ -401,6 +420,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/unlock",
+        tok_p1,
         Some(&bad_ach.to_string()),
     );
     assert_eq!(st, 400, "non-existent achievementId must be rejected");
@@ -415,6 +435,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/unlock",
+        tok_p1,
         Some(&bad_tid.to_string()),
     );
     assert_eq!(st, 400, "titleIdHex 00000000 must be rejected");
@@ -456,6 +477,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/sync-events",
+        tok_p1,
         Some(&batch_body.to_string()),
     );
     assert_eq!(st, 200, "sync-events failed: {batch_resp}");
@@ -476,6 +498,19 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         .join(format!("{}.stfs", p1.xuid));
     std::fs::create_dir_all(&gpd_dir).expect("create gpd dir");
     std::fs::write(fake_xenia_root.join("portable.txt"), b"").expect("mark portable xenia root");
+    let fake_xenia_exe = fake_xenia_root.join("xenia_guide_hud.exe");
+    std::fs::write(&fake_xenia_exe, b"MZ").expect("create fake xenia exe");
+    db.with_connection(|conn| {
+        let affected = conn
+            .execute(
+                "UPDATE emulators SET executable_path = ?1 WHERE slug = 'xenia-canary'",
+                [fake_xenia_exe.to_string_lossy().to_string()],
+            )
+            .expect("register xenia_root in emulators table for H1 confinement");
+        assert_eq!(affected, 1, "xenia-canary emulator seed row must exist");
+        Ok(())
+    })
+    .expect("update emulator path");
 
     let dash_gpd = build_xdbf_gpd(
         None,
@@ -541,6 +576,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/sync-gpd",
+        tok_p1,
         Some(&sync_gpd_body.to_string()),
     );
     assert_eq!(st, 200, "sync-gpd failed: {gpd_resp}");
@@ -556,6 +592,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "GET",
         &format!("/api/v1/console/connection-state?xuid={}", p1.xuid),
+        tok_p1,
         None,
     );
     assert_eq!(st, 200);
@@ -575,6 +612,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
         port,
         "POST",
         "/api/v1/console/achievements/unlock",
+        tok_p2,
         Some(&p2_unlock.to_string()),
     );
     assert_eq!(st, 200);
@@ -586,6 +624,7 @@ fn phase_b_v8_to_v9_migration_catalog_validation_outbox_gpd_and_persistence() {
             "/api/v1/console/achievements/compare?xuid={}&friendXuid={}",
             p1.xuid, p2.xuid
         ),
+        tok_p1,
         None,
     );
     assert_eq!(st, 200, "compare failed: {cmp_resp}");
@@ -687,6 +726,15 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
         .respond_remote_friend_request(&inc_id, "accept")
         .expect("accept LAN friend");
 
+    let tok_a = "tok_phase_b_hub_a";
+    let tok_b = "tok_phase_b_hub_b";
+    XboxConnectedRepository::new(hub_a.db.clone())
+        .create_auth_session(&prof_a.id, tok_a, "HubA PhaseB", 1)
+        .expect("create auth session A");
+    XboxConnectedRepository::new(hub_b.db.clone())
+        .create_auth_session(&prof_b.id, tok_b, "HubB PhaseB", 1)
+        .expect("create auth session B");
+
     // Unlock real achievement on Hub B via Hub B's console HTTP server -> auto-broadcasts signed HMAC to Hub A!
     let cat_b = serde_json::json!({
         "xuid": prof_b.xuid,
@@ -703,6 +751,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             36995,
             "POST",
             "/api/v1/console/achievements/catalog",
+            tok_b,
             Some(&cat_b.to_string())
         )
         .0,
@@ -721,6 +770,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             36995,
             "POST",
             "/api/v1/console/achievements/unlock",
+            tok_b,
             Some(&unlock_b.to_string())
         )
         .0,
@@ -743,6 +793,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             36992,
             "POST",
             "/api/v1/console/achievements/catalog",
+            tok_a,
             Some(&cat_a.to_string())
         )
         .0,
@@ -760,6 +811,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             36992,
             "POST",
             "/api/v1/console/achievements/unlock",
+            tok_a,
             Some(&unlock_a.to_string())
         )
         .0,
@@ -777,6 +829,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             "/api/v1/console/achievements/compare?xuid={}&friendXuid={}",
             prof_a.xuid, prof_b.xuid
         ),
+        tok_a,
         None,
     );
     assert_eq!(st, 200, "remote LAN compare failed: {cmp}");
@@ -821,6 +874,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             36995,
             "POST",
             "/api/v1/console/achievements/unlock",
+            tok_b,
             Some(&unlock_b_private.to_string())
         )
         .0,
@@ -835,6 +889,7 @@ fn phase_b_two_hubs_signed_lan_achievement_sync_privacy_and_remote_compare() {
             "/api/v1/console/achievements/compare?xuid={}&friendXuid={}",
             prof_a.xuid, prof_b.xuid
         ),
+        tok_a,
         None,
     );
     assert_eq!(st, 200);

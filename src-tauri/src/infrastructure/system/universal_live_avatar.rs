@@ -83,6 +83,72 @@ pub struct AvatarRuntimeAssetReport {
     pub discovered_stfs_items: Vec<DiscoveredStfsAvatarItem>,
 }
 
+/// Converts a raw host filesystem path into a logical Xbox 360 console path
+/// (`SYS:\...` / `HDD:\...`) so Windows drive letters, usernames, and host directories
+/// are never leaked over console HTTP API payloads.
+pub fn sanitize_avatar_console_path(raw: &str) -> String {
+    let p = raw.trim();
+    if p.is_empty() {
+        return String::new();
+    }
+    let norm = p.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(idx) = lower.find("\\systems\\") {
+        return format!("SYS:{}", &norm[idx + "\\systems".len()..]);
+    }
+    if let Some(idx) = lower.find("\\content\\0000000000000000\\") {
+        return format!("HDD:{}", &norm[idx..]);
+    }
+    if let Some(idx) = lower.find("\\content\\") {
+        return format!("HDD:{}", &norm[idx..]);
+    }
+    if let Some(idx) = lower.find("\\avatarstorepackages\\") {
+        return format!("HDD:{}", &norm[idx..]);
+    }
+    Path::new(p)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .map(|f| format!("HDD:\\Avatar\\{f}"))
+        .unwrap_or_else(|| "HDD:\\Avatar".to_string())
+}
+
+impl DiscoveredStfsAvatarItem {
+    /// Returns a copy with `file_path` replaced by a logical console path (no host directories).
+    pub fn sanitized_for_console(&self) -> Self {
+        Self {
+            file_path: sanitize_avatar_console_path(&self.file_path),
+            ..self.clone()
+        }
+    }
+}
+
+impl AvatarRuntimeAssetReport {
+    /// Returns a copy safe for console-facing HTTP JSON responses (all host paths sanitized).
+    pub fn sanitized_for_console(&self) -> Self {
+        Self {
+            avatar_editor_present: self.avatar_editor_present,
+            avatar_editor_path: self
+                .avatar_editor_path
+                .as_deref()
+                .map(sanitize_avatar_console_path),
+            mini_creator_present: self.mini_creator_present,
+            avatar_asset_pack_present: self.avatar_asset_pack_present,
+            avatar_asset_pack_path: self
+                .avatar_asset_pack_path
+                .as_deref()
+                .map(sanitize_avatar_console_path),
+            avatar_asset_pack_sha256: self.avatar_asset_pack_sha256.clone(),
+            avatar_asset_pack_strb_count: self.avatar_asset_pack_strb_count,
+            wearable_catalog_count: self.wearable_catalog_count,
+            discovered_stfs_items: self
+                .discovered_stfs_items
+                .iter()
+                .map(DiscoveredStfsAvatarItem::sanitized_for_console)
+                .collect(),
+        }
+    }
+}
+
 fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
     let slice = bytes.get(off..off + 2)?;
     Some(u16::from_be_bytes([slice[0], slice[1]]))

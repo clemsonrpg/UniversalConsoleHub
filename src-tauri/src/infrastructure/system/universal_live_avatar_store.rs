@@ -517,12 +517,25 @@ pub fn build_catalog_query_xml(
             let mid = make_xbox_media_uuid(tid);
             entries.push_str(&format!(
                 r#"    <entry>
-        <id>{mid}</id>
+        <id>urn:uuid:{mid}</id>
         <title>{}</title>
         <images>
             <image>
+                <imageMediaId>{mid}</imageMediaId>
+                <relationshipType>15</relationshipType>
+                <size>23</size>
+                <fileUrl>{base_img}/games.png</fileUrl>
+            </image>
+            <image>
+                <imageMediaId>{mid}</imageMediaId>
                 <relationshipType>15</relationshipType>
                 <size>22</size>
+                <fileUrl>{base_img}/games.png</fileUrl>
+            </image>
+            <image>
+                <imageMediaId>{mid}</imageMediaId>
+                <relationshipType>15</relationshipType>
+                <size>10</size>
                 <fileUrl>{base_img}/games.png</fileUrl>
             </image>
         </images>
@@ -1099,5 +1112,41 @@ mod tests {
         let found = find_catalog_item_by_offer(&items, "0001008F584D07D1")
             .expect("must match Retail 17559 swapped 32-bit half OfferId");
         assert_eq!(found.name_pt_br, "Calça Cargo");
+    }
+
+    #[test]
+    fn catalog_find_games_emits_urn_uuid_prefix_for_avatar_editor() {
+        let media_id = make_xbox_media_uuid("584D07D1");
+        let items = vec![AvatarStoreCatalogItem {
+            offer_id_hex: "584D07D100010064".into(),
+            offer_guid: make_offer_uuid("584D07D100010064"),
+            media_id: media_id.clone(),
+            asset_guid: "00640001-c1c8-f109-a19c-b2e000000008".into(),
+            title_id_hex: "584D07D1".into(),
+            category: "shirt".into(),
+            category_label_pt: "Roupas Superiores".into(),
+            store_category_id: 13200,
+            body_type: 1,
+            name_pt_br: "Camiseta de Beisebol".into(),
+            name_en: "Baseball Jersey".into(),
+            price_points: 0,
+            price_text: "Grátis".into(),
+            source_origin: "system_asset_pack".into(),
+            source_label: "Catálogo Original Xbox 360 (Retail 17559)".into(),
+            stfs_path: None,
+            has_stfs_thumbnail: false,
+            data_size_bytes: 22260,
+        }];
+        let params = parse_xbox_catalog_params(
+            "",
+            "methodName=FindGames&Names=MediaTypes&Values=1&Names=Locale&Values=pt-BR",
+        );
+        let xml = build_catalog_query_xml(36090, &params, &items);
+        assert!(
+            xml.contains(&format!("<id>urn:uuid:{media_id}</id>")),
+            "FindGames must prefix media UUID with urn:uuid: for AvatarEditor storelist:alltitles"
+        );
+        assert!(xml.contains("<numItems>1</numItems>"));
+        assert!(!xml.contains("xboxlive.com"));
     }
 }

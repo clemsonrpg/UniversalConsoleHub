@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -10,6 +11,7 @@ use crate::domain::xbox_lan::{
     LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord,
     LanSessionParticipant, LanSessionRecord, LanTrustStatus, XboxLanNetworkOverviewDto,
 };
+use crate::domain::xbox_multiplayer::{resolve_effective_relay_endpoint, RelayEndpointResolution};
 use crate::infrastructure::db::manager::DatabaseManager;
 use crate::infrastructure::db::xbox_lan_repo::{
     DiscoveredPeerInput, RecordRemoteMessageInput, UpsertLanInviteInput, UpsertLanSessionInput,
@@ -17,9 +19,18 @@ use crate::infrastructure::db::xbox_lan_repo::{
 };
 use crate::infrastructure::db::xbox_live_repo::XboxLiveRepository;
 use crate::infrastructure::system::xbox_lan_network::{
-    send_peer_http_json, send_signed_to_peer, XboxLanNetworkRuntime,
+    load_universal_live_network_config, save_universal_live_network_config,
+    send_peer_http_json_with_policy, send_signed_to_peer, validate_outbound_peer_target,
+    UniversalLiveNetworkConfig, XboxLanNetworkRuntime, DEFAULT_CONSOLE_HTTP_PORT,
 };
 use crate::infrastructure::system::xbox_live_http_server::XboxLanBridge;
+
+fn default_blocked_console_port() -> u16 {
+    std::env::var("UCH_CONSOLE_HTTP_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_CONSOLE_HTTP_PORT)
+}
 
 #[derive(Clone)]
 pub struct XboxLanService {
@@ -27,6 +38,7 @@ pub struct XboxLanService {
     lan_repo: XboxLanRepository,
     live_repo: XboxLiveRepository,
     runtime: Arc<Mutex<Option<XboxLanNetworkRuntime>>>,
+    local_console_port: Arc<AtomicU16>,
 }
 
 impl XboxLanService {
@@ -39,6 +51,7 @@ impl XboxLanService {
             lan_repo,
             live_repo: XboxLiveRepository::new(db),
             runtime: Arc::new(Mutex::new(rt)),
+            local_console_port: Arc::new(AtomicU16::new(default_blocked_console_port())),
         }
     }
 
@@ -62,7 +75,19 @@ impl XboxLanService {
             lan_repo,
             live_repo: XboxLiveRepository::new(db),
             runtime: Arc::new(Mutex::new(rt)),
+            local_console_port: Arc::new(AtomicU16::new(default_blocked_console_port())),
         }
+    }
+
+    /// Registers the dynamically bound local console HTTP server port so outbound peer calls
+    /// can never target `127.0.0.1:<console_port>` via SSRF (H3).
+    pub fn set_local_console_port(&self, port: u16) {
+        self.local_console_port.store(port, Ordering::Relaxed);
+    }
+
+    fn blocked_console_port(&self) -> Option<u16> {
+        let port = self.local_console_port.load(Ordering::Relaxed);
+        (port > 0).then_some(port)
     }
 
     pub fn lan_http_port(&self) -> u16 {
@@ -157,8 +182,57 @@ impl XboxLanService {
         self.lan_repo.rotate_pairing_code()
     }
 
+    pub fn get_network_config(&self) -> UniversalLiveNetworkConfig {
+        load_universal_live_network_config(&self.db)
+    }
+
+    pub fn update_network_config(
+        &self,
+        config: &UniversalLiveNetworkConfig,
+    ) -> Result<UniversalLiveNetworkConfig, DomainError> {
+        save_universal_live_network_config(&self.db, config)
+    }
+
+    /// Resolves the best reachable UDP Relay endpoint without hardcoding `127.0.0.1` for remote peers.
+    pub fn resolve_public_relay_endpoint(
+        &self,
+        local_relay_port: Option<u16>,
+        discovered_reflexive: Option<&str>,
+        allow_loopback_fallback: bool,
+    ) -> Option<RelayEndpointResolution> {
+        let cfg = load_universal_live_network_config(&self.db);
+        let lan_ip = self
+            .lan_repo
+            .get_or_init_identity()
+            .ok()
+            .map(|i| i.local_lan_ip);
+        resolve_effective_relay_endpoint(
+            if cfg.public_relay_endpoint.is_empty() {
+                None
+            } else {
+                Some(cfg.public_relay_endpoint.as_str())
+            },
+            discovered_reflexive,
+            lan_ip.as_deref(),
+            local_relay_port,
+            allow_loopback_fallback,
+        )
+    }
+
+    /// Pairs with a remote Hub installation using IPv4, DNS hostname, `host:port`,
+    /// `http://...`, or `https://...` reverse-proxy URL + 6-digit PIN.
+    pub fn pair_with_remote_endpoint(
+        &self,
+        peer_host_or_url: &str,
+        peer_port: Option<u16>,
+        pairing_code: &str,
+    ) -> Result<LanPeerRecord, DomainError> {
+        self.pair_with_peer(None, Some(peer_host_or_url), peer_port, pairing_code)
+    }
+
     /// Initiates mutual cryptographic pairing with another Universal Console Hub installation
-    /// identified either by discovered `peer_installation_id` or explicit `peer_ip` + `peer_port`.
+    /// identified either by discovered `peer_installation_id` or explicit `peer_ip` (IPv4, DNS hostname,
+    /// `host:port`, `http://...`, or `https://...`) + optional `peer_port`.
     pub fn pair_with_peer(
         &self,
         peer_installation_id: Option<&str>,
@@ -173,22 +247,39 @@ impl XboxLanService {
             ));
         }
 
-        let (target_ip, target_port) =
+        let my_net_cfg = load_universal_live_network_config(&self.db);
+        let allow_public = my_net_cfg.connectivity_mode == "internet_relay";
+        let blocked_console = self.blocked_console_port();
+
+        let (target_endpoint_storage, target_port, explicit_remote) =
             if let Some(pid) = peer_installation_id.filter(|s| !s.is_empty()) {
                 let peer = self.lan_repo.get_peer(pid)?.ok_or_else(|| {
                     DomainError::NotFound(format!("peer LAN '{pid}' nao descoberto"))
                 })?;
-                (peer.last_ip, peer.lan_http_port)
+                let validated = validate_outbound_peer_target(
+                    &peer.last_ip,
+                    Some(peer.lan_http_port),
+                    allow_public,
+                    blocked_console,
+                )?;
+                (validated.storage_host_value(), validated.port, false)
             } else {
-                let ip = peer_ip
+                let raw_target = peer_ip
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         DomainError::Validation(
-                            "informe peer_installation_id ou peer_ip para parear".to_string(),
+                            "informe peer_installation_id ou peer_ip/hostname para parear"
+                                .to_string(),
                         )
                     })?;
-                (ip.to_string(), peer_port.unwrap_or(36091))
+                let parsed = validate_outbound_peer_target(
+                    raw_target,
+                    peer_port,
+                    allow_public,
+                    blocked_console,
+                )?;
+                (parsed.storage_host_value(), parsed.port, true)
             };
 
         let my_id = self.lan_repo.get_or_init_identity()?;
@@ -207,6 +298,7 @@ impl XboxLanService {
             "identityFingerprint": my_id.identity_fingerprint,
             "lanHttpPort": self.lan_http_port(),
             "systemLinkPort": my_id.system_link_port,
+            "publicHubEndpoint": my_net_cfg.public_hub_endpoint,
             "pairingCode": code,
             "nonceA": nonce_a,
             "sessionTokenForResponder": token_for_responder,
@@ -215,14 +307,15 @@ impl XboxLanService {
             "activeGamerscore": active.as_ref().map(|p| p.gamerscore).unwrap_or(0),
         });
 
-        let (status, resp) = send_peer_http_json(
+        let (status, resp) = send_peer_http_json_with_policy(
             &self.db,
-            &target_ip,
+            &target_endpoint_storage,
             target_port,
             "POST",
             "/api/v1/lan/pair/request",
             &payload,
             None,
+            blocked_console,
         )?;
         if status != 200 {
             let err_msg = resp
@@ -249,11 +342,15 @@ impl XboxLanService {
             .get("identityFingerprint")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let remote_http_port = resp
-            .get("lanHttpPort")
-            .and_then(|v| v.as_u64())
-            .map(|p| p as u16)
-            .unwrap_or(target_port);
+        // Preserve caller-verified external port/URL when pairing across NAT or reverse proxy.
+        let remote_http_port = if explicit_remote {
+            target_port
+        } else {
+            resp.get("lanHttpPort")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .unwrap_or(target_port)
+        };
         let remote_sl_port = resp
             .get("systemLinkPort")
             .and_then(|v| v.as_u64())
@@ -273,21 +370,42 @@ impl XboxLanService {
             .ok_or_else(|| {
                 DomainError::Validation("resposta de pareamento sem token de sessao".to_string())
             })?;
-        let expires_at = resp
+        // H5: Strictly parse responder's expiresAt as RFC3339, reject missing/malformed/expired,
+        // and clamp to at most Utc::now() + 7 days so a peer cannot mint a non-expiring token.
+        let raw_expires = resp
             .get("expiresAt")
             .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                (Utc::now() + ChronoDuration::days(7))
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string()
-            });
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::Validation(
+                    "resposta de pareamento sem data de expiracao (expiresAt)".to_string(),
+                )
+            })?;
+        let parsed_exp = chrono::DateTime::parse_from_rfc3339(raw_expires)
+            .map_err(|_| {
+                DomainError::Validation(
+                    "resposta de pareamento com expiresAt RFC3339 invalido".to_string(),
+                )
+            })?
+            .with_timezone(&Utc);
+        let now_utc = Utc::now();
+        if parsed_exp <= now_utc {
+            return Err(DomainError::Validation(
+                "resposta de pareamento com token ja expirado".to_string(),
+            ));
+        }
+        let max_allowed_exp = now_utc + ChronoDuration::days(7);
+        let expires_at = parsed_exp
+            .min(max_allowed_exp)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
 
-        let _ = self.lan_repo.upsert_discovered_peer(DiscoveredPeerInput {
+        let _ = self.lan_repo.upsert_authenticated_peer(DiscoveredPeerInput {
             installation_id: remote_id.to_string(),
             display_name: remote_name.to_string(),
             identity_fingerprint: remote_fp.to_string(),
-            last_ip: target_ip,
+            last_ip: target_endpoint_storage,
             lan_http_port: remote_http_port,
             system_link_port: remote_sl_port,
             active_profile_xuid: resp
@@ -415,6 +533,25 @@ impl XboxLanService {
         request_id: &str,
         action: &str,
     ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
+        self.respond_remote_friend_request_internal(None, request_id, action)
+    }
+
+    /// Profile-scoped variant binding remote friend request response to `local_profile_id`.
+    pub fn respond_remote_friend_request_for_profile(
+        &self,
+        local_profile_id: &str,
+        request_id: &str,
+        action: &str,
+    ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
+        self.respond_remote_friend_request_internal(Some(local_profile_id), request_id, action)
+    }
+
+    fn respond_remote_friend_request_internal(
+        &self,
+        expected_local_profile_id: Option<&str>,
+        request_id: &str,
+        action: &str,
+    ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
         let req = self
             .lan_repo
             .get_remote_friend_request(request_id)?
@@ -426,9 +563,12 @@ impl XboxLanService {
             _ => return Err(DomainError::Validation(format!("acao invalida '{action}'"))),
         };
 
-        let updated = self
-            .lan_repo
-            .respond_remote_friend_request(request_id, new_status)?;
+        let updated = self.lan_repo.respond_remote_friend_request_scoped(
+            expected_local_profile_id,
+            None,
+            request_id,
+            new_status,
+        )?;
 
         let my_id = self.lan_repo.get_or_init_identity()?;
         let active = self.resolve_active_profile(Some(&req.local_profile_id))?;
@@ -680,6 +820,222 @@ impl XboxLanService {
         });
     }
 
+    /// Fire-and-forget broadcast of the local profile's 1000-byte 3D Avatar binary manifest
+    /// (`X_AVATAR_METADATA`) to all paired LAN peers via `POST /api/v1/lan/sync/avatar`.
+    pub fn broadcast_avatar_manifest_to_paired_peers(
+        &self,
+        xuid: &str,
+        gamertag: &str,
+        manifest_b64: &str,
+        body_type_code: i64,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "xuid": xuid,
+            "gamertag": gamertag,
+            "manifest_b64": manifest_b64,
+            "manifestB64": manifest_b64,
+            "bodyTypeCode": body_type_code,
+        });
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        std::thread::spawn(move || {
+            for peer in peers {
+                if peer.peer.trust_status == LanTrustStatus::Paired {
+                    let _ = send_signed_to_peer(
+                        &db,
+                        &my_inst,
+                        &peer,
+                        "POST",
+                        "/api/v1/lan/sync/avatar",
+                        &payload,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fire-and-forget broadcast of updated Party roster/state to all paired LAN peers.
+    pub fn broadcast_party_update_to_paired_peers(
+        &self,
+        party: &crate::infrastructure::db::xbox_phase7_repo::UniversalPartyRecord,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_value(party) else {
+            return;
+        };
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        std::thread::spawn(move || {
+            for peer in peers {
+                if peer.peer.trust_status == LanTrustStatus::Paired {
+                    let _ = send_signed_to_peer(
+                        &db,
+                        &my_inst,
+                        &peer,
+                        "POST",
+                        "/api/v1/lan/sync/party",
+                        &payload,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fire-and-forget broadcast of host Party disband to all paired LAN peers.
+    pub fn broadcast_party_disband_to_paired_peers(
+        &self,
+        party_id: &str,
+        leader_xuid: &str,
+        leader_gamertag: &str,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "partyId": party_id,
+            "leaderXuid": leader_xuid,
+            "leaderGamertag": leader_gamertag,
+        });
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        std::thread::spawn(move || {
+            for peer in peers {
+                if peer.peer.trust_status == LanTrustStatus::Paired {
+                    let _ = send_signed_to_peer(
+                        &db,
+                        &my_inst,
+                        &peer,
+                        "POST",
+                        "/api/v1/lan/sync/party-disband",
+                        &payload,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fire-and-forget delivery of a signed Party invite to a specific paired LAN peer.
+    pub fn broadcast_party_invite_to_peer(
+        &self,
+        peer_installation_id: &str,
+        payload: serde_json::Value,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let Ok(Some(peer)) = self.lan_repo.get_peer_auth(peer_installation_id) else {
+            return;
+        };
+        if peer.peer.trust_status != LanTrustStatus::Paired {
+            return;
+        }
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        std::thread::spawn(move || {
+            let _ = send_signed_to_peer(
+                &db,
+                &my_inst,
+                &peer,
+                "POST",
+                "/api/v1/lan/sync/party-invite",
+                &payload,
+            );
+        });
+    }
+
+    /// Fire-and-forget broadcast of an ETAPA 3 XSession update to all paired LAN peers
+    /// via 4-factor HMAC-authenticated `POST /api/v1/lan/sync/xsession`.
+    pub fn broadcast_xsession_to_paired_peers(
+        &self,
+        session: &crate::domain::xbox_multiplayer::XSessionRecord,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_value(session) else {
+            return;
+        };
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        std::thread::spawn(move || {
+            for peer in peers {
+                if peer.peer.trust_status == LanTrustStatus::Paired {
+                    let _ = send_signed_to_peer(
+                        &db,
+                        &my_inst,
+                        &peer,
+                        "POST",
+                        "/api/v1/lan/sync/xsession",
+                        &payload,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Fire-and-forget delivery of an ETAPA 3 Game Invite to the matching paired LAN peer
+    /// (or all paired peers if recipient installation is not pinned) via 4-factor HMAC
+    /// `POST /api/v1/lan/sync/game-invite`.
+    pub fn broadcast_game_invite_to_peer(
+        &self,
+        peer_installation_id: Option<&str>,
+        recipient_xuid: &str,
+        payload: serde_json::Value,
+    ) {
+        let Ok(my_id) = self.lan_repo.get_or_init_identity() else {
+            return;
+        };
+        let db = self.db.clone();
+        let my_inst = my_id.installation_id;
+        let all_peers = self.lan_repo.list_peers_auth().unwrap_or_default();
+        let paired_peers: Vec<_> = all_peers
+            .into_iter()
+            .filter(|p| p.peer.trust_status == LanTrustStatus::Paired)
+            .collect();
+        let mut targets: Vec<_> = if let Some(pid) = peer_installation_id.filter(|s| !s.is_empty())
+        {
+            paired_peers
+                .iter()
+                .filter(|p| p.peer.installation_id == pid)
+                .cloned()
+                .collect()
+        } else {
+            paired_peers
+                .iter()
+                .filter(|p| {
+                    p.peer
+                        .active_profile_xuid
+                        .eq_ignore_ascii_case(recipient_xuid)
+                })
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            targets = paired_peers;
+        }
+        std::thread::spawn(move || {
+            for peer in targets {
+                let _ = send_signed_to_peer(
+                    &db,
+                    &my_inst,
+                    &peer,
+                    "POST",
+                    "/api/v1/lan/sync/game-invite",
+                    &payload,
+                );
+            }
+        });
+    }
+
     // -------------------------------------------------------------------------
     // Cross-Installation LAN & System Link Sessions + Invites
     // -------------------------------------------------------------------------
@@ -910,6 +1266,26 @@ impl XboxLanService {
         Ok(updated)
     }
 
+    /// Profile-scoped variant binding session invite response to `local_profile_id`.
+    pub fn respond_session_invite_for_profile(
+        &self,
+        local_profile_id: &str,
+        invite_id: &str,
+        action: &str,
+    ) -> Result<LanSessionInviteRecord, DomainError> {
+        let status = match action {
+            "accept" | "accepted" => "accepted",
+            _ => "declined",
+        };
+        let updated = self
+            .lan_repo
+            .respond_session_invite_for_profile(local_profile_id, invite_id, status)?;
+        if status == "accepted" {
+            let _ = self.join_lan_session(Some(local_profile_id), &updated.session_id);
+        }
+        Ok(updated)
+    }
+
     /// Announces or updates an active System Link host session reported by Xenia (`XNetQosListen`).
     #[allow(clippy::too_many_arguments)]
     pub fn announce_system_link_host(
@@ -1005,7 +1381,7 @@ impl XboxLanService {
                         .unwrap_or("")
                         .to_string();
                     let remote_gs = ap.get("gamerscore").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let _ = self.lan_repo.upsert_discovered_peer(DiscoveredPeerInput {
+                    let _ = self.lan_repo.upsert_authenticated_peer(DiscoveredPeerInput {
                         installation_id: p.peer.installation_id.clone(),
                         display_name: p.peer.display_name.clone(),
                         identity_fingerprint: p.peer.identity_fingerprint.clone(),
@@ -1031,6 +1407,28 @@ impl XboxLanService {
                             .unwrap_or("")
                             .to_string(),
                     });
+                    if let Some(av_b64) = ap.get("avatarManifestB64").and_then(|v| v.as_str()) {
+                        if let Some(raw) =
+                            crate::domain::xbox_live::decode_base64_bounded(av_b64, 1024)
+                        {
+                            if raw.len()
+                                == crate::infrastructure::db::xbox_phase7_repo::X_AVATAR_METADATA_BYTES
+                                && !remote_xuid.is_empty()
+                            {
+                                let phase7_repo =
+                                    crate::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository::new(
+                                        self.db.clone(),
+                                    );
+                                let _ = phase7_repo.upsert_remote_avatar_manifest(
+                                    &p.peer.installation_id,
+                                    &remote_xuid,
+                                    &remote_gt,
+                                    &raw,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     if let Some(arr) = state.get("recentAchievements").and_then(|v| v.as_array()) {
                         let items: Vec<
                             crate::infrastructure::db::xbox_achievements_repo::RemotePeerAchievementInput,
@@ -1230,6 +1628,72 @@ impl XboxLanBridge for XboxLanService {
 
     fn broadcast_achievements_to_paired_peers(&self, profile_id: &str) {
         XboxLanService::broadcast_achievements_to_paired_peers(self, profile_id);
+    }
+
+    fn broadcast_avatar_manifest_to_paired_peers(
+        &self,
+        xuid: &str,
+        gamertag: &str,
+        manifest_b64: &str,
+        body_type_code: i64,
+    ) {
+        XboxLanService::broadcast_avatar_manifest_to_paired_peers(
+            self,
+            xuid,
+            gamertag,
+            manifest_b64,
+            body_type_code,
+        );
+    }
+
+    fn broadcast_party_update_to_paired_peers(
+        &self,
+        party: &crate::infrastructure::db::xbox_phase7_repo::UniversalPartyRecord,
+    ) {
+        XboxLanService::broadcast_party_update_to_paired_peers(self, party);
+    }
+
+    fn broadcast_party_disband_to_paired_peers(
+        &self,
+        party_id: &str,
+        leader_xuid: &str,
+        leader_gamertag: &str,
+    ) {
+        XboxLanService::broadcast_party_disband_to_paired_peers(
+            self,
+            party_id,
+            leader_xuid,
+            leader_gamertag,
+        );
+    }
+
+    fn broadcast_party_invite_to_peer(
+        &self,
+        peer_installation_id: &str,
+        payload: serde_json::Value,
+    ) {
+        XboxLanService::broadcast_party_invite_to_peer(self, peer_installation_id, payload);
+    }
+
+    fn broadcast_xsession_to_paired_peers(
+        &self,
+        session: &crate::domain::xbox_multiplayer::XSessionRecord,
+    ) {
+        XboxLanService::broadcast_xsession_to_paired_peers(self, session);
+    }
+
+    fn broadcast_game_invite_to_peer(
+        &self,
+        peer_installation_id: Option<&str>,
+        recipient_xuid: &str,
+        payload: serde_json::Value,
+    ) {
+        XboxLanService::broadcast_game_invite_to_peer(
+            self,
+            peer_installation_id,
+            recipient_xuid,
+            payload,
+        );
     }
 
     fn create_lan_session(

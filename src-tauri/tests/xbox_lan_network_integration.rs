@@ -141,6 +141,23 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         })
         .expect("create profile B");
 
+    let conn_repo_a =
+        universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository::new(
+            hub_a.db.clone(),
+        );
+    conn_repo_a
+        .create_auth_session(&prof_a.id, "tok_phase5_hub_a", "Phase5-HubA", 2)
+        .expect("create auth session A");
+    let conn_repo_b =
+        universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository::new(
+            hub_b.db.clone(),
+        );
+    conn_repo_b
+        .create_auth_session(&prof_b.id, "tok_phase5_hub_b", "Phase5-HubB", 2)
+        .expect("create auth session B");
+    let auth_a = "Bearer tok_phase5_hub_a";
+    let auth_b = "Bearer tok_phase5_hub_b";
+
     let ov_a0 = hub_a
         .lan
         .get_overview(Some(&prof_a.id))
@@ -236,7 +253,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/lan/pair",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_a),
+        ],
         Some(&format!(
             r#"{{"peerInstallationId":"{}","pairingCode":"{}"}}"#,
             ov_b0.identity.installation_id, ov_b0.identity.pairing_code
@@ -353,7 +373,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "POST",
         "/api/v1/console/presence",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
         Some(&format!(
             r#"{{"xuid":"{}","presenceState":"online","activityText":"Dashboard Xbox 360"}}"#,
             prof_b.xuid
@@ -368,7 +391,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/friends/request",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_a),
+        ],
         Some(&format!(
             r#"{{"xuid":"{}","targetGamertag":"BetaJoiner360","message":"Bora System Link!"}}"#,
             prof_a.xuid
@@ -384,7 +410,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "GET",
         &format!("/api/v1/console/notifications?xuid={}", prof_b.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
         None,
     );
     assert_eq!(nb_st, 200);
@@ -399,7 +428,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "POST",
         "/api/v1/console/friends/respond",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
         Some(&format!(
             r#"{{"xuid":"{}","requestId":"{}","action":"accept"}}"#,
             prof_b.xuid, req_id
@@ -415,7 +447,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
             "/api/v1/console/friends/check?xuid={}&targetXuid={}",
             prof_a.xuid, prof_b.xuid
         ),
-        &[],
+        &[("Authorization", auth_a)],
         None,
     );
     let (_, chk_b) = http_call(
@@ -426,7 +458,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
             "/api/v1/console/friends/check?xuid={}&targetXuid={}",
             prof_b.xuid, prof_a.xuid
         ),
-        &[],
+        &[("Authorization", auth_b)],
         None,
     );
     assert!(
@@ -444,7 +476,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/messages/send",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_a),
+        ],
         Some(&format!(
             r#"{{"senderXuid":"{}","recipientGamertag":"BetaJoiner360","subject":"LAN Match","body":"Sala criada no Xbox 360!"}}"#,
             prof_a.xuid
@@ -457,7 +492,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "GET",
         &format!("/api/v1/console/messages?xuid={}", prof_b.xuid),
-        &[],
+        &[("Authorization", auth_b)],
         None,
     );
     assert_eq!(bm_st, 200);
@@ -471,7 +506,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/presence",
-        &[],
+        &[("Authorization", auth_a)],
         Some(&format!(
             r#"{{"xuid":"{}","presenceState":"playing","titleIdHex":"4D5307E6","titleName":"Halo 3","activityText":"Jogando Halo 3"}}"#,
             prof_a.xuid
@@ -484,7 +519,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "GET",
         &format!("/api/v1/console/friends?xuid={}", prof_b.xuid),
-        &[],
+        &[("Authorization", auth_b)],
         None,
     );
     assert!(
@@ -500,7 +535,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/systemlink/announce",
-        &[("X-UCH-Console-Bridge", "xenia-xnet-lan")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-xnet-lan"),
+            ("Authorization", auth_a),
+        ],
         Some(&format!(
             r#"{{"xuid":"{}","titleIdHex":"4D5307E6","gameTitle":"Halo 3","xnkidHex":"A1B2C3D4E5F60708","xnkeyHex":"00112233445566778899AABBCCDDEEFF","qosPayloadHex":"48414C4F335F4C414E","systemLinkPort":30740}}"#,
             prof_a.xuid
@@ -516,7 +554,10 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "GET",
         "/api/v1/console/systemlink/peers",
-        &[("X-UCH-Console-Bridge", "xenia-xnet-lan")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-xnet-lan"),
+            ("Authorization", auth_b),
+        ],
         None,
     );
     assert_eq!(slp_st, 200);
@@ -535,7 +576,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/sessions/invite",
-        &[],
+        &[("Authorization", auth_a)],
         Some(&format!(
             r#"{{"hostXuid":"{}","sessionId":"{}","recipientGamertag":"BetaJoiner360"}}"#,
             prof_a.xuid, sess_id
@@ -550,7 +591,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "GET",
         &format!("/api/v1/console/sessions?xuid={}", prof_b.xuid),
-        &[],
+        &[("Authorization", auth_b)],
         None,
     );
     assert!(
@@ -563,7 +604,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_b.console_http.port(),
         "POST",
         "/api/v1/console/sessions/invite/respond",
-        &[],
+        &[("Authorization", auth_b)],
         Some(&format!(
             r#"{{"inviteId":"{}","action":"accept"}}"#,
             invite_id
@@ -576,7 +617,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "GET",
         &format!("/api/v1/console/sessions?xuid={}", prof_a.xuid),
-        &[],
+        &[("Authorization", auth_a)],
         None,
     );
     assert!(
@@ -653,7 +694,7 @@ fn phase5_two_independent_hubs_discovery_security_social_sessions_systemlink_and
         hub_a.console_http.port(),
         "POST",
         "/api/v1/console/friends/remove",
-        &[],
+        &[("Authorization", auth_a)],
         Some(&format!(
             r#"{{"xuid":"{}","friendGamertag":"BetaJoiner360"}}"#,
             prof_a.xuid
@@ -699,8 +740,9 @@ fn phase51_centralized_connection_state_lifecycle_and_systemlink_telemetry() {
 
     let hub = IsolatedHubInstance::start("Hub-State-Test", 36950, 36951, 36952, 30760);
 
-    // 1. Before any profile exists: Hub available, profileSelected=false, offline/unauthenticated
-    let (st0, body0) = http_call(
+    // 1. Before any profile exists: private /connection-state fails closed (401), while public
+    // /status reports Hub available, profileSelected=false, offline/unauthenticated.
+    let (unauth_cs, _) = http_call(
         "127.0.0.1",
         hub.console_http.port(),
         "GET",
@@ -709,10 +751,25 @@ fn phase51_centralized_connection_state_lifecycle_and_systemlink_telemetry() {
         None,
     );
     assert_eq!(
-        st0, 200,
-        "connection-state without profile should return 200: {body0}"
+        unauth_cs, 401,
+        "unauthenticated /api/v1/console/connection-state must fail closed with 401"
     );
-    let s0: XboxLiveConnectionState = serde_json::from_str(&body0).expect("parse state 0");
+
+    let (st0, body0) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/status",
+        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        None,
+    );
+    assert_eq!(
+        st0, 200,
+        "status without profile should return 200: {body0}"
+    );
+    let status_val0: serde_json::Value = serde_json::from_str(&body0).expect("parse status 0");
+    let s0: XboxLiveConnectionState =
+        serde_json::from_value(status_val0["connectionState"].clone()).expect("parse state 0");
     assert!(s0.hub_available);
     assert!(!s0.profile_selected);
     assert!(!s0.is_connected_to_universal_live);
@@ -1164,13 +1221,15 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 10, "SQLite must be at schema version 10");
+            assert_eq!(ver, 12, "SQLite must be at schema version 12");
             for tbl in [
                 "xbox_live_avatar_manifests",
+                "xbox_live_remote_avatar_manifests",
                 "xbox_live_avatar_inventory",
                 "xbox_live_parties",
                 "xbox_live_party_members",
                 "xbox_live_party_invites",
+                "xbox_live_notifications",
                 "xbox_live_beacons_activity",
                 "xbox_live_blocked_users",
             ] {
@@ -1251,6 +1310,21 @@ fn phase7_avatar_gpd_party_8_members_beacons_block_and_xsession_integration() {
     let mut meta = vec![0x42u8; 1000];
     meta[0x120] = 2u8; // Female body type marker
     gpd.extend_from_slice(&meta);
+
+    let fake_xenia_exe = hub._dir.path().join("xenia_guide_hud.exe");
+    std::fs::write(&fake_xenia_exe, b"MZ").expect("create fake xenia exe");
+    hub.db
+        .with_connection(|conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE emulators SET executable_path = ?1 WHERE slug = 'xenia-canary'",
+                    [fake_xenia_exe.to_string_lossy().to_string()],
+                )
+                .expect("register hub tempdir as xenia_root for H1 confinement");
+            assert_eq!(affected, 1, "xenia-canary emulator seed row must exist");
+            Ok(())
+        })
+        .expect("update xenia emulator path");
 
     let gpd_path = hub._dir.path().join("FFFE07D1.gpd");
     std::fs::write(&gpd_path, &gpd).expect("write synthetic gpd");
@@ -1644,7 +1718,7 @@ fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
             set_primary: Some(true),
         })
         .expect("create profile A");
-    let _p_b = hub
+    let p_b = hub
         .live
         .create_profile(CreateXboxProfileRequest {
             gamertag: "AvatarTesterB".into(),
@@ -1663,6 +1737,11 @@ fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
         .create_auth_session(&p_a.id, bearer, "AvatarStoreIntTest", 2)
         .expect("create bearer session");
     let auth_hdr = format!("Bearer {bearer}");
+    let bearer_b = "uch_xl_avatar_store_int_token_b";
+    connected_repo
+        .create_auth_session(&p_b.id, bearer_b, "AvatarStoreIntTestB", 2)
+        .expect("create bearer session B");
+    let auth_hdr_b = format!("Bearer {bearer_b}");
 
     // 3. Write synthetic valid Retail 17559 FFFE07D1.gpd (XDBF ns=3, Setting ID 0x63E80044, 1000B metadata)
     let gpd_dir = xenia_root
@@ -1793,13 +1872,24 @@ fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
     assert_eq!(hist_st, 200);
     assert!(hist_body.contains("<totalItems>1</totalItems>"));
 
-    // Verify Profile B remains strictly isolated (empty inventory, no manifest leak)
-    let (pb_st, pb_body) = http_call(
+    // Verify Profile A's token cannot read Profile B's private avatar (403 Forbidden),
+    // and Profile B's own token sees strictly isolated empty inventory & no manifest leak.
+    let (pb_forb, _) = http_call(
         "127.0.0.1",
         hub.console_http.port(),
         "GET",
         "/api/v1/console/avatar?xuid=E0300000AABBCC02",
         &[("Authorization", &auth_hdr)],
+        None,
+    );
+    assert_eq!(pb_forb, 403, "cross-profile avatar read must be rejected");
+
+    let (pb_st, pb_body) = http_call(
+        "127.0.0.1",
+        hub.console_http.port(),
+        "GET",
+        "/api/v1/console/avatar?xuid=E0300000AABBCC02",
+        &[("Authorization", &auth_hdr_b)],
         None,
     );
     assert_eq!(pb_st, 200);
@@ -1808,7 +1898,10 @@ fn phase_avatar_store_free_catalog_gpd_sync_and_stfs_import() {
     assert_eq!(pb_json["inventory"].as_array().unwrap().len(), 0);
 
     // 10. POST /api/v1/console/avatar/import-stfs -> legal STFS 0x00009000 import + HDD install
-    let synth_stfs_path = hub._dir.path().join("0000100099990001AABBCCDD");
+    // Place synthetic STFS inside the registered xenia_root (H1 path confinement).
+    let import_staging_dir = xenia_root.join("AvatarStoreImports");
+    std::fs::create_dir_all(&import_staging_dir).expect("create import staging dir");
+    let synth_stfs_path = import_staging_dir.join("0000100099990001AABBCCDD");
     let mut stfs = vec![0u8; 0x2000];
     stfs[0..4].copy_from_slice(b"LIVE");
     stfs[0x344..0x348].copy_from_slice(&0x0000_9000u32.to_be_bytes());
@@ -1964,7 +2057,18 @@ fn retail_17559_fidelity_profile_settings_and_games_highlights_persist_end_to_en
     std::fs::create_dir_all(&cache_covers).expect("create covers cache");
     let game_cover = cache_covers.join("minecraft_real.png");
     let avatar_icon = cache_covers.join("avatar_sys.png");
-    let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82";
+    // Valid 32x32 RGB PNG (signature + IHDR 32x32 + zlib IDAT + IEND, valid CRC32s)
+    let valid_png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR len=13
+        0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, // 32x32
+        0x08, 0x02, 0x00, 0x00, 0x00, 0xfc, 0x18, 0xed, 0xa3, // 8-bit RGB + CRC
+        0x00, 0x00, 0x00, 0x29, 0x49, 0x44, 0x41, 0x54, // IDAT len=41
+        0x78, 0xda, 0xed, 0xcd, 0x31, 0x0d, 0x00, 0x00, 0x08, 0x03, 0xb0, 0x49, 0x98, 0x60, 0xc4,
+        0xa3, 0x82, 0x83, 0xa4, 0x49, 0xff, 0xa6, 0xd3, 0x53, 0x11, 0x08, 0x04, 0x02, 0x81, 0x40,
+        0x20, 0x10, 0x08, 0x04, 0x5f, 0x82, 0x05, 0xe9, 0xc9, 0x70, 0x1f, 0x54, 0x37, 0x16, 0xdf,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, // IEND
+    ];
     std::fs::write(&game_cover, valid_png).expect("write game cover");
     std::fs::write(&avatar_icon, valid_png).expect("write avatar icon");
 
@@ -2025,9 +2129,1033 @@ fn retail_17559_fidelity_profile_settings_and_games_highlights_persist_end_to_en
     assert!(det_xml.contains("<description>detalhes</description>"));
     assert!(det_xml.contains("<description>extras</description>"));
     assert!(det_xml.contains("<description>galeria</description>"));
-    assert!(det_xml.contains("Gratis (0 MSP)"));
+    assert!(det_xml.contains("Grátis (0 MSP)"));
+    assert!(!det_xml.contains("Universal Live"));
     assert!(!det_xml.contains("xboxlive.com"));
     assert!(!det_xml.contains("microsoft.com"));
 
     hub.shutdown();
+}
+
+/// ETAPA 1.2b: Cross-Profile & Cross-Hub 3D Avatar 1000-byte binary manifest sync
+/// - Authenticated `POST /api/v1/lan/sync/avatar` (rejects unauthenticated & wrong byte sizes)
+/// - `POST /api/v1/console/avatar/sync-gpd` fire-and-forget broadcast to paired LAN peers
+/// - `GET /api/v1/console/avatar/manifest?xuid=...` for local & LAN-synced manifests
+/// - `avatarManifestB64` + `hasAvatarManifest` exposure on `GET /api/v1/console/friends` and `GET /api/v1/console/party`
+#[test]
+fn etapa1_2b_cross_hub_avatar_manifest_sync_and_friends_party_exposure() {
+    use universal_console_hub_lib::domain::xbox_live::encode_base64_standard;
+    use universal_console_hub_lib::infrastructure::db::xbox_lan_repo::XboxLanRepository;
+    use universal_console_hub_lib::infrastructure::db::xbox_live_repo::{
+        AddXboxFriendInput, XboxLiveRepository,
+    };
+    use universal_console_hub_lib::infrastructure::db::xbox_phase7_repo::{
+        CreatePartyInput, XboxPhase7Repository,
+    };
+    use universal_console_hub_lib::infrastructure::system::xbox_lan_network::send_signed_to_peer;
+
+    let disc_port = 37112u16;
+    let hub_a = IsolatedHubInstance::start("AvatarHub-A", 37110, 37111, disc_port, 30790);
+    let hub_b = IsolatedHubInstance::start("AvatarHub-B", 37120, 37121, disc_port, 30791);
+
+    let prof_a = hub_a
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "AvatarHostA".to_string(),
+            custom_xuid: Some("E0300000EE010001".to_string()),
+            motto: Some("Avatar A".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create prof_a");
+    let prof_b = hub_b
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "AvatarPeerB".to_string(),
+            custom_xuid: Some("E0300000EE010002".to_string()),
+            motto: Some("Avatar B".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("create prof_b");
+
+    let ov_b = hub_b.lan.get_overview(Some(&prof_b.id)).expect("ov_b");
+    let ov_a = hub_a.lan.get_overview(Some(&prof_a.id)).expect("ov_a");
+    hub_a
+        .lan
+        .pair_with_peer(
+            None,
+            Some("127.0.0.1"),
+            Some(hub_b.lan.lan_http_port()),
+            &ov_b.identity.pairing_code,
+        )
+        .expect("pair Hub A <-> Hub B");
+
+    // 1. Unauthenticated POST /api/v1/lan/sync/avatar must be rejected (401/403)
+    let (unauth_st, _) = http_call(
+        "127.0.0.1",
+        hub_b.lan.lan_http_port(),
+        "POST",
+        "/api/v1/lan/sync/avatar",
+        &[],
+        Some(r#"{"xuid":"E0300000EE010001","manifest_b64":"AAAA"}"#),
+    );
+    assert!(
+        unauth_st == 401 || unauth_st == 403,
+        "unauthenticated LAN avatar sync must fail, got {unauth_st}"
+    );
+
+    // 2. Signed POST /api/v1/lan/sync/avatar with invalid size (500 bytes != 1000) must return 400
+    let lan_repo_a = XboxLanRepository::new(hub_a.db.clone());
+    let peer_b_auth = lan_repo_a
+        .get_peer_auth(&ov_b.identity.installation_id)
+        .expect("peer_b_auth")
+        .expect("peer_b exists");
+    let bad_500_b64 = encode_base64_standard(&vec![0x5Au8; 500]);
+    let (bad_st, bad_body) = send_signed_to_peer(
+        &hub_a.db,
+        &ov_a.identity.installation_id,
+        &peer_b_auth,
+        "POST",
+        "/api/v1/lan/sync/avatar",
+        &serde_json::json!({
+            "xuid": prof_a.xuid,
+            "gamertag": prof_a.gamertag,
+            "manifest_b64": bad_500_b64,
+        }),
+    )
+    .expect("send bad size avatar");
+    assert_eq!(bad_st, 400, "500-byte avatar manifest must be rejected: {bad_body}");
+
+    // 3. Build deterministic 1000-byte X_AVATAR_METADATA blob and save on Hub A via sync-gpd
+    let conn_repo_a =
+        universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository::new(
+            hub_a.db.clone(),
+        );
+    conn_repo_a
+        .create_auth_session(&prof_a.id, "tok_avatar_12b_a", "Avatar12bA", 2)
+        .expect("auth session A");
+    let conn_repo_b =
+        universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository::new(
+            hub_b.db.clone(),
+        );
+    conn_repo_b
+        .create_auth_session(&prof_b.id, "tok_avatar_12b_b", "Avatar12bB", 2)
+        .expect("auth session B");
+    let auth_a = "Bearer tok_avatar_12b_a";
+    let auth_b = "Bearer tok_avatar_12b_b";
+
+    let mut raw_1000 = vec![0u8; 1000];
+    raw_1000[0] = 0x01; // male body type
+    for (i, byte) in raw_1000.iter_mut().enumerate().skip(1) {
+        *byte = ((i * 19 + 7) & 0xFF) as u8;
+    }
+    let expected_b64 = encode_base64_standard(&raw_1000);
+
+    let (sync_st, sync_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/avatar/sync-gpd",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_a),
+        ],
+        Some(
+            &serde_json::json!({
+                "xuid": prof_a.xuid,
+                "manifestB64": expected_b64,
+                "bodyTypeCode": 1,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(sync_st, 200, "sync-gpd with manifestB64 failed: {sync_body}");
+    let sync_json: serde_json::Value = serde_json::from_str(&sync_body).unwrap();
+    assert_eq!(sync_json["synced"], true);
+    assert_eq!(sync_json["avatarManifestB64"], expected_b64);
+
+    // 4. Local GET /api/v1/console/avatar/manifest?xuid=... on Hub A
+    let (local_m_st, local_m_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/avatar/manifest?xuid={}", prof_a.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_a),
+        ],
+        None,
+    );
+    assert_eq!(local_m_st, 200, "local avatar manifest fetch failed: {local_m_body}");
+    let local_m: serde_json::Value = serde_json::from_str(&local_m_body).unwrap();
+    assert_eq!(local_m["hasAvatarManifest"], true);
+    assert_eq!(local_m["isRemoteLan"], false);
+    assert_eq!(local_m["sizeBytes"], 1000);
+    assert_eq!(local_m["avatarManifestB64"], expected_b64);
+
+    // 5. Wait for Hub A's fire-and-forget broadcast to reach Hub B via /api/v1/lan/sync/avatar
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut synced_on_b = false;
+    while Instant::now() < deadline {
+        let (st, body) = http_call(
+            "127.0.0.1",
+            hub_b.console_http.port(),
+            "GET",
+            &format!("/api/v1/console/avatar/manifest?xuid={}", prof_a.xuid),
+            &[
+                ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+                ("Authorization", auth_b),
+            ],
+            None,
+        );
+        if st == 200 {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["hasAvatarManifest"], true);
+            assert_eq!(v["isRemoteLan"], true);
+            assert_eq!(v["avatarManifestB64"], expected_b64);
+            synced_on_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        synced_on_b,
+        "Hub A avatar save must fire-and-forget sync to paired Hub B"
+    );
+
+    // 6. Verify Hub B exposes avatarManifestB64 + hasAvatarManifest in GET /api/v1/console/friends
+    let live_repo_b = XboxLiveRepository::new(hub_b.db.clone());
+    live_repo_b
+        .add_friend(&AddXboxFriendInput {
+            owner_profile_id: prof_b.id.clone(),
+            friend_profile_id: None,
+            friend_xuid: prof_a.xuid.clone(),
+            friend_gamertag: prof_a.gamertag.clone(),
+            gamerpic_path: None,
+            gamerscore: 0,
+            presence_state: universal_console_hub_lib::domain::xbox_live::XboxPresenceState::Online,
+            current_activity: "Dashboard".to_string(),
+            recent_games: Vec::new(),
+            notes: format!("lan_peer:{}", ov_a.identity.installation_id),
+        })
+        .expect("add remote friend on Hub B");
+    let (fr_st, fr_body) = http_call(
+        "127.0.0.1",
+        hub_b.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/friends?xuid={}", prof_b.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
+        None,
+    );
+    assert_eq!(fr_st, 200, "friends fetch on Hub B failed: {fr_body}");
+    let fr_json: serde_json::Value = serde_json::from_str(&fr_body).unwrap();
+    let friend_a = fr_json["friends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["xuid"] == prof_a.xuid)
+        .expect("friend A in Hub B friends");
+    assert_eq!(friend_a["hasAvatarManifest"], true);
+    assert_eq!(friend_a["avatarManifestB64"], expected_b64);
+
+    // 7. Verify Hub B exposes avatarManifestB64 + hasAvatarManifest on party members in GET /api/v1/console/party
+    let phase7_b = XboxPhase7Repository::new(hub_b.db.clone());
+    let party_b = phase7_b
+        .create_party(&CreatePartyInput {
+            id: None,
+            leader_installation_id: ov_b.identity.installation_id.clone(),
+            leader_xuid: prof_b.xuid.clone(),
+            leader_gamertag: prof_b.gamertag.clone(),
+            title_id_hex: Some("584111F7".to_string()),
+            game_title: "Minecraft".to_string(),
+            max_members: Some(8),
+            joinable: true,
+        })
+        .expect("create party on Hub B");
+    phase7_b
+        .join_party(
+            &party_b.id,
+            &prof_a.xuid,
+            &prof_a.gamertag,
+            &ov_a.identity.installation_id,
+        )
+        .expect("add remote member A to party on Hub B");
+    let (pt_st, pt_body) = http_call(
+        "127.0.0.1",
+        hub_b.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/party?xuid={}", prof_b.xuid),
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
+        None,
+    );
+    assert_eq!(pt_st, 200, "party fetch on Hub B failed: {pt_body}");
+    let pt_json: serde_json::Value = serde_json::from_str(&pt_body).unwrap();
+    let member_a = pt_json["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["xuid"] == prof_a.xuid)
+        .expect("member A in Hub B party");
+    assert_eq!(member_a["hasAvatarManifest"], true);
+    assert_eq!(member_a["avatarManifestB64"], expected_b64);
+
+    // 8. Missing manifest XUID returns 404 Not Found
+    let (miss_st, _) = http_call(
+        "127.0.0.1",
+        hub_b.console_http.port(),
+        "GET",
+        "/api/v1/console/avatar/manifest?xuid=E0300000FFFFFFFF",
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", auth_b),
+        ],
+        None,
+    );
+    assert_eq!(miss_st, 404);
+
+    hub_a.shutdown();
+    hub_b.shutdown();
+}
+
+/// ETAPA 1.3b: Complete Party Lifecycle, Rich Member Presence, Heartbeat/Reconnect,
+/// Host-Only Disband (403 non-leader), LAN Disband Broadcast & Native Notifications
+#[test]
+fn etapa1_3b_party_lifecycle_rich_presence_disband_notifications_and_reconnect() {
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+    use universal_console_hub_lib::infrastructure::db::xbox_phase7_repo::XboxPhase7Repository;
+
+    let disc_port = 37132u16;
+    let hub_a = IsolatedHubInstance::start("PartyHub-A", 37130, 37131, disc_port, 30792);
+    let hub_b = IsolatedHubInstance::start("PartyHub-B", 37140, 37141, disc_port, 30793);
+
+    let leader = hub_a
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "PartyHostOne".to_string(),
+            custom_xuid: Some("E0300000EE020001".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("leader");
+    let ally = hub_a
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "PartyAllyTwo".to_string(),
+            custom_xuid: Some("E0300000EE020002".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("ally");
+    let peer_b = hub_b
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "PartyPeerThree".to_string(),
+            custom_xuid: Some("E0300000EE020003".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("peer_b");
+
+    let ov_b = hub_b.lan.get_overview(Some(&peer_b.id)).expect("ov_b");
+    hub_a
+        .lan
+        .pair_with_peer(
+            None,
+            Some("127.0.0.1"),
+            Some(hub_b.lan.lan_http_port()),
+            &ov_b.identity.pairing_code,
+        )
+        .expect("pair A <-> B");
+
+    let conn_repo_a = XboxConnectedRepository::new(hub_a.db.clone());
+    conn_repo_a
+        .create_auth_session(&leader.id, "tok_leader_13b", "TestLeader", 2)
+        .unwrap();
+    conn_repo_a
+        .create_auth_session(&ally.id, "tok_ally_13b", "TestAlly", 2)
+        .unwrap();
+    let hdr_leader = "Bearer tok_leader_13b";
+    let hdr_ally = "Bearer tok_ally_13b";
+
+    // 1. Create Party & Invite Ally -> verify party_invite notification
+    let (cr_st, cr_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/create",
+        &[("Authorization", hdr_leader)],
+        Some(
+            &serde_json::json!({
+                "xuid": leader.xuid,
+                "titleIdHex": "584111F7",
+                "gameTitle": "Minecraft: Xbox 360 Edition",
+                "maxMembers": 8,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cr_st, 200, "party create failed: {cr_body}");
+    let party_id = serde_json::from_str::<serde_json::Value>(&cr_body).unwrap()["party"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (inv_st, inv_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/invite",
+        &[("Authorization", hdr_leader)],
+        Some(
+            &serde_json::json!({
+                "xuid": leader.xuid,
+                "recipientGamertag": ally.gamertag,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(inv_st, 200, "party invite failed: {inv_body}");
+
+    let phase7_a = XboxPhase7Repository::new(hub_a.db.clone());
+    let ally_notifs_inv = phase7_a
+        .list_notifications_for_xuid(&ally.xuid, 20)
+        .expect("ally notifs");
+    assert!(
+        ally_notifs_inv.iter().any(|n| n.category == "party_invite"),
+        "ally must receive party_invite notification"
+    );
+
+    // 2. Ally accepts invite -> verify party_join notification for Leader
+    let incoming_inv_id = phase7_a
+        .list_party_invites(&ally.id)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.direction == "incoming")
+        .unwrap()
+        .id;
+    let (acc_st, acc_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/invite/respond",
+        &[("Authorization", hdr_ally)],
+        Some(
+            &serde_json::json!({
+                "xuid": ally.xuid,
+                "inviteId": incoming_inv_id,
+                "accept": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(acc_st, 200, "invite accept failed: {acc_body}");
+    let leader_notifs_join = phase7_a.list_notifications_for_xuid(&leader.xuid, 20).unwrap();
+    assert!(
+        leader_notifs_join.iter().any(|n| n.category == "party_join"),
+        "leader must receive party_join notification"
+    );
+
+    // 3. Heartbeat + rich member presence metadata in GET /api/v1/console/party
+    let (hb_st, hb_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/heartbeat",
+        &[("Authorization", hdr_ally)],
+        Some(
+            &serde_json::json!({
+                "xuid": ally.xuid,
+                "partyId": party_id,
+                "presenceState": "playing",
+                "presenceActivityText": "Sobrevivencia no Nether",
+                "currentTitleIdHex": "584111F7",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(hb_st, 200, "party heartbeat failed: {hb_body}");
+
+    let (gp_st, gp_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/party?xuid={}", leader.xuid),
+        &[("Authorization", hdr_leader)],
+        None,
+    );
+    assert_eq!(gp_st, 200, "get party failed: {gp_body}");
+    let gp: serde_json::Value = serde_json::from_str(&gp_body).unwrap();
+    let members = gp["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let m_leader = members.iter().find(|m| m["xuid"] == leader.xuid).unwrap();
+    let m_ally = members.iter().find(|m| m["xuid"] == ally.xuid).unwrap();
+    assert_eq!(m_leader["isLeader"], true);
+    assert_eq!(m_leader["connectionState"], "connected");
+    assert_eq!(m_leader["joinable"], true);
+    assert!(m_leader["lastSeenAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(m_ally["isLeader"], false);
+    assert_eq!(m_ally["presenceState"], "playing");
+    assert_eq!(m_ally["presenceActivityText"], "Sobrevivencia no Nether");
+    assert_eq!(m_ally["currentTitleIdHex"], "584111F7");
+    assert_eq!(m_ally["connectionState"], "connected");
+    assert!(m_ally.get("avatarManifestB64").is_some());
+
+    // 4. Explicit disconnect -> connectionState == disconnected -> clean rejoin with ZERO duplicate constraint errors!
+    let (disc_st, _) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/heartbeat",
+        &[("Authorization", hdr_ally)],
+        Some(
+            &serde_json::json!({
+                "xuid": ally.xuid,
+                "partyId": party_id,
+                "disconnect": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(disc_st, 200);
+    let gp_disc: serde_json::Value = serde_json::from_str(
+        &http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "GET",
+            &format!("/api/v1/console/party?xuid={}", leader.xuid),
+            &[("Authorization", hdr_leader)],
+            None,
+        )
+        .1,
+    )
+    .unwrap();
+    let m_ally_disc = gp_disc["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["xuid"] == ally.xuid)
+        .unwrap();
+    assert_eq!(m_ally_disc["connectionState"], "disconnected");
+    assert_eq!(m_ally_disc["joinable"], false);
+
+    let (rejoin_st, rejoin_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/join",
+        &[("Authorization", hdr_ally)],
+        Some(&serde_json::json!({ "xuid": ally.xuid, "partyId": party_id }).to_string()),
+    );
+    assert_eq!(rejoin_st, 200, "rejoin after disconnect must succeed: {rejoin_body}");
+
+    // 5. Remote timeout sweep: mark disconnected then prune cleanly & allow rejoin
+    phase7_a
+        .join_party(
+            &party_id,
+            &peer_b.xuid,
+            &peer_b.gamertag,
+            &ov_b.identity.installation_id,
+        )
+        .expect("join remote peer B");
+    hub_a
+        .db
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE xbox_live_party_members SET last_heartbeat_at = '2020-01-01T00:00:00Z'
+                 WHERE party_id = ?1 AND member_xuid = ?2",
+                rusqlite::params![party_id, peer_b.xuid],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let (marked_disc, pruned) = phase7_a
+        .sweep_stale_party_members(&party_id, None, 90, 300)
+        .expect("sweep stale members");
+    assert_eq!(marked_disc, 1);
+    assert_eq!(pruned, 1);
+    // Remote peer rejoins cleanly after prune
+    phase7_a
+        .join_party(
+            &party_id,
+            &peer_b.xuid,
+            &peer_b.gamertag,
+            &ov_b.identity.installation_id,
+        )
+        .expect("rejoin after prune must succeed cleanly");
+
+    // 6. Leave, Kick, Leader Transfer notifications
+    let (lv_st, _) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/leave",
+        &[("Authorization", hdr_ally)],
+        Some(&serde_json::json!({ "xuid": ally.xuid, "partyId": party_id }).to_string()),
+    );
+    assert_eq!(lv_st, 200);
+    assert!(phase7_a
+        .list_notifications_for_xuid(&leader.xuid, 20)
+        .unwrap()
+        .iter()
+        .any(|n| n.category == "party_leave"));
+
+    // Rejoin ally, then kick ally -> verify party_kick notification for ally
+    assert_eq!(
+        http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/party/join",
+            &[("Authorization", hdr_ally)],
+            Some(&serde_json::json!({ "xuid": ally.xuid, "partyId": party_id }).to_string()),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/party/kick",
+            &[("Authorization", hdr_leader)],
+            Some(
+                &serde_json::json!({
+                    "xuid": leader.xuid,
+                    "partyId": party_id,
+                    "targetXuid": ally.xuid,
+                })
+                .to_string(),
+            ),
+        )
+        .0,
+        200
+    );
+    assert!(phase7_a
+        .list_notifications_for_xuid(&ally.xuid, 20)
+        .unwrap()
+        .iter()
+        .any(|n| n.category == "party_kick"));
+
+    // Rejoin ally, transfer leader to ally -> verify party_leader_transfer notification, then transfer back
+    assert_eq!(
+        http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/party/join",
+            &[("Authorization", hdr_ally)],
+            Some(&serde_json::json!({ "xuid": ally.xuid, "partyId": party_id }).to_string()),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/party/transfer-leader",
+            &[("Authorization", hdr_leader)],
+            Some(
+                &serde_json::json!({
+                    "xuid": leader.xuid,
+                    "partyId": party_id,
+                    "newLeaderXuid": ally.xuid,
+                })
+                .to_string(),
+            ),
+        )
+        .0,
+        200
+    );
+    assert!(phase7_a
+        .list_notifications_for_xuid(&ally.xuid, 20)
+        .unwrap()
+        .iter()
+        .any(|n| n.category == "party_leader_transfer"));
+    assert_eq!(
+        http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/party/transfer-leader",
+            &[("Authorization", hdr_ally)],
+            Some(
+                &serde_json::json!({
+                    "xuid": ally.xuid,
+                    "partyId": party_id,
+                    "newLeaderXuid": leader.xuid,
+                })
+                .to_string(),
+            ),
+        )
+        .0,
+        200
+    );
+
+    // Sync party to Hub B before testing disband so Hub B receives LAN disband broadcast!
+    let party_snapshot = phase7_a.get_party_by_id(&party_id).unwrap().unwrap();
+    let phase7_b = XboxPhase7Repository::new(hub_b.db.clone());
+    phase7_b
+        .upsert_synced_party(&party_snapshot)
+        .expect("seed synced party on Hub B");
+
+    // 7. Non-leader attempting POST /api/v1/console/party/disband MUST get 403 Forbidden!
+    let (forb_st, forb_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/disband",
+        &[("Authorization", hdr_ally)],
+        Some(&serde_json::json!({ "xuid": ally.xuid, "partyId": party_id }).to_string()),
+    );
+    assert_eq!(forb_st, 403, "non-leader disband must return 403 Forbidden: {forb_body}");
+    assert_eq!(
+        phase7_a.get_party_by_id(&party_id).unwrap().unwrap().status,
+        "open"
+    );
+
+    // 8. Leader calls POST /api/v1/console/party/disband -> 200 OK + notifications for ALL members + LAN broadcast to Hub B
+    let (disb_st, disb_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/party/disband",
+        &[("Authorization", hdr_leader)],
+        Some(&serde_json::json!({ "xuid": leader.xuid, "partyId": party_id }).to_string()),
+    );
+    assert_eq!(disb_st, 200, "leader disband failed: {disb_body}");
+    let disb_json: serde_json::Value = serde_json::from_str(&disb_body).unwrap();
+    assert_eq!(disb_json["disbanded"], true);
+    assert_eq!(
+        phase7_a.get_party_by_id(&party_id).unwrap().unwrap().status,
+        "closed"
+    );
+    assert!(phase7_a
+        .list_notifications_for_xuid(&leader.xuid, 20)
+        .unwrap()
+        .iter()
+        .any(|n| n.category == "party_disband"));
+    assert!(phase7_a
+        .list_notifications_for_xuid(&ally.xuid, 20)
+        .unwrap()
+        .iter()
+        .any(|n| n.category == "party_disband"));
+
+    // Verify GET /api/v1/console/notifications exposes persisted party_disband notification
+    let (notif_st, notif_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "GET",
+        &format!("/api/v1/console/notifications?xuid={}", ally.xuid),
+        &[("Authorization", hdr_ally)],
+        None,
+    );
+    assert_eq!(notif_st, 200);
+    let notif_json: serde_json::Value = serde_json::from_str(&notif_body).unwrap();
+    assert!(
+        notif_json["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["category"] == "party_disband"),
+        "GET /api/v1/console/notifications must include party_disband: {notif_body}"
+    );
+
+    // Wait for Hub B to receive the signed LAN party-disband broadcast
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut b_disbanded = false;
+    while Instant::now() < deadline {
+        let p_b = phase7_b.get_party_by_id(&party_id).unwrap();
+        let n_b = phase7_b.list_notifications_for_xuid(&peer_b.xuid, 20).unwrap();
+        if p_b.is_some_and(|p| p.status == "closed")
+            && n_b.iter().any(|n| n.category == "party_disband")
+        {
+            b_disbanded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        b_disbanded,
+        "Hub A party disband must propagate to paired Hub B and notify peer B"
+    );
+
+    hub_a.shutdown();
+    hub_b.shutdown();
+}
+
+/// ETAPA 1.4: Strict Gamertag Validation (400), Local & Paired LAN Uniqueness (409),
+/// and Immediate Propagation to Profiles, Party Members, Friends, LAN Identity & Paired Peers
+#[test]
+fn etapa1_4_gamertag_rename_validation_conflict_and_propagation() {
+    use universal_console_hub_lib::infrastructure::db::xbox_connected_repo::XboxConnectedRepository;
+    use universal_console_hub_lib::infrastructure::db::xbox_lan_repo::{
+        DiscoveredPeerInput, XboxLanRepository,
+    };
+    use universal_console_hub_lib::infrastructure::db::xbox_live_repo::{
+        AddXboxFriendInput, XboxLiveRepository,
+    };
+    use universal_console_hub_lib::infrastructure::db::xbox_phase7_repo::{
+        CreatePartyInput, XboxPhase7Repository,
+    };
+
+    let disc_port = 37152u16;
+    let hub_a = IsolatedHubInstance::start("RenameHub-A", 37150, 37151, disc_port, 30794);
+    let hub_b = IsolatedHubInstance::start("RenameHub-B", 37160, 37161, disc_port, 30795);
+
+    let primary = hub_a
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "OldHero360".to_string(),
+            custom_xuid: Some("E0300000EE030001".to_string()),
+            motto: Some("Original".to_string()),
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("primary profile");
+    let local_rival = hub_a
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "LocalRival".to_string(),
+            custom_xuid: Some("E0300000EE030002".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Recreation),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(false),
+            set_primary: Some(false),
+        })
+        .expect("local rival");
+    let lan_rival = hub_b
+        .live
+        .create_profile(CreateXboxProfileRequest {
+            gamertag: "LanRival".to_string(),
+            custom_xuid: Some("E0300000EE030003".to_string()),
+            motto: None,
+            bio: None,
+            gamer_zone: Some(XboxGamerZone::Pro),
+            subscription_state: Some(XboxSubscriptionState::VirtualGoldActive),
+            provision_in_xenia: Some(false),
+            set_active: Some(true),
+            set_primary: Some(true),
+        })
+        .expect("lan rival");
+
+    let ov_a = hub_a.lan.get_overview(Some(&primary.id)).expect("ov_a");
+    let ov_b = hub_b.lan.get_overview(Some(&lan_rival.id)).expect("ov_b");
+    hub_a
+        .lan
+        .pair_with_peer(
+            None,
+            Some("127.0.0.1"),
+            Some(hub_b.lan.lan_http_port()),
+            &ov_b.identity.pairing_code,
+        )
+        .expect("pair A <-> B");
+
+    // Ensure Hub A knows Hub B's paired active_gamertag ("LanRival")
+    let lan_repo_a = XboxLanRepository::new(hub_a.db.clone());
+    let peer_b_rec = lan_repo_a
+        .get_peer(&ov_b.identity.installation_id)
+        .unwrap()
+        .unwrap();
+    lan_repo_a
+        .upsert_discovered_peer(DiscoveredPeerInput {
+            installation_id: peer_b_rec.installation_id,
+            display_name: peer_b_rec.display_name,
+            identity_fingerprint: peer_b_rec.identity_fingerprint,
+            last_ip: peer_b_rec.last_ip,
+            lan_http_port: peer_b_rec.lan_http_port,
+            system_link_port: peer_b_rec.system_link_port,
+            active_profile_xuid: lan_rival.xuid.clone(),
+            active_gamertag: lan_rival.gamertag.clone(),
+            active_gamerscore: 0,
+            presence_state: "online".to_string(),
+            current_title_id_hex: None,
+            current_game_title: "Dashboard".to_string(),
+        })
+        .expect("update paired peer B gamertag");
+
+    // Add primary as friend on local_rival's friend list & as leader in an active Party
+    let live_repo_a = XboxLiveRepository::new(hub_a.db.clone());
+    live_repo_a
+        .add_friend(&AddXboxFriendInput {
+            owner_profile_id: local_rival.id.clone(),
+            friend_profile_id: Some(primary.id.clone()),
+            friend_xuid: primary.xuid.clone(),
+            friend_gamertag: primary.gamertag.clone(),
+            gamerpic_path: None,
+            gamerscore: 0,
+            presence_state: universal_console_hub_lib::domain::xbox_live::XboxPresenceState::Online,
+            current_activity: "Dashboard".to_string(),
+            recent_games: Vec::new(),
+            notes: String::new(),
+        })
+        .expect("seed friend row");
+    let phase7_a = XboxPhase7Repository::new(hub_a.db.clone());
+    let party_a = phase7_a
+        .create_party(&CreatePartyInput {
+            id: None,
+            leader_installation_id: ov_a.identity.installation_id.clone(),
+            leader_xuid: primary.xuid.clone(),
+            leader_gamertag: primary.gamertag.clone(),
+            title_id_hex: None,
+            game_title: "Dashboard".to_string(),
+            max_members: Some(8),
+            joinable: true,
+        })
+        .expect("create active party");
+
+    let conn_repo_a = XboxConnectedRepository::new(hub_a.db.clone());
+    conn_repo_a
+        .create_auth_session(&primary.id, "tok_rename_14", "RenameTest", 2)
+        .unwrap();
+    let hdr_primary = "Bearer tok_rename_14";
+
+    // 1. Strict format validation -> 400 Bad Request for all invalid Xbox 360 gamertags
+    for invalid_gt in [
+        "",
+        "   ",
+        " LeadingSpace",
+        "TrailingSpace ",
+        "Double  Space",
+        "9StartsDigit",
+        "SixteenCharName1",
+        "Bad_Symbol!",
+        "JoãoSilva",
+    ] {
+        let (st, body) = http_call(
+            "127.0.0.1",
+            hub_a.console_http.port(),
+            "POST",
+            "/api/v1/console/profile/settings",
+            &[("Authorization", hdr_primary)],
+            Some(&serde_json::json!({ "xuid": primary.xuid, "gamertag": invalid_gt }).to_string()),
+        );
+        assert_eq!(
+            st, 400,
+            "invalid gamertag '{invalid_gt}' MUST return 400 Bad Request, got {st}: {body}"
+        );
+    }
+
+    // 2. Duplicate against local profile (case-insensitive) -> 409 Conflict
+    let (dup_local_st, dup_local_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/profile/settings",
+        &[("Authorization", hdr_primary)],
+        Some(&serde_json::json!({ "xuid": primary.xuid, "gamertag": "localrival" }).to_string()),
+    );
+    assert_eq!(
+        dup_local_st, 409,
+        "local case-insensitive conflict MUST return 409: {dup_local_body}"
+    );
+
+    // 3. Duplicate against paired LAN peer (case-insensitive) -> 409 Conflict
+    let (dup_lan_st, dup_lan_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/profile/settings",
+        &[("Authorization", hdr_primary)],
+        Some(&serde_json::json!({ "xuid": primary.xuid, "gamertag": "lanrival" }).to_string()),
+    );
+    assert_eq!(
+        dup_lan_st, 409,
+        "paired LAN peer case-insensitive conflict MUST return 409: {dup_lan_body}"
+    );
+
+    // 4. Valid rename -> 200 OK & immediate propagation across profiles, party, friends, LAN identity & Hub B!
+    let new_gt = "NewLegend 360";
+    let (ok_st, ok_body) = http_call(
+        "127.0.0.1",
+        hub_a.console_http.port(),
+        "POST",
+        "/api/v1/console/profile/settings",
+        &[("Authorization", hdr_primary)],
+        Some(&serde_json::json!({ "xuid": primary.xuid, "gamertag": new_gt }).to_string()),
+    );
+    assert_eq!(ok_st, 200, "valid gamertag rename failed: {ok_body}");
+    let ok_json: serde_json::Value = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(ok_json["updated"], true);
+    assert_eq!(ok_json["gamertagChanged"], true);
+    assert_eq!(ok_json["profile"]["gamertag"], new_gt);
+
+    // (a) xbox_live_profiles
+    assert_eq!(live_repo_a.get_profile(&primary.id).unwrap().gamertag, new_gt);
+    // (b) active xbox_live_party_members & xbox_live_parties.leader_gamertag
+    let reloaded_party = phase7_a.get_party_by_id(&party_a.id).unwrap().unwrap();
+    assert_eq!(reloaded_party.leader_gamertag, new_gt);
+    assert_eq!(reloaded_party.members[0].member_gamertag, new_gt);
+    // (c) xbox_live_friends cached display rows
+    let rival_friends = live_repo_a.list_friends(&local_rival.id).unwrap();
+    let f_row = rival_friends
+        .iter()
+        .find(|f| f.friend_xuid == primary.xuid)
+        .expect("friend row");
+    assert_eq!(f_row.friend_gamertag, new_gt);
+    // (d) xbox_lan_identity (because primary profile)
+    assert_eq!(
+        lan_repo_a.get_or_init_identity().unwrap().display_name,
+        new_gt
+    );
+    // (e) paired Hub B receives fire-and-forget signed presence broadcast with new gamertag!
+    let lan_repo_b = XboxLanRepository::new(hub_b.db.clone());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut b_updated = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(peer_a)) = lan_repo_b.get_peer(&ov_a.identity.installation_id) {
+            if peer_a.active_gamertag == new_gt {
+                b_updated = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        b_updated,
+        "paired Hub B must receive renamed gamertag via signed LAN presence broadcast"
+    );
+
+    hub_a.shutdown();
+    hub_b.shutdown();
 }

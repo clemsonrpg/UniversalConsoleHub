@@ -105,39 +105,110 @@ fn fit_metro_caption(input: &str, max_chars: usize) -> String {
     collected.trim_end().to_string()
 }
 
+/// Maps an Xbox 360 content type to an authentic, verified Retail 17559 `common://` icon
+/// present in `dash.xex`'s `dashcomm` XUIZ archive (`@0xD27680`) so tiles without cover art
+/// never render as empty green rectangles.
+fn native_content_type_tile_icon(content_type: &str, large: bool) -> &'static str {
+    match content_type.trim().to_ascii_lowercase().as_str() {
+        "dlc" | "addon" | "expansion" | "map_pack" | "extra" => {
+            if large {
+                "common://ico_96x_gameaddon.png"
+            } else {
+                "common://ico_64x_gameaddon.png"
+            }
+        }
+        "demo" => {
+            if large {
+                "common://ico_96x_gamedemo.png"
+            } else {
+                "common://ico_64x_gamedemo.png"
+            }
+        }
+        "theme" => {
+            if large {
+                "common://ico_96x_changeTheme.png"
+            } else {
+                "common://ico_64x_changeTheme.png"
+            }
+        }
+        "avatar_item" => {
+            if large {
+                "common://ico_96x_CustomizeAvatar.png"
+            } else {
+                "common://ico_64x_AvatarMarketplace.png"
+            }
+        }
+        "title_update" => {
+            if large {
+                "common://ico_96x_gameaddon.png"
+            } else {
+                "common://ico_64x_gameaddon.png"
+            }
+        }
+        "game" => {
+            if large {
+                "common://ico_96x_installedgame.png"
+            } else {
+                "common://ico_64x_gond.png"
+            }
+        }
+        _ => {
+            if large {
+                "common://ico_96x_controller.png"
+            } else {
+                "common://ico_64x_controller.png"
+            }
+        }
+    }
+}
+
 fn render_featured_game_slot_xml(
     slot_key: &str,
     idx: usize,
     game: &FeaturedXbox360Game,
     base: &str,
     max_caption_chars: usize,
+    is_large: bool,
 ) -> String {
     let caption = xml_escape(&fit_metro_caption(&game.title, max_caption_chars));
-    let ext = if game.cover_ext.eq_ignore_ascii_case("jpg")
-        || game.cover_ext.eq_ignore_ascii_case("jpeg")
-    {
-        "jpg"
+    let has_cover = !game.cover_url_path.trim().is_empty() || !game.cover_path.as_os_str().is_empty();
+    let visual_xml = if has_cover {
+        let ext = if game.cover_ext.eq_ignore_ascii_case("jpg")
+            || game.cover_ext.eq_ignore_ascii_case("jpeg")
+        {
+            "jpg"
+        } else {
+            "png"
+        };
+        let img_url = if game.cover_url_path.trim().is_empty() {
+            format!("{base}/covers/{slot_key}.{ext}")
+        } else {
+            format!("{base}/{}", game.cover_url_path.trim_start_matches('/'))
+        };
+        let img_escaped = xml_escape(&img_url);
+        format!("                    <shallowimg>{img_escaped}</shallowimg>")
     } else {
-        "png"
-    };
-    let img_url = if game.cover_url_path.trim().is_empty() {
-        format!("{base}/covers/{slot_key}.{ext}")
-    } else {
-        format!("{base}/{}", game.cover_url_path.trim_start_matches('/'))
+        let icon = native_content_type_tile_icon(&game.content_type, is_large);
+        format!(
+            r##"                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>{icon}</param>
+                    </deepasset>"##
+        )
     };
     let detail_url = if game.detail_epix_path.trim().is_empty() {
         format!("{base}/epix/marketplace/game/{idx}.xml")
     } else {
         format!("{base}/{}", game.detail_epix_path.trim_start_matches('/'))
     };
-    let img_escaped = xml_escape(&img_url);
     let detail_escaped = xml_escape(&detail_url);
     format!(
         r##"            <slotgroup>
                 <slot>
                     <name>{caption}</name>
                     <description>{caption}</description>
-                    <shallowimg>{img_escaped}</shallowimg>
+{visual_xml}
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -163,7 +234,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let home_slot2_xml = snap
         .featured_games
         .first()
-        .map(|g| render_featured_game_slot_xml("home-0", 0, g, &base, 34))
+        .map(|g| render_featured_game_slot_xml("home-0", 0, g, &base, 34, true))
         .unwrap_or_else(|| {
             r##"            <slotgroup>
                 <slot>
@@ -188,7 +259,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let home_slot7_xml = snap
         .featured_games
         .get(1)
-        .map(|g| render_featured_game_slot_xml("home-1", 1, g, &base, 24))
+        .map(|g| render_featured_game_slot_xml("home-1", 1, g, &base, 24, false))
         .unwrap_or_else(|| {
             r##"            <slotgroup>
                 <slot>
@@ -213,7 +284,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let home_slot8_xml = snap
         .featured_games
         .get(2)
-        .map(|g| render_featured_game_slot_xml("home-2", 2, g, &base, 24))
+        .map(|g| render_featured_game_slot_xml("home-2", 2, g, &base, 24, false))
         .unwrap_or_else(|| {
             r##"            <slotgroup>
                 <slot>
@@ -241,7 +312,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let games_highlight_top_xml = snap
         .featured_games
         .first()
-        .map(|g| render_featured_game_slot_xml("games-0", 0, g, &base, 32))
+        .map(|g| render_featured_game_slot_xml("games-0", 0, g, &base, 32, true))
         .unwrap_or_else(|| {
             format!(
                 r##"            <slotgroup>
@@ -251,7 +322,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_96x_marketplace.png</param>
+                        <param>common://ico_64x_marketplace.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -267,7 +338,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let games_highlight_bl_xml = snap
         .featured_games
         .get(1)
-        .map(|g| render_featured_game_slot_xml("games-1", 1, g, &base, 22))
+        .map(|g| render_featured_game_slot_xml("games-1", 1, g, &base, 22, false))
         .unwrap_or_else(|| {
             format!(
                 r##"            <slotgroup>
@@ -293,7 +364,7 @@ pub fn build_dashhome_manifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Str
     let games_highlight_br_xml = snap
         .featured_games
         .get(2)
-        .map(|g| render_featured_game_slot_xml("games-2", 2, g, &base, 22))
+        .map(|g| render_featured_game_slot_xml("games-2", 2, g, &base, 22, false))
         .unwrap_or_else(|| {
             format!(
                 r##"            <slotgroup>
@@ -1363,7 +1434,7 @@ pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) 
     <channel>
         <id>MARKETPLACE</id>
         <channeldef layouttemplate="epix://Template8HD.xur">
-            <description>Loja Xbox (Gratis)</description>
+            <description>Loja Xbox</description>
 
             <!-- Slot 1 (0,0) 174x130: Jogos e Demos -->
             <slotgroup>
@@ -1426,7 +1497,7 @@ pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) 
             <slotgroup>
                 <slot>
                     <name>Title Updates</name>
-                    <description>Atualizacoes (TU)</description>
+                    <description>Atualizações (TU)</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1441,11 +1512,11 @@ pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) 
                 </slot>
             </slotgroup>
 
-            <!-- Slot 5 (445,134) 231x130: Temas e Personalizacao -->
+            <!-- Slot 5 (445,134) 231x130: Temas e Personalização -->
             <slotgroup>
                 <slot>
                     <name>Temas</name>
-                    <description>Temas e Personalizacao</description>
+                    <description>Temas e Personalização</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1497,11 +1568,11 @@ pub fn build_marketplace_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) 
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (445,268) 231x130: Historico de Aquisicoes -->
+            <!-- Slot 8 (445,268) 231x130: Histórico de Aquisições -->
             <slotgroup>
                 <slot>
-                    <name>Historico</name>
-                    <description>Historico de Aquisicoes</description>
+                    <name>Histórico</name>
+                    <description>Histórico de Aquisições</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1539,7 +1610,7 @@ pub fn build_marketplace_category_manifest_xml(
             r##"            <slotgroup>
                 <slot>
                     <name>Categoria Vazia</name>
-                    <description>Nenhum conteudo legal disponivel</description>
+                    <description>Nenhum conteúdo disponível</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1572,8 +1643,8 @@ pub fn build_marketplace_category_manifest_xml(
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Historico</name>
-                    <description>Historico de Aquisicoes</description>
+                    <name>Histórico</name>
+                    <description>Histórico de Aquisições</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1612,7 +1683,7 @@ pub fn build_marketplace_category_manifest_xml(
             } else if it.owned {
                 "Adquirido"
             } else {
-                "Gratis"
+                "Grátis"
             };
             let label = format!("{} ({})", it.title, status_tag);
             let visual_xml = if it.has_real_thumb {
@@ -1621,13 +1692,7 @@ pub fn build_marketplace_category_manifest_xml(
                     xml_escape(&it.id)
                 )
             } else {
-                let icon = match it.content_type.as_str() {
-                    "game" => "common://ico_64x_gond.png",
-                    "dlc" | "addon" => "common://ico_64x_gameaddon.png",
-                    "theme" => "common://ico_64x_pic.png",
-                    "avatar_item" => "common://ico_64x_marketplace.png",
-                    _ => "common://ico_64x_controller.png",
-                };
+                let icon = native_content_type_tile_icon(&it.content_type, false);
                 format!(
                     r##"                    <deepasset>
                         <format>EpixScene</format>
@@ -1740,7 +1805,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
     } else if item.owned {
         "Baixar Novamente"
     } else {
-        "Adquirir (Gratis)"
+        "Adquirir (Grátis)"
     };
     let size_label = if item.file_size_bytes >= 1024 * 1024 {
         format!("{:.1} MB", item.file_size_bytes as f64 / (1024.0 * 1024.0))
@@ -1756,7 +1821,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
         .as_deref()
         .filter(|t| !t.trim().is_empty())
         .map(|t| format!("TID {t}"))
-        .unwrap_or_else(|| "Conteudo Local".to_string());
+        .unwrap_or_else(|| "Conteúdo Local".to_string());
     let pub_label = if !item.publisher.trim().is_empty() {
         item.publisher.trim().to_string()
     } else if !item.category.trim().is_empty() {
@@ -1764,13 +1829,14 @@ pub fn build_marketplace_item_detail_manifest_xml(
     } else {
         "Xbox 360".to_string()
     };
-    let type_label = match item.content_type.as_str() {
+    let type_label = match item.content_type.trim().to_ascii_lowercase().as_str() {
         "game" => "Jogo Xbox 360",
-        "dlc" | "addon" => "Complemento (DLC)",
-        "title_update" => "Atualizacao (TU)",
+        "dlc" | "addon" | "expansion" | "map_pack" | "extra" => "Complemento (DLC)",
+        "demo" => "Demo Xbox 360",
+        "title_update" => "Atualização (TU)",
         "theme" => "Tema Xbox 360",
         "avatar_item" => "Item de Avatar",
-        _ => "Conteudo Xbox 360",
+        _ => "Conteúdo Xbox 360",
     };
     let desc_snippet = if !item.subtitle.trim().is_empty() {
         fit_metro_caption(&item.subtitle, 34)
@@ -1792,12 +1858,14 @@ pub fn build_marketplace_item_detail_manifest_xml(
             xml_escape(&item.id)
         )
     } else {
-        r##"                    <deepasset>
+        let icon = native_content_type_tile_icon(&item.content_type, true);
+        format!(
+            r##"                    <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_marketplace.png</param>
+                        <param>{icon}</param>
                     </deepasset>"##
-            .to_string()
+        )
     };
 
     let primary_onclick_xml = if item.is_local_library_game {
@@ -1874,7 +1942,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_gameAddOn.png</param>
+                        <param>common://ico_64x_gameaddon.png</param>
                     </deepasset>
                     <onclick>
                         <button>A</button>
@@ -1886,8 +1954,8 @@ pub fn build_marketplace_item_detail_manifest_xml(
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Atualizacoes</name>
-                    <description>Title Updates (TU)</description>
+                    <name>Atualizações</name>
+                    <description>Atualizações (TU)</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1904,7 +1972,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
             <slotgroup>
                 <slot>
                     <name>Temas</name>
-                    <description>Temas e Personalizacao</description>
+                    <description>Temas e Personalização</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -1943,18 +2011,20 @@ pub fn build_marketplace_item_detail_manifest_xml(
                     xml_escape(&ex.id)
                 )
             } else {
-                r##"                    <deepasset>
+                let icon = native_content_type_tile_icon(&ex.content_type, false);
+                format!(
+                    r##"                    <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_gameaddon.png</param>
+                        <param>{icon}</param>
                     </deepasset>"##
-                    .to_string()
+                )
             };
             extras_slots_xml.push_str(&format!(
                 r##"            <slotgroup>
                 <slot>
                     <name>{ex_slug}</name>
-                    <description>{ex_title} (Gratis)</description>
+                    <description>{ex_title} (Grátis)</description>
 {ex_visual}
                     <onclick>
                         <button>A</button>
@@ -2019,7 +2089,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
         <channeldef layouttemplate="epix://Template18HD.xur">
             <description>visão geral</description>
 
-            <!-- Slot 1 (0,0) 174x130: Primary Action (Adquirir Gratis / Jogar) -->
+            <!-- Slot 1 (0,0) 174x130: Primary Action (Adquirir Grátis / Jogar) -->
             <slotgroup>
                 <slot>
                     <name>Adquirir</name>
@@ -2057,15 +2127,15 @@ pub fn build_marketplace_item_detail_manifest_xml(
                 </slot>
             </slotgroup>
 
-            <!-- Slot 4 (0,134) 174x130: Rating / Popular (REF-4 Rate Tile) -->
+            <!-- Slot 4 (0,134) 174x130: Real Catalog Content Type Metadata (Zero Fabricated Ratings) -->
             <slotgroup>
                 <slot>
-                    <name>Avaliacao</name>
-                    <description>Avaliacao 5/5</description>
+                    <name>Categoria</name>
+                    <description>{type_label}</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
-                        <param>common://ico_64x_Popular.png</param>
+                        <param>common://ico_64x_games.png</param>
                     </deepasset>
 {details_onclick_xml}
                 </slot>
@@ -2111,8 +2181,8 @@ pub fn build_marketplace_item_detail_manifest_xml(
             <!-- Slot 7 (178,268) 174x130: Purchase History -->
             <slotgroup>
                 <slot>
-                    <name>Historico</name>
-                    <description>Historico</description>
+                    <name>Histórico</name>
+                    <description>Histórico</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2127,11 +2197,11 @@ pub fn build_marketplace_item_detail_manifest_xml(
                 </slot>
             </slotgroup>
 
-            <!-- Slot 8 (356,268) 174x130: Price ($0 / Gratis) -->
+            <!-- Slot 8 (356,268) 174x130: Price ($0 / Grátis) -->
             <slotgroup>
                 <slot>
-                    <name>Preco</name>
-                    <description>Gratis (0 MSP)</description>
+                    <name>Preço</name>
+                    <description>Grátis (0 MSP)</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2236,8 +2306,8 @@ pub fn build_marketplace_item_detail_manifest_xml(
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Preco</name>
-                    <description>Gratis (0 MSP — Universal Live)</description>
+                    <name>Preço</name>
+                    <description>Grátis (0 MSP)</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2295,7 +2365,7 @@ pub fn build_marketplace_item_detail_manifest_xml(
             <slotgroup>
                 <slot>
                     <name>Detalhes</name>
-                    <description>Ficha Tecnica</description>
+                    <description>Ficha Técnica</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2364,8 +2434,8 @@ pub fn build_marketplace_item_detail_manifest_xml(
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Historico</name>
-                    <description>Historico</description>
+                    <name>Histórico</name>
+                    <description>Histórico</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2430,23 +2500,44 @@ pub fn build_marketplace_item_detail_manifest_xml(
     )
 }
 
-/// Builds the Universal Live LAN & Network Isolation sub-manifest navigated natively inside Metro 17559.
+/// Builds the authentic Retail 17559 Online Safety & Xbox Live Local Network sub-manifest
+/// (`epix/lan.xml`) using verified `common://` `EsLiveTile` icons and console-native copy.
+/// Uses Retail 17559 `epix://Template6HD.xur` (uniform `197x197` 4-column Settings grid:
+/// Slots 1..4 = `(0,0)`, `(201,0)`, `(402,0)`, `(603,0)`) so Slot 1 focus-zoom never overlaps
+/// adjacent tile captions.
 pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> String {
-    let base = format!("http://127.0.0.1:{}/api/v1/universal-live", snap.hub_port);
+    let lan_label = if snap.lan_peers_paired == 1 {
+        "Rede Local (1 console)".to_string()
+    } else if snap.lan_peers_paired > 1 {
+        format!("Rede Local ({} consoles)", snap.lan_peers_paired)
+    } else {
+        "Rede Local Xbox Live".to_string()
+    };
+    let status_label = if snap.friends_online == 1 {
+        "Status da Rede (1 amigo)".to_string()
+    } else if snap.friends_online > 1 {
+        format!("Status da Rede ({} amigos)", snap.friends_online)
+    } else {
+        "Status da Rede".to_string()
+    };
     format!(
         r##"<manifest>
-    <id>universal_lan</id>
-    <description>Universal Live - Rede LAN &amp; Isolamento</description>
+    <id>xbox_online_safety</id>
+    <description>Privacidade e Segurança Online</description>
     <defaultchannelid>LAN</defaultchannelid>
     <channel>
         <id>LAN</id>
-        <channeldef layouttemplate="epix://Template20HD.xur">
-            <description>Rede LAN ({peers} peers | PIN {pin})</description>
+        <channeldef layouttemplate="epix://Template6HD.xur">
+            <description>Privacidade e Segurança Online</description>
             <slotgroup>
                 <slot>
-                    <name>LAN Overview</name>
-                    <description>Abrir Painel Universal Live</description>
-                    <shallowimg>{base}/assets/lan-live.png</shallowimg>
+                    <name>Privacidade e Segurança Online</name>
+                    <description>Privacidade e Segurança Online</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_privacy.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -2456,9 +2547,13 @@ pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Strin
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Isolation Audit</name>
-                    <description>Isolamento Microsoft ({blocked} bloq.)</description>
-                    <shallowimg>{base}/assets/isolation-live.png</shallowimg>
+                    <name>Rede Local Xbox Live</name>
+                    <description>{lan_label}</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_network.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -2468,9 +2563,13 @@ pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Strin
             </slotgroup>
             <slotgroup>
                 <slot>
-                    <name>Social Live</name>
-                    <description>Amigos ({friends} online)</description>
-                    <shallowimg>{base}/assets/social-live.png</shallowimg>
+                    <name>Status da Rede</name>
+                    <description>{status_label}</description>
+                    <deepasset>
+                        <format>EpixScene</format>
+                        <path>EsLiveTile</path>
+                        <param>common://ico_64x_globe.png</param>
+                    </deepasset>
                     <onclick>
                         <button>A</button>
                         <action>EpixCmd</action>
@@ -2481,7 +2580,7 @@ pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Strin
             <slotgroup>
                 <slot>
                     <name>Voltar</name>
-                    <description>Voltar para Inicio</description>
+                    <description>Voltar</description>
                     <deepasset>
                         <format>EpixScene</format>
                         <path>EsLiveTile</path>
@@ -2498,10 +2597,8 @@ pub fn build_lan_submanifest_xml(snap: &UniversalLiveDashboardSnapshot) -> Strin
     </channel>
 </manifest>
 "##,
-        peers = snap.lan_peers_paired,
-        pin = xml_escape(&snap.lan_pairing_code),
-        blocked = snap.external_blocked_count,
-        friends = snap.friends_online,
+        lan_label = xml_escape(&lan_label),
+        status_label = xml_escape(&status_label),
     )
 }
 
@@ -3507,10 +3604,291 @@ mod tests {
         assert!(xml.contains("<description>extras</description>"));
         assert!(xml.contains("<description>galeria</description>"));
         assert!(xml.contains("epix://Template18HD.xur"));
-        assert!(xml.contains("Gratis (0 MSP)"));
+        assert!(xml.contains("Grátis (0 MSP)"));
+        assert!(!xml.contains("Avaliação 5/5"));
+        assert!(!xml.contains("5/5"));
+        assert!(xml.contains("<description>Tema Xbox 360</description>"));
+        assert!(xml.contains("Histórico"));
         assert!(xml.contains("epix/marketplace/item/item-dlc-1.xml"));
+        assert!(!xml.contains("Universal Live"));
+        assert!(!xml.contains("Gratis"));
         assert!(!xml.contains("xboxlive.com"));
         assert!(!xml.contains("microsoft.com"));
+        let mkt_xml = build_marketplace_submanifest_xml(&snap);
+        assert!(mkt_xml.contains("<description>Loja Xbox</description>"));
+        assert!(!mkt_xml.contains("Universal Live"));
+        assert!(!mkt_xml.contains("(Gratis)"));
+        assert!(mkt_xml.contains("Atualizações (TU)"));
+        assert!(mkt_xml.contains("Temas e Personalização"));
+        assert!(mkt_xml.contains("Histórico de Aquisições"));
+        let lan_xml = build_lan_submanifest_xml(&snap);
+        assert!(!lan_xml.contains("Universal Live"));
+    }
+
+    fn extract_tag_contents<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find(&open) {
+            let after = &rest[start + open.len()..];
+            if let Some(end) = after.find(&close) {
+                out.push(&after[..end]);
+                rest = &after[end + close.len()..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn extract_common_icon_filenames(xml: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some(pos) = rest.find("common://") {
+            let after = &rest[pos + "common://".len()..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
+                .unwrap_or(after.len());
+            if end > 0 {
+                out.push(&after[..end]);
+            }
+            rest = &after[end..];
+        }
+        out
+    }
+
+    #[test]
+    fn lan_submanifest_uses_authentic_retail_eslivetile_without_diagnostic_ui() {
+        let snap = sample_snap();
+        let xml = build_lan_submanifest_xml(&snap);
+        // Preserve integration contract (<id>LAN</id>) and uniform Retail Template6HD.xur 197x197 grid
+        assert!(xml.contains("<id>LAN</id>"));
+        assert!(xml.contains("epix://Template6HD.xur"));
+        assert!(!xml.contains("Template20HD.xur"));
+        assert!(xml.contains("<cmd>EcConnectToLive</cmd>"));
+        assert!(xml.contains("<cmd>EcNavBack</cmd>"));
+
+        // Zero procedural diagnostic <shallowimg> tiles or non-authentic blocker/debug copy
+        assert!(!xml.contains("<shallowimg>"));
+        assert!(!xml.contains("lan-live.png"));
+        assert!(!xml.contains("isolation-live.png"));
+        assert!(!xml.contains("social-live.png"));
+        assert!(!xml.contains("Isolamento Microsoft"));
+        assert!(!xml.contains("bloq."));
+        assert!(!xml.contains("PIN "));
+        assert!(!xml.contains("Isolation Audit"));
+
+        // Verified Retail 17559 common:// EsLiveTile icons
+        assert!(xml.contains("<param>common://ico_64x_privacy.png</param>"));
+        assert!(xml.contains("<param>common://ico_64x_network.png</param>"));
+        assert!(xml.contains("<param>common://ico_64x_globe.png</param>"));
+        assert!(xml.contains("<param>common://ico_64x_cancel.png</param>"));
+
+        // Authentic PT-BR Retail copy with zero Universal Live / UCH branding in visible tags
+        assert!(xml.contains("<description>Privacidade e Segurança Online</description>"));
+        assert!(xml.contains("Rede Local (2 consoles)"));
+        assert!(xml.contains("Status da Rede (2 amigos)"));
+        for visible in extract_tag_contents(&xml, "name")
+            .into_iter()
+            .chain(extract_tag_contents(&xml, "description"))
+        {
+            let lower = visible.to_ascii_lowercase();
+            assert!(!lower.contains("universal live"), "leaked branding: {visible}");
+            assert!(!lower.contains("uch"), "leaked UCH branding: {visible}");
+            assert!(!lower.contains("isolamento microsoft"), "leaked diagnostic: {visible}");
+        }
+
+        // Verify singular (1) and zero-peer / zero-friend fallback copy stays crisp and authentic
+        let mut single_snap = sample_snap();
+        single_snap.lan_peers_paired = 1;
+        single_snap.friends_online = 1;
+        let single_xml = build_lan_submanifest_xml(&single_snap);
+        assert!(single_xml.contains("<description>Rede Local (1 console)</description>"));
+        assert!(single_xml.contains("<description>Status da Rede (1 amigo)</description>"));
+
+        let mut empty_snap = sample_snap();
+        empty_snap.lan_peers_paired = 0;
+        empty_snap.friends_online = 0;
+        let empty_xml = build_lan_submanifest_xml(&empty_snap);
+        assert!(empty_xml.contains("<description>Rede Local Xbox Live</description>"));
+        assert!(empty_xml.contains("<description>Status da Rede</description>"));
+    }
+
+    #[test]
+    fn item_detail_overview_uses_real_metadata_without_hardcoded_rating_or_mixed_gameaddon_case() {
+        let snap = sample_snap();
+        let demo_item = EpixMarketplaceItem {
+            id: "item-demo-1".to_string(),
+            slug: "demo-test".to_string(),
+            title: "Demo Xbox 360 Test".to_string(),
+            subtitle: "Versão de demonstração".to_string(),
+            description: "Demonstração local".to_string(),
+            publisher: "Estúdio Local".to_string(),
+            category: "demos".to_string(),
+            content_type: "demo".to_string(),
+            title_id_hex: Some("4D5307E6".to_string()),
+            media_id_hex: None,
+            version: "1.0".to_string(),
+            file_size_bytes: 64 * 1024 * 1024,
+            compatibility_status: "verified".to_string(),
+            owned: false,
+            installed: false,
+            has_real_thumb: false,
+            cover_url_override: None,
+            is_local_library_game: false,
+        };
+        // Empty related_extras specifically exercises the empty-extras branch (previously ico_64x_gameAddOn.png)
+        let xml = build_marketplace_item_detail_manifest_xml(&demo_item, &[], &snap);
+        assert!(!xml.contains("Avaliação 5/5"));
+        assert!(!xml.contains("5/5"));
+        assert!(!xml.contains("ico_64x_gameAddOn.png"));
+        assert!(xml.contains("<param>common://ico_64x_gameaddon.png</param>"));
+        assert!(xml.contains("<name>Categoria</name>"));
+        assert!(xml.contains("<description>Demo Xbox 360</description>"));
+        assert!(xml.contains("<param>common://ico_96x_gamedemo.png</param>"));
+        for visible in extract_tag_contents(&xml, "name")
+            .into_iter()
+            .chain(extract_tag_contents(&xml, "description"))
+        {
+            let lower = visible.to_ascii_lowercase();
+            assert!(!lower.contains("universal live"), "leaked branding: {visible}");
+            assert!(!lower.contains("uch"), "leaked UCH branding: {visible}");
+        }
+    }
+
+    #[test]
+    fn all_emitted_common_icons_exist_in_verified_retail_17559_dashcomm_catalog() {
+        // Case-insensitive verified whitelist extracted from Retail 17559 dash.bin @0xD27680 (dashcomm)
+        const VERIFIED_RETAIL_17559_COMMON_ICONS_LOWER: &[&str] = &[
+            "ico_64x_accountmanagement.png",
+            "ico_64x_activityfeed.png",
+            "ico_64x_addfriends.png",
+            "ico_64x_apps.png",
+            "ico_64x_avatarmarketplace.png",
+            "ico_64x_cancel.png",
+            "ico_64x_changetheme.png",
+            "ico_64x_clock.png",
+            "ico_64x_console.png",
+            "ico_64x_controller.png",
+            "ico_64x_family.png",
+            "ico_64x_gameaddon.png",
+            "ico_64x_gamedemo.png",
+            "ico_64x_games.png",
+            "ico_64x_globe.png",
+            "ico_64x_gond.png",
+            "ico_64x_hd.png",
+            "ico_64x_installedgame.png",
+            "ico_64x_kinect_device.png",
+            "ico_64x_marketplace.png",
+            "ico_64x_movie.png",
+            "ico_64x_network.png",
+            "ico_64x_overlay_bookmark.png",
+            "ico_64x_pc_white.png",
+            "ico_64x_pic.png",
+            "ico_64x_popular.png",
+            "ico_64x_privacy.png",
+            "ico_64x_search.png",
+            "ico_64x_settingspreferences.png",
+            "ico_64x_songfile.png",
+            "ico_64x_studios.png",
+            "ico_64x_turnoff.png",
+            "ico_64x_tv.png",
+            "ico_64x_video.png",
+            "ico_96x_changetheme.png",
+            "ico_96x_controller.png",
+            "ico_96x_customizeavatar.png",
+            "ico_96x_gameaddon.png",
+            "ico_96x_gamedemo.png",
+            "ico_96x_gond.png",
+            "ico_96x_groove.png",
+            "ico_96x_installedgame.png",
+            "ico_96x_movie.png",
+            "ico_96x_opticalmedia.png",
+            "ico_96x_usb.png",
+        ];
+
+        for ct in [
+            "dlc",
+            "addon",
+            "expansion",
+            "map_pack",
+            "extra",
+            "demo",
+            "theme",
+            "avatar_item",
+            "title_update",
+            "game",
+            "other",
+        ] {
+            for large in [false, true] {
+                let uri = native_content_type_tile_icon(ct, large);
+                let fname = uri.strip_prefix("common://").expect("common:// prefix");
+                assert!(
+                    !fname.contains("gameAddOn"),
+                    "mixed-case gameAddOn emitted for {ct}/{large}: {uri}"
+                );
+                assert!(
+                    VERIFIED_RETAIL_17559_COMMON_ICONS_LOWER.contains(&fname.to_ascii_lowercase().as_str()),
+                    "unverified Retail 17559 common:// icon for {ct}/{large}: {uri}"
+                );
+            }
+        }
+
+        let snap = sample_snap();
+        let tu_item = EpixMarketplaceItem {
+            id: "item-tu-1".to_string(),
+            slug: "tu-1".to_string(),
+            title: "Title Update 1".to_string(),
+            subtitle: "TU".to_string(),
+            description: "Atualização".to_string(),
+            publisher: "Estúdio".to_string(),
+            category: "tu".to_string(),
+            content_type: "title_update".to_string(),
+            title_id_hex: Some("584111F7".to_string()),
+            media_id_hex: None,
+            version: "1.0".to_string(),
+            file_size_bytes: 1024 * 1024,
+            compatibility_status: "verified".to_string(),
+            owned: false,
+            installed: false,
+            has_real_thumb: false,
+            cover_url_override: None,
+            is_local_library_game: false,
+        };
+        let manifests = [
+            ("dashhome", build_dashhome_manifest_xml(&snap)),
+            ("marketplace", build_marketplace_submanifest_xml(&snap)),
+            (
+                "category-empty",
+                build_marketplace_category_manifest_xml("cat-tu", "Atualizações", &[], &snap),
+            ),
+            (
+                "category-populated",
+                build_marketplace_category_manifest_xml(
+                    "cat-tu",
+                    "Atualizações",
+                    std::slice::from_ref(&tu_item),
+                    &snap,
+                ),
+            ),
+            (
+                "item-detail-empty-extras",
+                build_marketplace_item_detail_manifest_xml(&tu_item, &[], &snap),
+            ),
+            ("lan", build_lan_submanifest_xml(&snap)),
+        ];
+        for (name, xml) in &manifests {
+            assert!(!xml.contains("ico_64x_gameAddOn.png"), "{name} emitted mixed-case gameAddOn");
+            assert!(!xml.contains("ico_64x_gameextensions.png"), "{name} emitted missing common:// gameextensions");
+            assert!(!xml.contains("ico_96x_marketplace.png"), "{name} emitted missing common:// 96x_marketplace");
+            for icon in extract_common_icon_filenames(xml) {
+                assert!(
+                    VERIFIED_RETAIL_17559_COMMON_ICONS_LOWER.contains(&icon.to_ascii_lowercase().as_str()),
+                    "manifest `{name}` emitted unverified Retail 17559 common:// icon: {icon}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3561,6 +3939,50 @@ mod tests {
         assert!(!xml.contains("TemplateOffline1HD.xur"));
         assert!(!xml.contains("xboxlive.com"));
         assert!(!xml.contains("microsoft.com"));
+    }
+
+    #[test]
+    fn dlc_without_cover_renders_native_deepasset_fallback_never_broken_shallowimg() {
+        let mut snap = sample_snap();
+        snap.featured_games = vec![
+            FeaturedXbox360Game {
+                title: "Minecraft: Xbox 360 Edition".to_string(),
+                title_id_hex: Some("584111F7".to_string()),
+                cover_ext: "jpg".to_string(),
+                cover_path: PathBuf::from("C:/covers/minecraft.jpg"),
+                cover_url_path: String::new(),
+                detail_epix_path: "epix/marketplace/game/0.xml".to_string(),
+                marketplace_item_id: None,
+                publisher: "Mojang".to_string(),
+                subtitle: "Sandbox".to_string(),
+                description: "Minecraft".to_string(),
+                content_type: "game".to_string(),
+                file_size_bytes: 0,
+            },
+            FeaturedXbox360Game {
+                title: "Pacote DLC Sem Capa".to_string(),
+                title_id_hex: Some("584111F7".to_string()),
+                cover_ext: "png".to_string(),
+                cover_path: PathBuf::new(),
+                cover_url_path: String::new(),
+                detail_epix_path: "epix/marketplace/item/dlc-nocover.xml".to_string(),
+                marketplace_item_id: Some("dlc-nocover".to_string()),
+                publisher: "Estúdio".to_string(),
+                subtitle: "DLC".to_string(),
+                description: "Expansão".to_string(),
+                content_type: "dlc".to_string(),
+                file_size_bytes: 512 * 1024,
+            },
+        ];
+        let xml = build_dashhome_manifest_xml(&snap);
+        // Slot 0 with real cover keeps <shallowimg>
+        assert!(xml.contains("covers/home-0.jpg"));
+        assert!(xml.contains("covers/games-0.jpg"));
+        // Slot 1 DLC without cover MUST use native Retail EsLiveTile + common://ico_64x_gameaddon.png
+        assert!(xml.contains("Pacote DLC Sem Capa"));
+        assert!(xml.contains("<param>common://ico_64x_gameaddon.png</param>"));
+        assert!(!xml.contains("covers/home-1."));
+        assert!(!xml.contains("covers/games-1."));
     }
 
     #[test]

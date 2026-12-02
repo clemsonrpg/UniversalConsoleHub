@@ -97,7 +97,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, 12);
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -108,7 +108,7 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
+        assert_eq!(tables.len(), 66, "expected 66 STRICT tables at v12");
         for t in [
             "xbox_live_auth_sessions",
             "xbox_live_avatar_profiles",
@@ -226,11 +226,22 @@ fn upgrades_v5_to_v6_with_42_strict_tables_and_runs_real_loopback_http_api_and_a
     assert_eq!(pl_st, 200);
     assert!(pl_body.contains(&p1.xuid));
 
+    let issued_netplay = services
+        .xbox_connected_service()
+        .issue_auth_token(&p1.id, "Netplay Session Test", Some(1))
+        .expect("issue bearer token for POST /sessions");
+    let netplay_auth = format!("Bearer {}", issued_netplay.bearer_token);
     let post_payload = format!(
         r#"{{"hostXuid":"{}","gameTitle":"Halo 3 LAN","maxPlayers":4}}"#,
         p1.xuid
     );
-    let (cs_st, _, cs_body) = http_request(port, "POST", "/sessions", &[], Some(&post_payload));
+    let (cs_st, _, cs_body) = http_request(
+        port,
+        "POST",
+        "/sessions",
+        &[("Authorization", &netplay_auth)],
+        Some(&post_payload),
+    );
     assert_eq!(cs_st, 201);
     assert!(cs_body.contains("Halo 3 LAN"));
 
@@ -718,13 +729,22 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         .xbox_connected_service()
         .local_api_port()
         .expect("local api port");
+    let bridge_issued = services
+        .xbox_connected_service()
+        .issue_auth_token(&prof.id, "Console Bridge Integration", Some(1))
+        .expect("issue bridge bearer token");
+    let bridge_auth = format!("Bearer {}", bridge_issued.bearer_token);
+    let bridge_headers = [
+        ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+        ("Authorization", bridge_auth.as_str()),
+    ];
 
-    // 2. GET /api/v1/console/bootstrap with X-UCH-Console-Bridge header
+    // 2. GET /api/v1/console/bootstrap with X-UCH-Console-Bridge + Bearer auth
     let (status, _, body) = http_request(
         port,
         "GET",
         &format!("/api/v1/console/bootstrap?xuid={}", prof.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         None,
     );
     assert_eq!(status, 200);
@@ -742,7 +762,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "POST",
         "/api/v1/console/presence",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         Some(&format!(
             r#"{{"xuid":"{}","presenceState":"in_game","activityText":"Dashboard Metro 17559"}}"#,
             prof.xuid
@@ -757,7 +777,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "POST",
         "/api/v1/console/messages/send",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         Some(&format!(
             r#"{{"senderXuid":"{}","recipientGamertag":"ConsoleHero360","subject":"Convite Guide","body":"Bora jogar Minecraft 360!"}}"#,
             prof.xuid
@@ -770,7 +790,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "GET",
         &format!("/api/v1/console/messages?xuid={}", prof.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         None,
     );
     assert_eq!(status, 200);
@@ -781,7 +801,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "GET",
         &format!("/api/v1/console/notifications?xuid={}", prof.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         None,
     );
     assert_eq!(status, 200);
@@ -792,7 +812,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "POST",
         "/api/v1/console/messages/read-all",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         Some(&format!(r#"{{"xuid":"{}"}}"#, prof.xuid)),
     );
     assert_eq!(status, 200);
@@ -802,7 +822,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "GET",
         &format!("/api/v1/console/marketplace?xuid={}", prof.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         None,
     );
     assert_eq!(status, 200);
@@ -813,7 +833,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "POST",
         "/api/v1/console/marketplace/download",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         Some(&format!(
             r#"{{"xuid":"{}","slug":"avatar-visor-nxe"}}"#,
             prof.xuid
@@ -830,7 +850,7 @@ fn console_bridge_http_endpoints_and_binary_detection() {
         port,
         "POST",
         "/api/v1/console/sessions/create",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &bridge_headers,
         Some(&format!(
             r#"{{"hostXuid":"{}","gameTitle":"Minecraft Xbox 360","maxPlayers":8}}"#,
             prof.xuid
@@ -901,6 +921,11 @@ fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integrati
         .issue_auth_token(&alice.id, "Xenia Guide HUD Bridge Test", Some(1))
         .expect("issue bearer token");
     let auth_header = format!("Bearer {}", issued.bearer_token);
+    let bob_issued = services
+        .xbox_connected_service()
+        .issue_auth_token(&bob.id, "Xenia Guide HUD Bridge Test Bob", Some(1))
+        .expect("issue bob bearer token");
+    let bob_auth_header = format!("Bearer {}", bob_issued.bearer_token);
     let port = services
         .xbox_connected_service()
         .local_api_port()
@@ -976,7 +1001,10 @@ fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integrati
         port,
         "GET",
         &format!("/api/v1/console/notifications?xuid={}", bob.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &bob_auth_header),
+        ],
         None,
     );
     assert_eq!(status, 200);
@@ -987,7 +1015,10 @@ fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integrati
         port,
         "POST",
         "/api/v1/console/friends/respond",
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &bob_auth_header),
+        ],
         Some(&format!(
             r#"{{"xuid":"{}","requestId":"{}","action":"accept"}}"#,
             bob.xuid, request_id
@@ -1048,7 +1079,10 @@ fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integrati
         port,
         "GET",
         &format!("/api/v1/console/messages?xuid={}", bob.xuid),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &bob_auth_header),
+        ],
         None,
     );
     assert_eq!(status, 200);
@@ -1100,7 +1134,10 @@ fn phase4_console_guide_auth_profile_friends_messages_and_achievements_integrati
             "/api/v1/console/friends/check?xuid={}&targetXuid={}",
             alice.xuid, bob.xuid
         ),
-        &[("X-UCH-Console-Bridge", "xenia-guide-hud")],
+        &[
+            ("X-UCH-Console-Bridge", "xenia-guide-hud"),
+            ("Authorization", &auth_header),
+        ],
         None,
     );
     assert_eq!(status, 200);

@@ -118,9 +118,25 @@ fn build_synthetic_stfs_package(
         buf[off..off + 2].copy_from_slice(&cu.to_be_bytes());
     }
     if with_png_thumb {
-        let fake_png = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDRSYNTHETIC_STFS_THUMB_OK";
-        buf[0x1712..0x1716].copy_from_slice(&(fake_png.len() as u32).to_be_bytes());
-        buf[0x171A..0x171A + fake_png.len()].copy_from_slice(fake_png);
+        // Valid 32x32 RGB PNG (IHDR 32x32 + tEXt Comment="SYNTHETIC_STFS_THUMB_OK" + zlib IDAT + IEND)
+        let valid_png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR len=13
+            0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, // 32x32
+            0x08, 0x02, 0x00, 0x00, 0x00, 0xfc, 0x18, 0xed, 0xa3, // 8-bit RGB + CRC
+            0x00, 0x00, 0x00, 0x1f, 0x74, 0x45, 0x58, 0x74, // tEXt len=31
+            0x43, 0x6f, 0x6d, 0x6d, 0x65, 0x6e, 0x74, 0x00, // "Comment\0"
+            0x53, 0x59, 0x4e, 0x54, 0x48, 0x45, 0x54, 0x49, 0x43, 0x5f, 0x53, 0x54, 0x46, 0x53,
+            0x5f, 0x54, 0x48, 0x55, 0x4d, 0x42, 0x5f, 0x4f, 0x4b, 0xe0, 0x1c, 0x67, 0xd8, // CRC
+            0x00, 0x00, 0x00, 0x29, 0x49, 0x44, 0x41, 0x54, // IDAT len=41
+            0x78, 0xda, 0xed, 0xcd, 0x31, 0x0d, 0x00, 0x00, 0x08, 0x03, 0xb0, 0x49, 0x98, 0x60,
+            0xc4, 0xa3, 0x82, 0x83, 0xa4, 0x49, 0xff, 0xa6, 0xd3, 0x53, 0x11, 0x08, 0x04, 0x02,
+            0x81, 0x40, 0x20, 0x10, 0x08, 0x04, 0x5f, 0x82, 0x05, 0xe9, 0xc9, 0x70, 0x1f, 0x54,
+            0x37, 0x16, 0xdf,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, // IEND
+        ];
+        buf[0x1712..0x1716].copy_from_slice(&(valid_png.len() as u32).to_be_bytes());
+        buf[0x171A..0x171A + valid_png.len()].copy_from_slice(valid_png);
     }
     // Fill payload data blocks past 0xA000 with deterministic non-zero bytes
     for (i, b) in buf[0xA000..].iter_mut().enumerate() {
@@ -190,7 +206,7 @@ fn upgrades_v9_to_v10_preserving_phase_b_achievements_and_enforcing_zero_price_s
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10, "schema must upgrade cleanly to v10");
+        assert_eq!(ver, 12, "schema must upgrade cleanly to v12");
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -201,7 +217,7 @@ fn upgrades_v9_to_v10_preserving_phase_b_achievements_and_enforcing_zero_price_s
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(tables.len(), 61, "expected 61 STRICT tables at v10");
+        assert_eq!(tables.len(), 66, "expected 66 STRICT tables at v12");
         assert!(tables.contains("xbox_live_marketplace_acquisitions"));
         assert!(tables.contains("xbox_live_installed_packages"));
 
@@ -332,6 +348,11 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
             .xbox_connected_service()
             .local_api_port()
             .expect("http server running");
+        let issued = services
+            .xbox_connected_service()
+            .issue_auth_token(&prof.id, "Phase C Integration", Some(1))
+            .expect("issue bearer token");
+        let auth_hdr = format!("Bearer {}", issued.bearer_token);
 
         // 1. Authentic Retail 17559 EPIX Root Marketplace XML (zero Microsoft URLs, zero bare '&')
         let (st_root, _, body_root) = http_call(
@@ -362,7 +383,7 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
         );
         assert_eq!(st_empty, 200);
         let xml_empty = String::from_utf8_lossy(&body_empty);
-        assert!(xml_empty.contains("Nenhum conteudo legal disponivel"));
+        assert!(xml_empty.contains("Nenhum conteúdo disponível"));
 
         // 3. Populated DLC category + real STFS Product Detail page + real embedded STFS PNG thumbnail
         let (st_cat, _, body_cat) = http_call(
@@ -424,7 +445,7 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
         let xml_det = String::from_utf8_lossy(&body_det);
         assert!(xml_det.contains("Pacote de Texturas Natural"));
         assert!(xml_det.contains("TID 584111F7"));
-        assert!(xml_det.contains("Gratis (0 MSP)"));
+        assert!(xml_det.contains("Grátis (0 MSP)"));
 
         // Verify X-UCH-Trigger-Blade header on active-downloads.xml
         let (st_ad, head_ad, _) = http_call(
@@ -447,7 +468,7 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
             port,
             "POST",
             "/api/v1/console/marketplace/acquire",
-            &[],
+            &[("Authorization", auth_hdr.as_str())],
             Some(&acq_payload),
         );
         assert_eq!(st_acq, 200);
@@ -483,7 +504,7 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
             port,
             "POST",
             "/api/v1/console/avatar/store/acquire",
-            &[],
+            &[("Authorization", auth_hdr.as_str())],
             Some(&av_acq_body),
         );
         assert_eq!(st_avacq, 200);
@@ -501,7 +522,7 @@ fn unified_catalog_epix_manifests_free_acquisition_avatar_sync_and_cold_restart_
             port,
             "GET",
             &format!("/api/v1/console/marketplace/history?xuid={}", prof.xuid),
-            &[],
+            &[("Authorization", auth_hdr.as_str())],
             None,
         );
         assert_eq!(st_hist, 200);

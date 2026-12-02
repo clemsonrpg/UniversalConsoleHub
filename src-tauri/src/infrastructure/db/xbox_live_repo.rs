@@ -481,16 +481,50 @@ impl XboxLiveRepository {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| DomainError::Database(e.to_string()))?;
 
-            let conflict: i64 = tx
+            let existing: Option<(String, String, i64)> = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM xbox_live_profiles WHERE lower(gamertag) = lower(?1) AND id != ?2",
-                    params![valid_gt, profile_id],
+                    "SELECT xuid, gamertag, is_primary FROM xbox_live_profiles WHERE id = ?1",
+                    params![profile_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            let Some((profile_xuid, old_gamertag, is_primary)) = existing else {
+                return Err(DomainError::NotFound(format!(
+                    "perfil Xbox Live '{profile_id}' não encontrado"
+                )));
+            };
+
+            let local_conflict: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM xbox_live_profiles
+                     WHERE lower(gamertag) = lower(?1)
+                       AND id != ?2
+                       AND upper(xuid) != upper(?3)",
+                    params![valid_gt, profile_id, profile_xuid],
                     |r| r.get(0),
                 )
                 .map_err(|e| DomainError::Database(e.to_string()))?;
-            if conflict > 0 {
+            if local_conflict > 0 {
                 return Err(DomainError::Conflict(format!(
-                    "Gamertag '{valid_gt}' já está em uso por outro perfil."
+                    "Gamertag '{valid_gt}' já está em uso por outro perfil local."
+                )));
+            }
+
+            let lan_conflict: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM xbox_lan_peers
+                     WHERE trust_status = 'paired'
+                       AND trim(active_gamertag) != ''
+                       AND lower(active_gamertag) = lower(?1)
+                       AND upper(active_profile_xuid) != upper(?2)",
+                    params![valid_gt, profile_xuid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            if lan_conflict > 0 {
+                return Err(DomainError::Conflict(format!(
+                    "Gamertag '{valid_gt}' já está em uso por um jogador LAN pareado."
                 )));
             }
 
@@ -521,6 +555,38 @@ impl XboxLiveRepository {
                 return Err(DomainError::NotFound(format!(
                     "perfil Xbox Live '{profile_id}' não encontrado"
                 )));
+            }
+
+            // Propagate Gamertag rename atomically across active Party memberships,
+            // cached Friends display rows, and primary LAN identity.
+            if old_gamertag != valid_gt {
+                let _ = tx.execute(
+                    "UPDATE xbox_live_party_members
+                     SET member_gamertag = ?1
+                     WHERE upper(member_xuid) = upper(?2)
+                       AND party_id IN (SELECT id FROM xbox_live_parties WHERE status != 'closed')",
+                    params![valid_gt, profile_xuid],
+                );
+                let _ = tx.execute(
+                    "UPDATE xbox_live_parties
+                     SET leader_gamertag = ?1, updated_at = ?2
+                     WHERE upper(leader_xuid) = upper(?3) AND status != 'closed'",
+                    params![valid_gt, now, profile_xuid],
+                );
+                let _ = tx.execute(
+                    "UPDATE xbox_live_friends
+                     SET friend_gamertag = ?1
+                     WHERE upper(friend_xuid) = upper(?2) OR friend_profile_id = ?3",
+                    params![valid_gt, profile_xuid, profile_id],
+                );
+                if is_primary != 0 {
+                    let _ = tx.execute(
+                        "UPDATE xbox_lan_identity
+                         SET display_name = ?1, updated_at = ?2
+                         WHERE id = 1",
+                        params![valid_gt, now],
+                    );
+                }
             }
             tx.commit()
                 .map_err(|e| DomainError::Database(e.to_string()))?;

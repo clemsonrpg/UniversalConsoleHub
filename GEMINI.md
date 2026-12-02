@@ -57,3 +57,14 @@ Before designing, implementing, reviewing, or debugging any subsystem, read and 
 - **Least-Privilege Capabilities**: Keep `src-tauri/capabilities/*.json` strictly scoped to required permissions.
 - **Graceful Handoff**: Pause hub gamepad navigation and release exclusive handles before launching an emulator; drain input briefly and restore focus cleanly on exit.
 - **Data Integrity**: Enable SQLite `WAL` mode, `foreign_keys = ON`, `busy_timeout`, and `STRICT` tables; use `VACUUM INTO` or SQLite's Online Backup API for backups.
+
+## 5. Specialist Subagent Orchestration & Shared Memory Protocol
+
+The primary agent operates as **Agent Coordinator**, backed by 8 persistent specialist subagents in `.agents/plugins/uch-specialist-team/` (`uch-xbox-dashboard`, `uch-universal-live-backend`, `uch-xenia-lowlevel`, `uch-avatar-profile-social`, `uch-marketplace-content`, `uch-testing-qa`, `uch-performance-build`, `uch-research-authenticity`).
+
+- **Consult Shared Memory First**: Before investigating code, binaries, or logs, read the relevant sections of `docs/agents/KNOWN_FINDINGS.md`, `docs/agents/KNOWN_ISSUES.md`, `docs/agents/FILE_OWNERSHIP.md`, and `docs/agents/BUILD_AND_TEST_POLICY.md`. Never repeat verified investigations.
+- **Delegate & Parallelize Safely (Categories A / B / C)**:
+  - **Category A (Parallelizable)**: Independent research, audits, disjoint file edits, or separate test suites — dispatch multiple specialists concurrently in one turn (`invoke_subagent` or `run_workflow`).
+  - **Category B (Dependent)**: Pipeline stages (e.g., backend contract → Xenia C++ hook → batched build → live QA capture).
+  - **Category C (Conflicting)**: Shared monoliths (`uch_live_bridge.cc`, `xbox_live_http_server.rs`, `universal_live_epix.rs`, `src/App.tsx`) or shared build targets — enforce a single owner per file (`docs/agents/FILE_OWNERSHIP.md`) or isolate via `Workspace: "share"` / `"branch"`.
+- **Batched, Lock-Protected Builds & Proportional Tests**: Batch related edits before compiling; invoke `scripts/uch_build.ps1` (enforces `.uch_build.lock`) to prevent concurrent builds; run targeted unit tests before broader suites; record confirmed facts in `docs/agents/KNOWN_FINDINGS.md` and real measured metrics via `scripts/uch_metrics.py` into `docs/agents/WORKFLOW_METRICS.md`.

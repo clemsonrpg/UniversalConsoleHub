@@ -6,6 +6,8 @@ pub mod security;
 pub mod universal_live_avatar;
 pub mod universal_live_avatar_store;
 pub mod universal_live_epix;
+pub mod universal_live_network_diag;
+pub mod universal_live_udp_relay;
 pub mod window_manager;
 pub mod windows_gamepad;
 pub mod xbox_lan_network;

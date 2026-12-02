@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Archive,
   Award,
@@ -25,7 +25,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { pickFile } from '../api/dialogClient';
-import { resolveCoverAssetUrl } from '../api/tauriClient';
+import { HubApiClient, resolveCoverAssetUrl, resolveHubTransport } from '../api/tauriClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DEFAULT_XBOX_AVATAR, XboxAvatarRenderer } from '../components/XboxAvatarRenderer';
 import {
@@ -41,16 +41,23 @@ import type {
   AddXboxFriendRequest,
   CreateXboxProfileRequest,
   CreateXboxSessionRequest,
+  FieldTestReport,
   IssuedXboxAuthTokenDto,
+  LanInstallationIdentity,
+  LanPeerRecord,
+  NetworkDiagnosticReport,
+  PairXboxLanPeerRequest,
   RecordManualXboxAchievementRequest,
   RegisterMarketplaceItemRequest,
   SaveXboxAvatarRequest,
   SaveXboxPrivacyRequest,
   SendXboxMessageRequest,
+  UniversalLiveNetworkConfig,
   UpdateXboxProfileRequest,
   XboxAchievementComparisonDto,
   XboxConnectedEcosystemDto,
   XboxGamerZone,
+  XboxLanNetworkOverviewDto,
   XboxLiveOverviewDto,
   XboxLiveProfileBackupReport,
   XboxLiveSyncReport,
@@ -146,6 +153,15 @@ export interface UniversalXboxLivePageProps {
   onResumeMarketplaceDownload?: (downloadId: string) => Promise<void>;
   onCancelMarketplaceDownload?: (downloadId: string) => Promise<void>;
   onInstallMarketplaceDownload?: (downloadId: string) => Promise<void>;
+  onLoadLanOverview?: (profileId?: string | null) => Promise<XboxLanNetworkOverviewDto>;
+  onRotateLanPairingCode?: () => Promise<LanInstallationIdentity>;
+  onPairLanPeer?: (request: PairXboxLanPeerRequest) => Promise<LanPeerRecord>;
+  onRevokeLanPeer?: (peerInstallationId: string) => Promise<LanPeerRecord>;
+  onReconcileLanPeers?: () => Promise<number>;
+  onLoadNetworkConfig?: () => Promise<UniversalLiveNetworkConfig>;
+  onSaveNetworkConfig?: (config: UniversalLiveNetworkConfig) => Promise<UniversalLiveNetworkConfig>;
+  onRunNetworkDiagnostics?: () => Promise<NetworkDiagnosticReport>;
+  onRunNetworkFieldTest?: () => Promise<FieldTestReport>;
 }
 
 const SUBSCRIPTION_LABELS: Record<XboxSubscriptionState, string> = {
@@ -251,6 +267,54 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
   const [sessMode, setSessMode] = useState<XboxSessionMode>('local_party');
   const [sessMaxPlayers, setSessMaxPlayers] = useState('4');
   const [sessNotes, setSessNotes] = useState('');
+
+  // Cross-PC LAN, Internet Relay & Diagnostics state (loaded lazily on 'network' tab)
+  const [lanOverview, setLanOverview] = useState<XboxLanNetworkOverviewDto | null>(null);
+  const [networkConfig, setNetworkConfig] = useState<UniversalLiveNetworkConfig | null>(null);
+  const [networkDiagnostics, setNetworkDiagnostics] = useState<NetworkDiagnosticReport | null>(null);
+  const [fieldTestReport, setFieldTestReport] = useState<FieldTestReport | null>(null);
+
+  const directHubClient = useMemo(() => {
+    try {
+      return new HubApiClient(resolveHubTransport());
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'network') return;
+    let cancelled = false;
+    const loadLanAndConfig = async () => {
+      try {
+        const lanPromise = props.onLoadLanOverview
+          ? props.onLoadLanOverview(activeProfile?.id ?? null)
+          : directHubClient?.getXboxLanOverview(activeProfile?.id ?? null);
+        const cfgPromise = props.onLoadNetworkConfig
+          ? props.onLoadNetworkConfig()
+          : directHubClient?.getUniversalLiveNetworkConfig();
+        const [lanRes, cfgRes] = await Promise.all([lanPromise, cfgPromise]);
+        if (cancelled) return;
+        if (lanRes) setLanOverview(lanRes);
+        if (cfgRes) setNetworkConfig(cfgRes);
+      } catch {
+        // Non-fatal: keep existing 4-layer network panel usable even if LAN subsystem is unavailable
+      }
+    };
+    void loadLanAndConfig();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, activeProfile?.id, directHubClient, props.onLoadLanOverview, props.onLoadNetworkConfig]);
+
+  const refreshLanState = async () => {
+    const lanRes = props.onLoadLanOverview
+      ? await props.onLoadLanOverview(activeProfile?.id ?? null)
+      : directHubClient
+        ? await directHubClient.getXboxLanOverview(activeProfile?.id ?? null)
+        : null;
+    if (lanRes) setLanOverview(lanRes);
+  };
 
   const runAction = async (fn: () => Promise<string | void>) => {
     setBusy(true);
@@ -697,6 +761,10 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
           network={connected?.network ?? null}
           authSessions={connected?.authSessions ?? []}
           privacy={connected?.privacy ?? null}
+          lanOverview={lanOverview}
+          networkConfig={networkConfig}
+          networkDiagnostics={networkDiagnostics}
+          fieldTestReport={fieldTestReport}
           busy={busy}
           onProbeNetwork={async () => {
             if (!props.onProbeNetwork) return;
@@ -728,6 +796,100 @@ export function UniversalXboxLivePage(props: UniversalXboxLivePageProps) {
             await runAction(async () => {
               await props.onSavePrivacy!(req);
               return 'Preferências de privacidade e rede do perfil salvas.';
+            });
+          }}
+          onRotateLanPairingCode={async () => {
+            await runAction(async () => {
+              const rotated = props.onRotateLanPairingCode
+                ? await props.onRotateLanPairingCode()
+                : directHubClient
+                  ? await directHubClient.rotateXboxLanPairingCode()
+                  : null;
+              if (rotated) {
+                setLanOverview((prev) => (prev ? { ...prev, identity: rotated } : prev));
+              }
+              await refreshLanState();
+              return 'Novo PIN de pareamento de 6 dígitos gerado (mantido oculto até você clicar em Mostrar PIN).';
+            });
+          }}
+          onPairLanPeer={async (req) => {
+            await runAction(async () => {
+              const paired = props.onPairLanPeer
+                ? await props.onPairLanPeer(req)
+                : directHubClient
+                  ? await directHubClient.pairXboxLanPeer(req)
+                  : null;
+              await refreshLanState();
+              return paired
+                ? `Computador '${paired.displayName}' pareado com sucesso (autenticação HMAC mútua ativa).`
+                : 'Pareamento solicitado.';
+            });
+          }}
+          onRevokeLanPeer={async (peerInstallationId) => {
+            await runAction(async () => {
+              const revoked = props.onRevokeLanPeer
+                ? await props.onRevokeLanPeer(peerInstallationId)
+                : directHubClient
+                  ? await directHubClient.revokeXboxLanPeer(peerInstallationId)
+                  : null;
+              await refreshLanState();
+              return revoked
+                ? `Acesso do computador '${revoked.displayName}' revogado com sucesso.`
+                : 'Peer revogado.';
+            });
+          }}
+          onReconcileLanPeers={async () => {
+            await runAction(async () => {
+              const count = props.onReconcileLanPeers
+                ? await props.onReconcileLanPeers()
+                : directHubClient
+                  ? await directHubClient.reconcileXboxLanPeers()
+                  : 0;
+              await refreshLanState();
+              return `Sincronização de peers concluída (${count} peer(s) reconciliado(s)).`;
+            });
+          }}
+          onSaveNetworkConfig={async (cfg) => {
+            await runAction(async () => {
+              const saved = props.onSaveNetworkConfig
+                ? await props.onSaveNetworkConfig(cfg)
+                : directHubClient
+                  ? await directHubClient.updateUniversalLiveNetworkConfig(cfg)
+                  : cfg;
+              setNetworkConfig(saved);
+              return `Configuração de rede multiplayer salva (modo: ${saved.connectivityMode}).`;
+            });
+          }}
+          onRunNetworkDiagnostics={async () => {
+            await runAction(async () => {
+              const report = props.onRunNetworkDiagnostics
+                ? await props.onRunNetworkDiagnostics()
+                : directHubClient
+                  ? await directHubClient.runUniversalLiveNetworkDiagnostics()
+                  : null;
+              if (report) {
+                setNetworkDiagnostics(report);
+                setFieldTestReport(null);
+              }
+              return report
+                ? `Diagnóstico de rede concluído (escopo: ${report.scope}, NAT: ${report.relayProbe.natClassification}).`
+                : 'Diagnóstico indisponível.';
+            });
+          }}
+          onRunNetworkFieldTest={async () => {
+            await runAction(async () => {
+              const report = props.onRunNetworkFieldTest
+                ? await props.onRunNetworkFieldTest()
+                : directHubClient
+                  ? await directHubClient.runUniversalLiveNetworkFieldTest()
+                  : null;
+              if (report) {
+                setFieldTestReport(report);
+                setNetworkDiagnostics(report.diagnostics);
+              }
+              return report
+                ? `Field Test concluído — veredito: ${report.overallVerdict} (escopo: ${report.scope}).`
+                : 'Field Test indisponível.';
             });
           }}
         />

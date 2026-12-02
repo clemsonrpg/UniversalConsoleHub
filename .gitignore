@@ -23,11 +23,15 @@ src-tauri/gen/
 # Logs & temporary files
 logs/
 *.log
+.uch_build.lock
+*.raw
 .DS_Store
 Thumbs.db
 
 # STRICT LEGAL EXCLUSIONS — Never commit local emulator installs, proprietary firmware, BIOS, NAND, keys, or ROMs/ISOs
 emulators/
+*.exe
+*.dll
 *.pup
 *.PUP
 *.iso
@@ -47,6 +51,16 @@ emulators/
 *.RVZ
 *.xex
 *.XEX
+*.gpd
+*.GPD
+*.xur
+*.XUR
+*.xzp
+*.XZP
+*.key
+*.KEY
+*.nand
+*.NAND
 *.pkg
 *.PKG
 *.sfo

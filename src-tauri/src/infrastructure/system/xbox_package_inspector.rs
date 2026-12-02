@@ -230,6 +230,66 @@ pub fn resolve_hdd_subdir_for_target(
     }
 }
 
+/// Validates that `bytes` is a real, decodable PNG image (`>= 32x32`, `<= 2048x2048`)
+/// with valid `IHDR`, `IDAT`, and `IEND` chunks so stub/corrupt STFS thumbnails are
+/// never forwarded as `<shallowimg>` to Retail `dash.xex`.
+pub fn is_valid_decodable_png(bytes: &[u8]) -> bool {
+    // Minimum valid PNG: 8 (sig) + 25 (IHDR) + 12 (IDAT) + 12 (IEND) = 57 bytes
+    if bytes.len() < 57 || !bytes.starts_with(PNG_MAGIC) {
+        return false;
+    }
+    // First chunk must be IHDR with length 13
+    if bytes.get(8..16) != Some(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']) {
+        return false;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if !(32..=2048).contains(&width) || !(32..=2048).contains(&height) {
+        return false;
+    }
+    // Walk PNG chunks safely to confirm IDAT & IEND are structurally present
+    let mut pos = 8usize;
+    let mut has_idat = false;
+    let mut has_iend = false;
+    while pos + 12 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let Some(next_pos) = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len))
+        else {
+            return false;
+        };
+        if next_pos > bytes.len() {
+            return false;
+        }
+        if chunk_type == b"IDAT" && chunk_len > 0 {
+            has_idat = true;
+        } else if chunk_type == b"IEND" && chunk_len == 0 {
+            has_iend = true;
+            break;
+        }
+        pos = next_pos;
+    }
+    has_idat && has_iend
+}
+
+/// Validates that `bytes` is a decodable PNG or JPEG cover image suitable for Retail EPIX slots.
+pub fn is_valid_decodable_image(bytes: &[u8]) -> bool {
+    if is_valid_decodable_png(bytes) {
+        return true;
+    }
+    // JPEG: SOI (FF D8 FF), reasonable minimum payload, and EOI (FF D9)
+    bytes.len() >= 256
+        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && bytes.windows(2).any(|w| w == [0xFF, 0xD9])
+}
+
 /// Parses an Xbox 360 STFS/SVOD (`CON `, `LIVE`, `PIRS`) container header safely in read-only mode.
 pub fn parse_xbox_package_bytes(
     bytes: &[u8],
@@ -293,13 +353,14 @@ pub fn parse_xbox_package_bytes(
     let publisher = read_utf16be_str(bytes, 0x1611, 128);
     let title_name = read_utf16be_str(bytes, 0x1691, 128);
 
-    // Embedded thumbnails
+    // Embedded thumbnails (strictly validated as decodable >= 32x32 PNGs so stub/corrupt
+    // headers never surface as broken blank tiles in Retail Dashboard 17559)
     let thumbnail_png = read_u32_be(bytes, 0x1712)
         .and_then(|sz| usize::try_from(sz).ok())
         .filter(|&sz| sz >= PNG_MAGIC.len() && sz <= MAX_THUMB_BYTES)
         .and_then(|sz| {
             let slice = bytes.get(0x171A..0x171Ausize.checked_add(sz)?)?;
-            slice.starts_with(PNG_MAGIC).then(|| slice.to_vec())
+            is_valid_decodable_png(slice).then(|| slice.to_vec())
         });
 
     let title_thumb_off = if metadata_version >= 2 {
@@ -312,7 +373,7 @@ pub fn parse_xbox_package_bytes(
         .filter(|&sz| sz >= PNG_MAGIC.len() && sz <= MAX_THUMB_BYTES)
         .and_then(|sz| {
             let slice = bytes.get(title_thumb_off..title_thumb_off.checked_add(sz)?)?;
-            slice.starts_with(PNG_MAGIC).then(|| slice.to_vec())
+            is_valid_decodable_png(slice).then(|| slice.to_vec())
         });
 
     let (marketplace_content_type, category_pt, install_target_kind, expected_hdd_subdir) =
@@ -558,11 +619,49 @@ mod tests {
             buf[off..off + 2].copy_from_slice(&cu.to_be_bytes());
         }
         if with_thumb {
-            let fake_png = b"\x89PNG\r\n\x1A\nFAKE_STFS_THUMB";
-            buf[0x1712..0x1716].copy_from_slice(&(fake_png.len() as u32).to_be_bytes());
-            buf[0x171A..0x171A + fake_png.len()].copy_from_slice(fake_png);
+            // Build a structurally valid 64x64 PNG chunk sequence (IHDR + IDAT + IEND)
+            let mut valid_png = Vec::new();
+            valid_png.extend_from_slice(PNG_MAGIC);
+            // IHDR: length 13, 64x64 RGBA
+            valid_png.extend_from_slice(&13u32.to_be_bytes());
+            valid_png.extend_from_slice(b"IHDR");
+            valid_png.extend_from_slice(&64u32.to_be_bytes());
+            valid_png.extend_from_slice(&64u32.to_be_bytes());
+            valid_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            valid_png.extend_from_slice(&0u32.to_be_bytes()); // CRC placeholder
+            // IDAT: 4 bytes payload
+            valid_png.extend_from_slice(&4u32.to_be_bytes());
+            valid_png.extend_from_slice(b"IDAT");
+            valid_png.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00]);
+            valid_png.extend_from_slice(&0u32.to_be_bytes());
+            // IEND
+            valid_png.extend_from_slice(&0u32.to_be_bytes());
+            valid_png.extend_from_slice(b"IEND");
+            valid_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+            buf[0x1712..0x1716].copy_from_slice(&(valid_png.len() as u32).to_be_bytes());
+            buf[0x171A..0x171A + valid_png.len()].copy_from_slice(&valid_png);
         }
         buf
+    }
+
+    #[test]
+    fn rejects_stub_or_tiny_stfs_thumbnail_pngs() {
+        let mut raw = build_synthetic_stfs_header(
+            b"LIVE",
+            XCONTENT_DLC,
+            0x5841_11F7,
+            0x1234_5678,
+            "Pacote DLC Sem Capa Real",
+            "Estúdio Legal",
+            false,
+        );
+        let stub_png = b"\x89PNG\r\n\x1A\nFAKE_STFS_THUMB";
+        raw[0x1712..0x1716].copy_from_slice(&(stub_png.len() as u32).to_be_bytes());
+        raw[0x171A..0x171A + stub_png.len()].copy_from_slice(stub_png);
+        let parsed = parse_xbox_package_bytes(&raw, "584111F7_DLC_STUB", raw.len() as u64)
+            .expect("header still valid without thumbnail");
+        assert!(!parsed.has_thumbnail_png);
+        assert!(parsed.thumbnail_png.is_none());
     }
 
     #[test]

@@ -5,14 +5,18 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::player::now_utc_rfc3339;
 use crate::domain::xbox_lan::{
-    derive_system_link_identity, sha256_bytes_hex, LanInstallationIdentity, LanPeerAuthMaterial,
-    LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord, LanSessionInviteRecord,
-    LanSessionParticipant, LanSessionRecord, LanTrustStatus, SystemLinkPeerEndpoint,
-    DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_HTTP_PORT, DEFAULT_SYSTEM_LINK_PORT,
+    constant_time_eq, derive_system_link_identity, sha256_bytes_hex, LanInstallationIdentity,
+    LanPeerAuthMaterial, LanPeerRecord, LanRemoteFriendRequestRecord, LanRemoteMessageRecord,
+    LanSessionInviteRecord, LanSessionParticipant, LanSessionRecord, LanTrustStatus,
+    SystemLinkPeerEndpoint, DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_HTTP_PORT,
+    DEFAULT_SYSTEM_LINK_PORT,
 };
 use crate::domain::xbox_live::{validate_xbox_title_id, validate_xbox_xuid, XboxPresenceState};
 
 use super::manager::DatabaseManager;
+
+/// Default TTL for 6-digit LAN/Internet pairing PINs (10 minutes).
+pub const DEFAULT_PAIRING_PIN_TTL_MINS: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeerInput {
@@ -126,8 +130,18 @@ impl XboxLanRepository {
     }
 
     fn generate_six_digit_code() -> String {
-        let raw = Uuid::new_v4().as_u128();
-        format!("{:06}", (raw % 1_000_000) as u32)
+        // Unbiased 20-bit rejection sampling over OS CSPRNG bytes (UUID v4 bytes 0..3 carry
+        // 24 pure random bits, avoiding the fixed RFC 4122 version/variant bits in bytes 6 & 8).
+        loop {
+            let b = *Uuid::new_v4().as_bytes();
+            let sample = ((u32::from(b[0]) << 12)
+                | (u32::from(b[1]) << 4)
+                | (u32::from(b[2]) >> 4))
+                & 0x000F_FFFF;
+            if sample < 1_000_000 {
+                return format!("{sample:06}");
+            }
+        }
     }
 
     fn default_host_display_name() -> String {
@@ -219,9 +233,10 @@ impl XboxLanRepository {
                 let now = now_utc_rfc3339();
                 if id.pairing_code_expires_at <= now {
                     id.pairing_code = Self::generate_six_digit_code();
-                    id.pairing_code_expires_at = (Utc::now() + ChronoDuration::hours(12))
-                        .format("%Y-%m-%dT%H:%M:%SZ")
-                        .to_string();
+                    id.pairing_code_expires_at =
+                        (Utc::now() + ChronoDuration::minutes(DEFAULT_PAIRING_PIN_TTL_MINS))
+                            .format("%Y-%m-%dT%H:%M:%SZ")
+                            .to_string();
                     changed = true;
                 }
                 if changed {
@@ -260,9 +275,10 @@ impl XboxLanRepository {
             let discovery_port = env_disc_port.unwrap_or(DEFAULT_LAN_DISCOVERY_PORT);
             let system_link_port = env_sl_port.unwrap_or(DEFAULT_SYSTEM_LINK_PORT);
             let pairing_code = Self::generate_six_digit_code();
-            let pairing_code_expires_at = (Utc::now() + ChronoDuration::hours(12))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
+            let pairing_code_expires_at =
+                (Utc::now() + ChronoDuration::minutes(DEFAULT_PAIRING_PIN_TTL_MINS))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
 
             conn.execute(
                 "INSERT INTO xbox_lan_identity (
@@ -346,7 +362,7 @@ impl XboxLanRepository {
     pub fn rotate_pairing_code(&self) -> Result<LanInstallationIdentity, DomainError> {
         let _ = self.get_or_init_identity()?;
         let new_code = Self::generate_six_digit_code();
-        let expires = (Utc::now() + ChronoDuration::hours(12))
+        let expires = (Utc::now() + ChronoDuration::minutes(DEFAULT_PAIRING_PIN_TTL_MINS))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
         let now = now_utc_rfc3339();
@@ -363,7 +379,203 @@ impl XboxLanRepository {
         self.get_or_init_identity()
     }
 
+    fn sync_paired_peer_projections(
+        conn: &rusqlite::Connection,
+        input: &DiscoveredPeerInput,
+        presence: &str,
+        clean_title: Option<&str>,
+        now: &str,
+    ) {
+        if input.active_profile_xuid.is_empty() {
+            return;
+        }
+        let act = if !input.current_game_title.is_empty() && presence == "playing" {
+            format!("Jogando {}", input.current_game_title)
+        } else if !input.current_game_title.is_empty() {
+            input.current_game_title.clone()
+        } else {
+            format!("LAN ({})", input.display_name)
+        };
+        let _ = conn.execute(
+            "UPDATE xbox_live_friends
+             SET friend_gamertag = ?2, gamerscore = ?3, presence_state = ?4,
+                 current_activity = ?5
+             WHERE friend_xuid = ?1 AND friend_profile_id IS NULL",
+            params![
+                input.active_profile_xuid,
+                input.active_gamertag,
+                input.active_gamerscore.max(0),
+                presence,
+                act,
+            ],
+        );
+        if !input.active_gamertag.trim().is_empty() {
+            let _ = conn.execute(
+                "UPDATE xbox_live_party_members
+                 SET member_gamertag = ?2,
+                     presence_state = ?3,
+                     presence_activity_text = ?4,
+                     current_title_id_hex = COALESCE(?5, current_title_id_hex),
+                     last_heartbeat_at = ?6,
+                     connection_state = 'connected'
+                 WHERE upper(member_xuid) = upper(?1)
+                   AND party_id IN (SELECT id FROM xbox_live_parties WHERE status != 'closed')",
+                params![
+                    input.active_profile_xuid,
+                    input.active_gamertag,
+                    presence,
+                    act,
+                    clean_title,
+                    now,
+                ],
+            );
+            let _ = conn.execute(
+                "UPDATE xbox_live_parties
+                 SET leader_gamertag = ?2, updated_at = ?3
+                 WHERE upper(leader_xuid) = upper(?1) AND status != 'closed'",
+                params![input.active_profile_xuid, input.active_gamertag, now],
+            );
+        }
+    }
+
+    /// Upserts a peer from unauthenticated discovery (e.g., UDP LAN beacon).
+    ///
+    /// Security invariant (C3): When a peer is already `paired`, NEVER overwrite its
+    /// `identity_fingerprint`, `last_ip`, or `lan_http_port` from an unauthenticated source.
+    /// Non-trust presence/liveness metadata is refreshed ONLY if `identity_fingerprint` matches
+    /// in constant time; otherwise the paired peer record is left completely untouched.
     pub fn upsert_discovered_peer(
+        &self,
+        input: DiscoveredPeerInput,
+    ) -> Result<LanPeerRecord, DomainError> {
+        let clean_title = input
+            .current_title_id_hex
+            .as_deref()
+            .and_then(|s| validate_xbox_title_id(s).ok());
+        let presence = XboxPresenceState::parse(&input.presence_state)
+            .unwrap_or(XboxPresenceState::Online)
+            .as_str()
+            .to_string();
+        let now = now_utc_rfc3339();
+
+        self.db.with_connection(|conn| {
+            let exists: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT trust_status, identity_fingerprint
+                     FROM xbox_lan_peers WHERE installation_id = ?1",
+                    params![input.installation_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+
+            if let Some((trust, stored_fp)) = exists {
+                if trust == "paired" {
+                    // Protect paired peers from UDP beacon hijack: never overwrite
+                    // identity_fingerprint, last_ip, or lan_http_port!
+                    if !stored_fp.is_empty()
+                        && !constant_time_eq(&stored_fp, &input.identity_fingerprint)
+                    {
+                        return Ok(());
+                    }
+                    conn.execute(
+                        "UPDATE xbox_lan_peers
+                         SET display_name = ?2, system_link_port = ?3,
+                             active_profile_xuid = ?4, active_gamertag = ?5,
+                             active_gamerscore = ?6, presence_state = ?7,
+                             current_title_id_hex = ?8, current_game_title = ?9,
+                             is_online = 1, last_seen_at = ?10, updated_at = ?10
+                         WHERE installation_id = ?1 AND trust_status = 'paired'",
+                        params![
+                            input.installation_id,
+                            input.display_name,
+                            input.system_link_port as i64,
+                            input.active_profile_xuid,
+                            input.active_gamertag,
+                            input.active_gamerscore.max(0),
+                            presence,
+                            clean_title,
+                            input.current_game_title,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| DomainError::Database(e.to_string()))?;
+
+                    Self::sync_paired_peer_projections(
+                        conn,
+                        &input,
+                        &presence,
+                        clean_title.as_deref(),
+                        &now,
+                    );
+                } else {
+                    conn.execute(
+                        "UPDATE xbox_lan_peers
+                         SET display_name = ?2, identity_fingerprint = ?3, last_ip = ?4,
+                             lan_http_port = ?5, system_link_port = ?6,
+                             active_profile_xuid = ?7, active_gamertag = ?8,
+                             active_gamerscore = ?9, presence_state = ?10,
+                             current_title_id_hex = ?11, current_game_title = ?12,
+                             is_online = 1, last_seen_at = ?13, updated_at = ?13
+                         WHERE installation_id = ?1",
+                        params![
+                            input.installation_id,
+                            input.display_name,
+                            input.identity_fingerprint,
+                            input.last_ip,
+                            input.lan_http_port as i64,
+                            input.system_link_port as i64,
+                            input.active_profile_xuid,
+                            input.active_gamertag,
+                            input.active_gamerscore.max(0),
+                            presence,
+                            clean_title,
+                            input.current_game_title,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| DomainError::Database(e.to_string()))?;
+                }
+            } else {
+                conn.execute(
+                    "INSERT INTO xbox_lan_peers (
+                        installation_id, display_name, identity_fingerprint, last_ip,
+                        lan_http_port, system_link_port, active_profile_xuid, active_gamertag,
+                        active_gamerscore, presence_state, current_title_id_hex, current_game_title,
+                        trust_status, is_online, last_seen_at, created_at, updated_at
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                        'discovered', 1, ?13, ?13, ?13
+                     )",
+                    params![
+                        input.installation_id,
+                        input.display_name,
+                        input.identity_fingerprint,
+                        input.last_ip,
+                        input.lan_http_port as i64,
+                        input.system_link_port as i64,
+                        input.active_profile_xuid,
+                        input.active_gamertag,
+                        input.active_gamerscore.max(0),
+                        presence,
+                        clean_title,
+                        input.current_game_title,
+                        now,
+                    ],
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+
+        self.get_peer(&input.installation_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("lan peer {}", input.installation_id)))
+    }
+
+    /// Upserts a peer strictly from a cryptographically verified source (PIN-verified pairing
+    /// handshake or 4-factor HMAC-SHA256 authenticated LAN sync). Allowed to update routing
+    /// endpoints (`last_ip`, `lan_http_port`) and `identity_fingerprint` for paired peers.
+    pub fn upsert_authenticated_peer(
         &self,
         input: DiscoveredPeerInput,
     ) -> Result<LanPeerRecord, DomainError> {
@@ -415,27 +627,13 @@ impl XboxLanRepository {
                 )
                 .map_err(|e| DomainError::Database(e.to_string()))?;
 
-                // Keep projected remote friend rows synchronized when peer is already paired
-                if trust == "paired" && !input.active_profile_xuid.is_empty() {
-                    let act = if !input.current_game_title.is_empty() && presence == "playing" {
-                        format!("Jogando {}", input.current_game_title)
-                    } else if !input.current_game_title.is_empty() {
-                        input.current_game_title.clone()
-                    } else {
-                        format!("LAN ({})", input.display_name)
-                    };
-                    let _ = conn.execute(
-                        "UPDATE xbox_live_friends
-                         SET friend_gamertag = ?2, gamerscore = ?3, presence_state = ?4,
-                             current_activity = ?5
-                         WHERE friend_xuid = ?1 AND friend_profile_id IS NULL",
-                        params![
-                            input.active_profile_xuid,
-                            input.active_gamertag,
-                            input.active_gamerscore.max(0),
-                            presence,
-                            act,
-                        ],
+                if trust == "paired" {
+                    Self::sync_paired_peer_projections(
+                        conn,
+                        &input,
+                        &presence,
+                        clean_title.as_deref(),
+                        &now,
                     );
                 }
             } else {
@@ -580,10 +778,23 @@ impl XboxLanRepository {
     ) -> Result<(), DomainError> {
         let now = now_utc_rfc3339();
         self.db.with_connection(|conn| {
+            let current_trust: Option<String> = conn
+                .query_row(
+                    "SELECT trust_status FROM xbox_lan_peers WHERE installation_id = ?1",
+                    params![installation_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            if current_trust.as_deref() == Some("paired") {
+                return Err(DomainError::Validation(
+                    "peer LAN ja pareado nao pode ser rebaixado para pendente".to_string(),
+                ));
+            }
             conn.execute(
                 "UPDATE xbox_lan_peers
                  SET trust_status = ?2, pending_pairing_nonce = ?3, updated_at = ?4
-                 WHERE installation_id = ?1",
+                 WHERE installation_id = ?1 AND trust_status != 'paired'",
                 params![installation_id, status.as_db_str(), pending_nonce, now],
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
@@ -665,7 +876,16 @@ impl XboxLanRepository {
             return Ok(false);
         }
         let now = now_utc_rfc3339();
+        let nonce_cutoff = (Utc::now() - ChronoDuration::minutes(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         self.db.with_connection(|conn| {
+            // M2: Lazily prune expired nonces on every check so the table stays bounded
+            // even if UDP discovery (:36092) fails to bind in restricted environments.
+            let _ = conn.execute(
+                "DELETE FROM xbox_lan_sync_nonces WHERE received_at < ?1",
+                params![nonce_cutoff],
+            );
             let inserted = conn
                 .execute(
                     "INSERT OR IGNORE INTO xbox_lan_sync_nonces (peer_installation_id, nonce, received_at)
@@ -856,9 +1076,35 @@ impl XboxLanRepository {
         request_id: &str,
         new_status: &str,
     ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
+        self.respond_remote_friend_request_scoped(None, None, request_id, new_status)
+    }
+
+    /// Profile- and peer-scoped response to a remote friend request (prevents cross-profile
+    /// and cross-peer tampering when caller identity is bound).
+    pub fn respond_remote_friend_request_scoped(
+        &self,
+        expected_local_profile_id: Option<&str>,
+        expected_peer_installation_id: Option<&str>,
+        request_id: &str,
+        new_status: &str,
+    ) -> Result<LanRemoteFriendRequestRecord, DomainError> {
         let req = self
             .get_remote_friend_request(request_id)?
             .ok_or_else(|| DomainError::NotFound(format!("lan friend request {request_id}")))?;
+        if let Some(pid) = expected_local_profile_id {
+            if req.local_profile_id != pid {
+                return Err(DomainError::Validation(
+                    "pedido de amizade LAN pertence a outro perfil local".to_string(),
+                ));
+            }
+        }
+        if let Some(peer_id) = expected_peer_installation_id {
+            if req.peer_installation_id != peer_id {
+                return Err(DomainError::Validation(
+                    "pedido de amizade LAN pertence a outro peer remoto".to_string(),
+                ));
+            }
+        }
         let now = now_utc_rfc3339();
         let peer = self.get_peer(&req.peer_installation_id)?;
         let presence = peer
@@ -880,8 +1126,8 @@ impl XboxLanRepository {
             conn.execute(
                 "UPDATE xbox_lan_remote_friend_requests
                  SET status = ?2, responded_at = ?3, updated_at = ?3
-                 WHERE id = ?1",
-                params![request_id, new_status, now],
+                 WHERE id = ?1 AND local_profile_id = ?4",
+                params![request_id, new_status, now, req.local_profile_id],
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
 
@@ -1037,6 +1283,25 @@ impl XboxLanRepository {
                 .execute(
                     "UPDATE xbox_lan_remote_messages SET is_read = 1 WHERE id = ?1",
                     params![message_id],
+                )
+                .map_err(|e| DomainError::Database(e.to_string()))?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Profile-scoped variant preventing cross-profile tampering on synced LAN messages.
+    pub fn mark_remote_message_read_for_profile(
+        &self,
+        local_profile_id: &str,
+        message_id: &str,
+    ) -> Result<bool, DomainError> {
+        self.db.with_connection(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE xbox_lan_remote_messages
+                     SET is_read = 1
+                     WHERE id = ?1 AND local_profile_id = ?2",
+                    params![message_id, local_profile_id],
                 )
                 .map_err(|e| DomainError::Database(e.to_string()))?;
             Ok(changed > 0)
@@ -1308,6 +1573,36 @@ impl XboxLanRepository {
                  SET status = ?2, responded_at = ?3
                  WHERE id = ?1",
                 params![invite_id, status, now],
+            )
+            .map_err(|e| DomainError::Database(e.to_string()))?;
+            Ok(())
+        })?;
+        self.get_session_invite(invite_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("lan session invite {invite_id}")))
+    }
+
+    /// Profile-scoped variant verifying the session invite belongs to `local_profile_id`.
+    pub fn respond_session_invite_for_profile(
+        &self,
+        local_profile_id: &str,
+        invite_id: &str,
+        status: &str,
+    ) -> Result<LanSessionInviteRecord, DomainError> {
+        let inv = self
+            .get_session_invite(invite_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("lan session invite {invite_id}")))?;
+        if inv.local_profile_id != local_profile_id {
+            return Err(DomainError::Validation(
+                "convite de sessao LAN pertence a outro perfil local".to_string(),
+            ));
+        }
+        let now = now_utc_rfc3339();
+        self.db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE xbox_lan_session_invites
+                 SET status = ?2, responded_at = ?3
+                 WHERE id = ?1 AND local_profile_id = ?4",
+                params![invite_id, status, now, local_profile_id],
             )
             .map_err(|e| DomainError::Database(e.to_string()))?;
             Ok(())

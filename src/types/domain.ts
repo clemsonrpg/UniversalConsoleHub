@@ -1426,3 +1426,259 @@ export interface XboxConnectedEcosystemDto {
   downloads: XboxDownloadRecord[];
   featureMatrix: ConnectedFeatureMatrixItem[];
 }
+
+// ===== Universal Live Cross-PC LAN, Internet Relay & Diagnostics Contracts =====
+
+export type LanTrustStatus =
+  | 'discovered'
+  | 'pairing_pending_in'
+  | 'pairing_pending_out'
+  | 'paired'
+  | 'revoked';
+
+export interface LanInstallationIdentity {
+  installationId: string;
+  displayName: string;
+  identityFingerprint: string;
+  lanEnabled: boolean;
+  lanHttpPort: number;
+  discoveryPort: number;
+  systemLinkPort: number;
+  pairingCode: string;
+  pairingCodeExpiresAt: string;
+  localLanIp: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LanPeerRecord {
+  installationId: string;
+  displayName: string;
+  identityFingerprint: string;
+  lastIp: string;
+  lanHttpPort: number;
+  systemLinkPort: number;
+  activeProfileXuid: string;
+  activeGamertag: string;
+  activeGamerscore: number;
+  presenceState: string;
+  currentTitleIdHex: string | null;
+  currentGameTitle: string;
+  trustStatus: LanTrustStatus;
+  isOnline: boolean;
+  lastSeenAt: string;
+  pairedAt: string | null;
+  revokedAt: string | null;
+  sessionTokenExpiresAt: string | null;
+}
+
+export interface LanRemoteFriendRequestRecord {
+  id: string;
+  direction: string;
+  localProfileId: string;
+  peerInstallationId: string;
+  peerDisplayName: string;
+  remoteXuid: string;
+  remoteGamertag: string;
+  remoteGamerscore: number;
+  message: string;
+  status: string;
+  createdAt: string;
+  respondedAt: string | null;
+  updatedAt: string;
+}
+
+export interface LanRemoteMessageRecord {
+  id: string;
+  localProfileId: string;
+  peerInstallationId: string;
+  direction: string;
+  senderXuid: string;
+  senderGamertag: string;
+  recipientXuid: string;
+  recipientGamertag: string;
+  subject: string;
+  body: string;
+  messageType: string;
+  isRead: boolean;
+  sentAt: string;
+  syncedAt: string;
+}
+
+export interface LanSessionParticipant {
+  installationId: string;
+  xuid: string;
+  gamertag: string;
+  joinedAt: string;
+}
+
+export interface LanSessionRecord {
+  id: string;
+  hostInstallationId: string;
+  hostXuid: string;
+  hostGamertag: string;
+  titleIdHex: string | null;
+  gameTitle: string;
+  sessionMode: string;
+  status: string;
+  maxPlayers: number;
+  joinCode: string;
+  hostLanIp: string;
+  systemLinkPort: number;
+  xnkidHex: string;
+  xnkeyHex: string;
+  qosPayloadHex: string;
+  participants: LanSessionParticipant[];
+  lastHeartbeatAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LanSessionInviteRecord {
+  id: string;
+  sessionId: string;
+  direction: string;
+  localProfileId: string;
+  peerInstallationId: string;
+  senderXuid: string;
+  senderGamertag: string;
+  recipientXuid: string;
+  recipientGamertag: string;
+  titleIdHex: string | null;
+  gameTitle: string;
+  joinCode: string;
+  status: string;
+  createdAt: string;
+  respondedAt: string | null;
+}
+
+export interface SystemLinkPeerEndpoint {
+  installationId: string;
+  displayName: string;
+  lanIp: string;
+  systemLinkPort: number;
+  virtualIpv4: string;
+  macHex: string;
+  activeXuid: string;
+  activeGamertag: string;
+  currentTitleIdHex: string | null;
+  currentGameTitle: string;
+  isOnline: boolean;
+}
+
+export interface XboxLanNetworkOverviewDto {
+  identity: LanInstallationIdentity;
+  lanServerRunning: boolean;
+  discoveryRunning: boolean;
+  peers: LanPeerRecord[];
+  remoteFriendRequests: LanRemoteFriendRequestRecord[];
+  remoteMessages: LanRemoteMessageRecord[];
+  lanSessions: LanSessionRecord[];
+  sessionInvites: LanSessionInviteRecord[];
+  systemLinkPeers: SystemLinkPeerEndpoint[];
+}
+
+export interface PairXboxLanPeerRequest {
+  peerInstallationId?: string | null;
+  peerIp?: string | null;
+  peerPort?: number | null;
+  pairingCode: string;
+}
+
+export type UniversalLiveNetworkScope = 'local_loopback' | 'same_lan' | 'internet_relay';
+
+export type UniversalLiveConnectivityMode = 'auto' | 'lan' | 'internet_relay' | 'local_only';
+
+export interface UniversalLiveNetworkConfig {
+  publicRelayEndpoint: string;
+  publicHubEndpoint: string;
+  connectivityMode: UniversalLiveConnectivityMode;
+}
+
+export interface UdpPortProbeResult {
+  port: number;
+  purpose: string;
+  status: string;
+  detail: string;
+}
+
+export interface RelayProbeResult {
+  testedEndpoint: string | null;
+  reachable: boolean;
+  reflexiveAddr: string | null;
+  localProbeAddr: string | null;
+  portPreserved: boolean | null;
+  rttMs: number | null;
+  echoOk: boolean;
+  natClassification: string;
+  detail: string;
+}
+
+export interface PeerConnectivityProbeResult {
+  installationId: string;
+  displayName: string;
+  endpoint: string;
+  scope: UniversalLiveNetworkScope;
+  healthOk: boolean;
+  healthStatusCode: number | null;
+  healthRttMs: number | null;
+  hmacVerified: boolean;
+  hmacStatusCode: number | null;
+  hmacRttMs: number | null;
+  error: string | null;
+}
+
+export interface FirewallGuidanceItem {
+  severity: string;
+  category: string;
+  title: string;
+  detail: string;
+  commandHint: string | null;
+}
+
+export interface NetworkDiagnosticReport {
+  generatedAt: string;
+  scope: UniversalLiveNetworkScope;
+  connectivityMode: string;
+  localLanIpv4: string;
+  localLanIsLoopback: boolean;
+  configuredPublicRelay: string | null;
+  configuredPublicHub: string | null;
+  effectiveRelayEndpoint: string | null;
+  effectiveRelaySource: string;
+  udpPorts: UdpPortProbeResult[];
+  relayProbe: RelayProbeResult;
+  peerProbes: PeerConnectivityProbeResult[];
+  guidance: FirewallGuidanceItem[];
+  summaryReadyForLan: boolean;
+  summaryReadyForInternet: boolean;
+  officialMicrosoftLive: boolean;
+}
+
+export interface RelayBidirectionalEchoResult {
+  testedEndpoint: string;
+  packetsSent: number;
+  packetsReceived: number;
+  packetLossPercent: number;
+  avgRttMs: number | null;
+  passed: boolean;
+  detail: string;
+}
+
+export interface FieldTestCheck {
+  name: string;
+  scope: UniversalLiveNetworkScope;
+  passed: boolean;
+  latencyMs: number | null;
+  detail: string;
+}
+
+export interface FieldTestReport {
+  generatedAt: string;
+  overallVerdict: string;
+  scope: UniversalLiveNetworkScope;
+  diagnostics: NetworkDiagnosticReport;
+  relayBidirectionalEcho: RelayBidirectionalEchoResult | null;
+  checks: FieldTestCheck[];
+  officialMicrosoftLive: boolean;
+}

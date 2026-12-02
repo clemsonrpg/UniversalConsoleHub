@@ -64,6 +64,10 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), Domai
     if enable_wal {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| DomainError::Database(format!("failed to enable WAL: {e}")))?;
+        conn.pragma_update(None, "journal_size_limit", 67_108_864i64)
+            .map_err(|e| DomainError::Database(format!("failed to set journal_size_limit: {e}")))?;
+        conn.pragma_update(None, "wal_autocheckpoint", 1000i64)
+            .map_err(|e| DomainError::Database(format!("failed to set wal_autocheckpoint: {e}")))?;
     }
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| DomainError::Database(format!("failed to set synchronous=NORMAL: {e}")))?;
@@ -230,24 +234,60 @@ impl DatabaseManager {
 
         // Check future schema compatibility BEFORE enabling WAL so an incompatible
         // future-version database file is never modified on disk.
+        // If read-only pre-open fails because an unclean `-wal` exists without `-shm`
+        // (`SQLITE_READONLY_RECOVERY` / `SQLITE_CANTOPEN`), fall through cleanly to read-write
+        // recovery and still enforce `check_schema_version_compatible` before any migrations.
         if path.is_file() {
-            let ro = Connection::open_with_flags(
+            match Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| {
-                DomainError::Database(format!("failed to open SQLite '{}': {e}", path.display()))
-            })?;
-            let _ = check_schema_version_compatible(&ro)?;
-            drop(ro);
+            ) {
+                Ok(ro) => match check_schema_version_compatible(&ro) {
+                    Ok(_) => {}
+                    Err(err @ DomainError::Validation(_)) => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "SQLite read-only pre-check failed (possible unclean WAL recovery needed); continuing with read-write open"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "SQLite read-only pre-open failed (possible unclean WAL recovery needed); continuing with read-write open"
+                    );
+                }
+            }
         }
 
         let mut conn = Connection::open(path).map_err(|e| {
             DomainError::Database(format!("failed to open SQLite '{}': {e}", path.display()))
         })?;
+        let _ = check_schema_version_compatible(&conn)?;
         configure_connection(&conn, true)?;
         apply_migrations(&mut conn)?;
         seed_defaults(&mut conn)?;
+
+        match conn.query_row("PRAGMA quick_check;", [], |r| r.get::<_, String>(0)) {
+            Ok(quick) if quick == "ok" => {}
+            Ok(quick) => {
+                tracing::error!(
+                    path = %path.display(),
+                    quick_check = %quick,
+                    "SQLite startup PRAGMA quick_check detected integrity anomaly"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "SQLite startup PRAGMA quick_check failed to execute"
+                );
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -573,6 +613,19 @@ impl DatabaseManager {
                     *guard = recovered_conn;
                 }
                 Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for DatabaseManager {
+    fn drop(&mut self) {
+        // Only run a truncate WAL checkpoint when the last handle to a file-backed DB is dropped.
+        if self.db_path.is_some() && Arc::strong_count(&self.conn) == 1 {
+            if let Ok(conn) = self.conn.try_lock() {
+                if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                    tracing::warn!(error = %err, "SQLite shutdown WAL checkpoint skipped");
+                }
             }
         }
     }

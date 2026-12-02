@@ -12,7 +12,9 @@ const MIGRATION_0007: &str = include_str!("sql/0007_xbox_lan_network.sql");
 const MIGRATION_0008: &str = include_str!("sql/0008_phase7_avatar_party_beacons.sql");
 const MIGRATION_0009: &str = include_str!("sql/0009_xbox_achievements_system.sql");
 const MIGRATION_0010: &str = include_str!("sql/0010_xbox_marketplace_phase_c.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+const MIGRATION_0011: &str = include_str!("sql/0011_etapa1_avatar_party_notifications.sql");
+const MIGRATION_0012: &str = include_str!("sql/0012_etapa3_multiplayer_sessions_invites_relay.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 
 fn run_transactional_migration(
     conn: &mut Connection,
@@ -122,6 +124,16 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, DomainError> {
 
     if current_version < 10 {
         run_transactional_migration(conn, 10, "migration 0010", MIGRATION_0010)?;
+        current_version = 10;
+    }
+
+    if current_version < 11 {
+        run_transactional_migration(conn, 11, "migration 0011", MIGRATION_0011)?;
+        current_version = 11;
+    }
+
+    if current_version < 12 {
+        run_transactional_migration(conn, 12, "migration 0012", MIGRATION_0012)?;
     }
 
     conn.query_row("PRAGMA user_version;", [], |row| row.get(0))

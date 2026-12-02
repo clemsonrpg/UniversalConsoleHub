@@ -33,10 +33,32 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
+    "publisher": "Universal Console Hub Contributors",
+    "category": "Game",
+    "copyright": "Copyright (c) Universal Console Hub Contributors",
+    "shortDescription": "Local-first multi-console hub for Windows",
+    "longDescription": "Universal Console Hub unifies authentic local console libraries, player profiles, playtime tracking, gamepad navigation, and achievements on Windows without bundling proprietary firmware, BIOS, keys, ROMs, or third-party emulator binaries.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": [],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "PortugueseBR"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "startMenuFolder": "Universal Console Hub"
+      }
+    }
   }
 }

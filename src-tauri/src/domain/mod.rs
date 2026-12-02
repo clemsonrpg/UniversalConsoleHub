@@ -11,6 +11,7 @@ pub mod trophy;
 pub mod xbox_connected;
 pub mod xbox_lan;
 pub mod xbox_live;
+pub mod xbox_multiplayer;
 
 #[cfg(test)]
 mod tests;

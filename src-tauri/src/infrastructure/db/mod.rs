@@ -10,4 +10,5 @@ pub mod xbox_achievements_repo;
 pub mod xbox_connected_repo;
 pub mod xbox_lan_repo;
 pub mod xbox_live_repo;
+pub mod xbox_multiplayer_repo;
 pub mod xbox_phase7_repo;

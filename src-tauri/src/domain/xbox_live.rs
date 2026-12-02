@@ -264,17 +264,26 @@ impl XboxSessionStatus {
     }
 }
 
-/// Validates an authentic Xbox 360 Gamertag (1–15 ASCII characters, starts with a letter,
-/// letters/digits/single spaces only — matching Xenia's `ProfileManager::IsGamertagValid`).
-pub fn validate_xbox_gamertag(raw: &str) -> Result<String, DomainError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 15 {
+/// Strictly validates an authentic Xbox 360 Gamertag WITHOUT silently trimming leading/trailing
+/// whitespace: 1–15 ASCII characters, starts with an ASCII letter (A-Z), only ASCII alphanumeric
+/// characters and single internal spaces (no leading, trailing, or consecutive spaces).
+pub fn validate_xbox_gamertag_strict(raw: &str) -> Result<String, DomainError> {
+    if raw.is_empty() {
         return Err(DomainError::Validation(
             "Gamertag Xbox 360 deve ter entre 1 e 15 caracteres.".to_string(),
         ));
     }
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
+    if raw.starts_with(char::is_whitespace) || raw.ends_with(char::is_whitespace) {
+        return Err(DomainError::Validation(
+            "Gamertag Xbox 360 não pode começar ou terminar com espaços.".to_string(),
+        ));
+    }
+    if raw.len() > 15 {
+        return Err(DomainError::Validation(
+            "Gamertag Xbox 360 deve ter entre 1 e 15 caracteres.".to_string(),
+        ));
+    }
+    let Some(first) = raw.chars().next() else {
         return Err(DomainError::Validation(
             "Gamertag não pode estar vazia.".to_string(),
         ));
@@ -285,7 +294,7 @@ pub fn validate_xbox_gamertag(raw: &str) -> Result<String, DomainError> {
         ));
     }
     let mut prev_space = false;
-    for ch in trimmed.chars() {
+    for ch in raw.chars() {
         if ch == ' ' {
             if prev_space {
                 return Err(DomainError::Validation(
@@ -301,7 +310,120 @@ pub fn validate_xbox_gamertag(raw: &str) -> Result<String, DomainError> {
             )));
         }
     }
-    Ok(trimmed.to_string())
+    Ok(raw.to_string())
+}
+
+/// Validates an authentic Xbox 360 Gamertag (1–15 ASCII characters, starts with a letter,
+/// letters/digits/single spaces only — matching Xenia's `ProfileManager::IsGamertagValid`).
+pub fn validate_xbox_gamertag(raw: &str) -> Result<String, DomainError> {
+    validate_xbox_gamertag_strict(raw.trim())
+}
+
+/// Encodes raw bytes as standard RFC 4648 Base64 (`+`, `/`, `=` padding).
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let v = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((v >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((v >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((v >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(v & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes standard Base64 with strict padding validation and an upper bound on output bytes.
+pub fn decode_base64_bounded(input: &str, max_output_bytes: usize) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let estimated = (clean.len() / 4) * 3;
+    if estimated > max_output_bytes + 3 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(estimated);
+    let total_chunks = clean.len() / 4;
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+        } else {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return None;
+                }
+            } else {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > max_output_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Encodes raw bytes into uppercase ASCII hexadecimal.
+pub fn encode_hex_upper_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decodes an exact-length ASCII hexadecimal string into raw bytes.
+pub fn decode_hex_exact(hex: &str, expected_bytes: usize) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if trimmed.len() != expected_bytes.checked_mul(2)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_bytes);
+    for pair in trimmed.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(s, 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+/// Converts a stored 2000-char hex `X_AVATAR_METADATA` manifest (1000 bytes) into Base64.
+pub fn avatar_manifest_hex_to_base64(manifest_hex: &str) -> Option<String> {
+    let raw = decode_hex_exact(manifest_hex, 1000)?;
+    Some(encode_base64_standard(&raw))
 }
 
 /// Validates a 64-bit Xbox 360 XUID (16 uppercase hex characters, never all-zero).
@@ -610,6 +732,33 @@ mod tests {
         assert!(validate_xbox_gamertag("TooLongGamertag16").is_err());
         assert!(validate_xbox_gamertag("Double  Space").is_err());
         assert!(validate_xbox_gamertag("Bad_Symbol!").is_err());
+
+        // Strict variant must also reject leading/trailing spaces & non-ASCII
+        assert_eq!(
+            validate_xbox_gamertag_strict("Master Chief 7").unwrap(),
+            "Master Chief 7"
+        );
+        assert!(validate_xbox_gamertag_strict(" Leading").is_err());
+        assert!(validate_xbox_gamertag_strict("Trailing ").is_err());
+        assert!(validate_xbox_gamertag_strict("   ").is_err());
+        assert!(validate_xbox_gamertag_strict("Joaozinho1234567").is_err());
+        assert!(validate_xbox_gamertag_strict("João").is_err());
+    }
+
+    #[test]
+    fn roundtrips_1000_byte_avatar_manifest_base64_and_hex() {
+        let mut raw = vec![0u8; 1000];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let hex = encode_hex_upper_bytes(&raw);
+        assert_eq!(hex.len(), 2000);
+        let b64 = avatar_manifest_hex_to_base64(&hex).expect("hex->b64");
+        assert_eq!(b64.len(), 1336);
+        let decoded = decode_base64_bounded(&b64, 1000).expect("decode b64");
+        assert_eq!(decoded, raw);
+        assert!(decode_base64_bounded("!!!invalid!!!", 1000).is_none());
+        assert!(decode_base64_bounded("QU==QU==", 1000).is_none());
     }
 
     #[test]

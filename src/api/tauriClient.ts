@@ -19,6 +19,7 @@ import type {
   DetailedTrophyRow,
   EmulatorInspectionDto,
   EmulatorRecord,
+  FieldTestReport,
   FirmwareRecordDto,
   GameDetailsDto,
   GamepadActionEvent,
@@ -26,9 +27,13 @@ import type {
   HubBootstrapDto,
   InstalledThemePackage,
   IssuedXboxAuthTokenDto,
+  LanInstallationIdentity,
+  LanPeerRecord,
   LiveRestoreReport,
   MarketplaceItemRecord,
+  NetworkDiagnosticReport,
   NewlyUnlockedTrophy,
+  PairXboxLanPeerRequest,
   PlayerProfile,
   RecordManualXboxAchievementRequest,
   RecordRuntimeVerificationRequest,
@@ -46,6 +51,7 @@ import type {
   SyncTrigger,
   TrophyCenterOverviewDto,
   TrophySyncReport,
+  UniversalLiveNetworkConfig,
   UpdateGameMetadataRequest,
   UpdateProfileRequest,
   UpdateXboxProfileRequest,
@@ -55,6 +61,7 @@ import type {
   XboxConnectedEcosystemDto,
   XboxDownloadRecord,
   XboxFriendRequestRecord,
+  XboxLanNetworkOverviewDto,
   XboxLiveAchievementRecord,
   XboxLiveFriendRecord,
   XboxLiveGroupRecord,
@@ -639,6 +646,256 @@ export class HubApiClient {
 
   installMarketplaceDownload(downloadId: string): Promise<XboxDownloadRecord> {
     return this.transport.invoke('install_marketplace_download', { downloadId });
+  }
+
+  // ===== Universal Live Cross-PC LAN, Internet Relay & Diagnostics IPC =====
+
+  private async invokeWithInjectedFallback<T>(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    fallback: () => T
+  ): Promise<T> {
+    if (this.transport.kind === 'tauri') {
+      return this.transport.invoke<T>(command, args);
+    }
+    try {
+      return await this.transport.invoke<T>(command, args);
+    } catch (err) {
+      const msg = String(err);
+      if (
+        msg.includes('Comando não suportado no transporte de teste') ||
+        msg.includes('Comando Xbox Live não tratado')
+      ) {
+        return fallback();
+      }
+      throw err;
+    }
+  }
+
+  getXboxLanOverview(profileId?: string | null): Promise<XboxLanNetworkOverviewDto> {
+    return this.invokeWithInjectedFallback(
+      'get_xbox_lan_overview',
+      { profileId: profileId ?? null },
+      () => {
+        const now = new Date().toISOString();
+        return {
+          identity: {
+            installationId: 'local-test-installation',
+            displayName: 'Hub Local (Teste UI)',
+            identityFingerprint: '0000000000000000',
+            lanEnabled: true,
+            lanHttpPort: 36091,
+            discoveryPort: 36092,
+            systemLinkPort: 3074,
+            pairingCode: '000000',
+            pairingCodeExpiresAt: now,
+            localLanIp: '127.0.0.1',
+            createdAt: now,
+            updatedAt: now,
+          },
+          lanServerRunning: false,
+          discoveryRunning: false,
+          peers: [],
+          remoteFriendRequests: [],
+          remoteMessages: [],
+          lanSessions: [],
+          sessionInvites: [],
+          systemLinkPeers: [],
+        };
+      }
+    );
+  }
+
+  rotateXboxLanPairingCode(): Promise<LanInstallationIdentity> {
+    return this.invokeWithInjectedFallback('rotate_xbox_lan_pairing_code', undefined, () => {
+      const now = new Date().toISOString();
+      return {
+        installationId: 'local-test-installation',
+        displayName: 'Hub Local (Teste UI)',
+        identityFingerprint: '0000000000000000',
+        lanEnabled: true,
+        lanHttpPort: 36091,
+        discoveryPort: 36092,
+        systemLinkPort: 3074,
+        pairingCode: '482910',
+        pairingCodeExpiresAt: now,
+        localLanIp: '127.0.0.1',
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+  }
+
+  pairXboxLanPeer(request: PairXboxLanPeerRequest): Promise<LanPeerRecord> {
+    return this.invokeWithInjectedFallback(
+      'pair_xbox_lan_peer',
+      {
+        peerInstallationId: request.peerInstallationId ?? null,
+        peerIp: request.peerIp ?? null,
+        peerPort: request.peerPort ?? null,
+        pairingCode: request.pairingCode,
+      },
+      () => {
+        const now = new Date().toISOString();
+        return {
+          installationId: request.peerInstallationId ?? 'peer-test-id',
+          displayName: request.peerIp ?? 'Peer Remoto',
+          identityFingerprint: '1111111111111111',
+          lastIp: request.peerIp ?? '127.0.0.1',
+          lanHttpPort: request.peerPort ?? 36091,
+          systemLinkPort: 3074,
+          activeProfileXuid: 'E030000000000002',
+          activeGamertag: 'RemotePlayer',
+          activeGamerscore: 0,
+          presenceState: 'online',
+          currentTitleIdHex: null,
+          currentGameTitle: '',
+          trustStatus: 'paired',
+          isOnline: true,
+          lastSeenAt: now,
+          pairedAt: now,
+          revokedAt: null,
+          sessionTokenExpiresAt: null,
+        };
+      }
+    );
+  }
+
+  revokeXboxLanPeer(peerInstallationId: string): Promise<LanPeerRecord> {
+    return this.invokeWithInjectedFallback(
+      'revoke_xbox_lan_peer',
+      { peerInstallationId },
+      () => {
+        const now = new Date().toISOString();
+        return {
+          installationId: peerInstallationId,
+          displayName: 'Peer Revogado',
+          identityFingerprint: '1111111111111111',
+          lastIp: '127.0.0.1',
+          lanHttpPort: 36091,
+          systemLinkPort: 3074,
+          activeProfileXuid: '',
+          activeGamertag: '',
+          activeGamerscore: 0,
+          presenceState: 'offline',
+          currentTitleIdHex: null,
+          currentGameTitle: '',
+          trustStatus: 'revoked',
+          isOnline: false,
+          lastSeenAt: now,
+          pairedAt: null,
+          revokedAt: now,
+          sessionTokenExpiresAt: null,
+        };
+      }
+    );
+  }
+
+  reconcileXboxLanPeers(): Promise<number> {
+    return this.invokeWithInjectedFallback('reconcile_xbox_lan_peers', undefined, () => 0);
+  }
+
+  getUniversalLiveNetworkConfig(): Promise<UniversalLiveNetworkConfig> {
+    return this.invokeWithInjectedFallback(
+      'get_universal_live_network_config',
+      undefined,
+      () => ({
+        publicRelayEndpoint: '',
+        publicHubEndpoint: '',
+        connectivityMode: 'auto',
+      })
+    );
+  }
+
+  updateUniversalLiveNetworkConfig(
+    config: UniversalLiveNetworkConfig
+  ): Promise<UniversalLiveNetworkConfig> {
+    return this.invokeWithInjectedFallback(
+      'update_universal_live_network_config',
+      { config },
+      () => ({ ...config })
+    );
+  }
+
+  runUniversalLiveNetworkDiagnostics(): Promise<NetworkDiagnosticReport> {
+    return this.invokeWithInjectedFallback(
+      'run_universal_live_network_diagnostics',
+      undefined,
+      () => ({
+        generatedAt: new Date().toISOString(),
+        scope: 'local_loopback',
+        connectivityMode: 'auto',
+        localLanIpv4: '127.0.0.1',
+        localLanIsLoopback: true,
+        configuredPublicRelay: null,
+        configuredPublicHub: null,
+        effectiveRelayEndpoint: null,
+        effectiveRelaySource: 'unavailable',
+        udpPorts: [],
+        relayProbe: {
+          testedEndpoint: null,
+          reachable: false,
+          reflexiveAddr: null,
+          localProbeAddr: null,
+          portPreserved: null,
+          rttMs: null,
+          echoOk: false,
+          natClassification: 'unreachable',
+          detail: 'Transporte de teste UI (diagnóstico real disponível no runtime Tauri desktop).',
+        },
+        peerProbes: [],
+        guidance: [],
+        summaryReadyForLan: false,
+        summaryReadyForInternet: false,
+        officialMicrosoftLive: false,
+      })
+    );
+  }
+
+  runUniversalLiveNetworkFieldTest(): Promise<FieldTestReport> {
+    return this.invokeWithInjectedFallback(
+      'run_universal_live_network_field_test',
+      undefined,
+      () => {
+        const now = new Date().toISOString();
+        return {
+          generatedAt: now,
+          overallVerdict: 'degraded_action_required',
+          scope: 'local_loopback',
+          diagnostics: {
+            generatedAt: now,
+            scope: 'local_loopback',
+            connectivityMode: 'auto',
+            localLanIpv4: '127.0.0.1',
+            localLanIsLoopback: true,
+            configuredPublicRelay: null,
+            configuredPublicHub: null,
+            effectiveRelayEndpoint: null,
+            effectiveRelaySource: 'unavailable',
+            udpPorts: [],
+            relayProbe: {
+              testedEndpoint: null,
+              reachable: false,
+              reflexiveAddr: null,
+              localProbeAddr: null,
+              portPreserved: null,
+              rttMs: null,
+              echoOk: false,
+              natClassification: 'unreachable',
+              detail: 'Transporte de teste UI (Field Test real disponível no runtime Tauri desktop).',
+            },
+            peerProbes: [],
+            guidance: [],
+            summaryReadyForLan: false,
+            summaryReadyForInternet: false,
+            officialMicrosoftLive: false,
+          },
+          relayBidirectionalEcho: null,
+          checks: [],
+          officialMicrosoftLive: false,
+        };
+      }
+    );
   }
 }
 

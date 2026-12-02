@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -52,7 +55,15 @@ use crate::infrastructure::db::console_env_repo::{GameDetailsDto, UpdateGameMeta
 use crate::infrastructure::db::manager::{BackupInspectionReport, BackupReport, LiveRestoreReport};
 use crate::infrastructure::db::repositories::FirmwareRecordDto;
 use crate::infrastructure::db::trophy_repo::DetailedTrophyRow;
+use crate::infrastructure::system::universal_live_network_diag::{
+    run_network_diagnostics, run_network_field_test, FieldTestReport, NetworkDiagnosticReport,
+};
+use crate::infrastructure::system::universal_live_udp_relay::DEFAULT_UDP_RELAY_PORT;
 use crate::infrastructure::system::windows_gamepad::ConnectedGamepadInfo;
+use crate::infrastructure::system::xbox_lan_network::{
+    load_universal_live_network_config, save_universal_live_network_config,
+    UniversalLiveNetworkConfig,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1349,4 +1360,93 @@ pub fn reconcile_xbox_lan_peers(
     let synced = services.xbox_lan_service().reconcile_all_paired_peers()?;
     let _ = app_handle.emit("xbox-live:updated", true);
     Ok(synced)
+}
+
+// ===== Universal Live Cross-PC / Internet Network Config & Diagnostics IPC =====
+
+fn probe_bound_local_relay_port(local_api_port: u16) -> Option<Option<u16>> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], local_api_port));
+    let timeout = Duration::from_millis(350);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /api/v1/console/status HTTP/1.1\r\nHost: 127.0.0.1:{local_api_port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let _ = stream.take(65_536).read_to_end(&mut raw);
+    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let body = &raw[header_end + 4..];
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let relay = parsed.get("udpRelay")?;
+    let running = relay.get("running").and_then(serde_json::Value::as_bool)?;
+    if !running {
+        return Some(None);
+    }
+    let port = relay
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    Some(port)
+}
+
+fn resolve_active_local_relay_port(local_api_port: Option<u16>) -> Option<u16> {
+    let api_port = local_api_port?;
+    if let Some(detected) = probe_bound_local_relay_port(api_port) {
+        return detected;
+    }
+    std::env::var("UCH_RELAY_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or(Some(DEFAULT_UDP_RELAY_PORT))
+}
+
+#[tauri::command]
+pub fn get_universal_live_network_config(
+    services: State<'_, AppServices>,
+) -> Result<UniversalLiveNetworkConfig, DomainError> {
+    Ok(load_universal_live_network_config(services.repos.db()))
+}
+
+#[tauri::command]
+pub fn update_universal_live_network_config(
+    config: UniversalLiveNetworkConfig,
+    app_handle: AppHandle,
+    services: State<'_, AppServices>,
+) -> Result<UniversalLiveNetworkConfig, DomainError> {
+    let saved = save_universal_live_network_config(services.repos.db(), &config)?;
+    let _ = app_handle.emit("xbox-live:updated", true);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn run_universal_live_network_diagnostics(
+    services: State<'_, AppServices>,
+) -> Result<NetworkDiagnosticReport, DomainError> {
+    let db = services.repos.db().clone();
+    let api_port = services.xbox_connected_service().local_api_port();
+    tokio::task::spawn_blocking(move || {
+        let relay_port = resolve_active_local_relay_port(api_port);
+        run_network_diagnostics(&db, relay_port, None)
+    })
+    .await
+    .map_err(|e| DomainError::Process(format!("falha ao executar diagnostico de rede: {e}")))
+}
+
+#[tauri::command]
+pub async fn run_universal_live_network_field_test(
+    services: State<'_, AppServices>,
+) -> Result<FieldTestReport, DomainError> {
+    let db = services.repos.db().clone();
+    let api_port = services.xbox_connected_service().local_api_port();
+    tokio::task::spawn_blocking(move || {
+        let relay_port = resolve_active_local_relay_port(api_port);
+        run_network_field_test(&db, relay_port, None)
+    })
+    .await
+    .map_err(|e| DomainError::Process(format!("falha ao executar field test de rede: {e}")))
 }

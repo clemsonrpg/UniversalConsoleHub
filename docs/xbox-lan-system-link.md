@@ -6,9 +6,9 @@ Este documento descreve a arquitetura, o protocolo de segurança, o **Universal 
 
 ---
 
-## 1. Arquitetura Multi-Instância (Hub-to-Hub LAN + System Link)
+## 1. Arquitetura Multi-Instância (Hub-to-Hub LAN + XSession Multiplayer + UDP Relay + System Link)
 
-Cada computador executa sua própria instalação independente do **Universal Console Hub**, com banco de dados SQLite próprio (`v7`, `49` tabelas `STRICT`), identidade LAN própria (`installation_id` + MAC `02:36:xx:xx:xx:xx`) e processo próprio do `xenia_canary.exe`. As instâncias **nunca compartilham banco de dados**.
+Cada computador executa sua própria instalação independente do **Universal Console Hub**, com banco de dados SQLite próprio (`v12`, `66` tabelas `STRICT`), identidade LAN própria (`installation_id` + MAC `02:36:xx:xx:xx:xx`), **UDP Relay integrado (`UCHR`, porta padrão `36093`)** e processo próprio do `xenia_canary.exe`. As instâncias **nunca compartilham banco de dados**.
 
 ```
 +----------------------------------------------+         +----------------------------------------------+
@@ -18,13 +18,15 @@ Cada computador executa sua própria instalação independente do **Universal Co
 |    └─ Xenia Guide HUD + uch_live_bridge      |         |    └─ Xenia Guide HUD + uch_live_bridge      |
 |         ├─ HTTP Loopback (Bearer SHA-256)    |         |         ├─ HTTP Loopback (Bearer SHA-256)    |
 |         │    http://127.0.0.1:36090          |         |         │    http://127.0.0.1:36090          |
-|         └─ uch_xnet_lan (58 NetDll_* hooks)  |         |         └─ uch_xnet_lan (58 NetDll_* hooks)  |
-|              ├─ System Link UDP/VDP :3074  <===========+===========> :3074  System Link UDP/VDP       |
-|              └─ UDP QoS Responder   :3174  <===========+===========> :3174  UDP QoS Responder         |
+|         └─ uch_xnet_lan (70+ NetDll_* hooks) |         |         └─ uch_xnet_lan (70+ NetDll_* hooks) |
+|              ├─ VDP/UDP Game Port :1000    <===========+===========> :1000  VDP/UDP Game Port (QNet)  |
+|              ├─ System Link UDP   :3074    <===========+===========> :3074  System Link UDP           |
+|              └─ UDP QoS Responder :3174    <===========+===========> :3174  UDP QoS Responder         |
 |                                              |         |                                              |
-|  Universal Console Hub (Rust / SQLite v7)    |         |  Universal Console Hub (Rust / SQLite v7)    |
+|  Universal Console Hub (Rust / SQLite v12)   |         |  Universal Console Hub (Rust / SQLite v12)   |
 |    ├─ Local Console API  127.0.0.1:36090     |         |    ├─ Local Console API  127.0.0.1:36090     |
 |    ├─ UDP Discovery      239.255.36.92:36092 <=========> 239.255.36.92:36092 UDP Discovery            |
+|    ├─ UDP Relay (UCHR)   0.0.0.0:36093     <===UCHR====> 0.0.0.0:36093       UDP Relay / NAT Fallback |
 |    └─ LAN Peer HTTP API  0.0.0.0:36091     <===HMAC====> 0.0.0.0:36091       LAN Peer HTTP API        |
 +----------------------------------------------+         +----------------------------------------------+
 ```
@@ -125,8 +127,9 @@ Sob o Dashboard Retail 17559 com `lle_xam = "SYS:\\xam.xex"`, os jogos vinculam 
 | Mensagens diretas cross-Hub com toast nativo no Xbox 360 | ✅ Verificado | ✅ Verificado + PNG (`Mensagem LAN de BetaLive360: Guia Online 5.1`) | ⏳ Pronto; depende de 2º PC físico |
 | Presença em tempo real (`playing` / `in_dashboard`) sem sobrescrita | ✅ Verificado | ✅ Verificado (`2x xenia_canary.exe` + Minecraft) | ⏳ Pronto; depende de 2º PC físico |
 | Sessões LAN & Convites no Xbox Guide (Criar / Entrar / Sair / Aceitar) | ✅ Verificado | ✅ Verificado (API + blades nativas) | ⏳ Pronto; depende de 2º PC físico |
-| Camada XNet / System Link UDP/VDP + QoS + 59 hooks `NetDll_*` + telemetria `[UCH-XNet-PKT]` | ✅ Compilado Release D3D12 (`/WX`, 0 warnings) + `/systemlink/telemetry` SQLite | ✅ Verificado ao vivo em `2x xenia_canary.exe`: sondas UDP reais `UCHQ`/`UCHR` (`0.74ms` e `0.76ms` RTT em `:30850`/`:30851`), `[UCH-XNet-PKT]` e `/systemlink/peers` | ⏳ Aguarda validação com 2 PCs físicos + título System Link |
-| Partida multiplayer real System Link entre dois PCs (ex.: Halo 3 / CoD / Gears / Borderlands) | — | ❌ Não executada neste ambiente (somente `Minecraft` XBLA disponível, que usa `XSession*` e não lobby System Link clássico) | ❌ Pendente de 2º PC físico + ISO System Link legal do usuário |
+| Camada XNet / VDP / QoS + `XSession*` (`0xFB`) + Convites (`0xFC/58023`) + UDP Relay `UCHR :36093` | ✅ Compilado Release (`/WX`, 0 warnings) + `xbox_multiplayer_integration.rs` + `universal_live_udp_relay` (`2/2`) | ✅ **VALIDADO AO VIVO em 2× `xenia_canary.exe` + 2× `universal-console-hub.exe` em *Minecraft: Xbox 360 Edition* (`584111F7`)**: `XSessionCreate`, `232B` QoS `GameSessionData`, `XSessionSearchByIDs`, `4/4 QOS_REPLY 1ms`, **`4.016` pacotes VDP porta `1000` sem perda** (`tx=1029 rx=979` ↔ `tx=979 rx=1029`), `joinState=connected` (`2/8`), **ambos os jogadores juntos no mesmo mundo 3D e na lista `"Jogadores no jogo"`** com `FAULTS=0` (`etapa4_minecraft_*.png`) | ⏳ Pronto (portas `1000`, `3074`, `3174`, `36091`, `36092`, `36093`); aguarda teste de campo em 2 PCs físicos |
+| **Call of Duty: Black Ops III (`4156091D`)** | — | ⚠️ Testado ao vivo em 2 instâncias (`bind logical=1000 → os=28676/28677`, `FAULTS=0`): bloqueado na versão base por gate obrigatório de atualização Xbox Live / Compatibility Pack + servidor proprietário Demonware LSP (`etapa4_cod_bo3_mandatory_update_proof.png`) | ❌ Bloqueado na versão base por Demonware LSP / Compatibility Pack |
+| **Call of Duty: BO2 (`415608C3`), MW3 (`415608CB`), BO1 (`41560855`), MW2 (`41560817`)** | ✅ Transporte System Link (portas `1000`/`3074`, QoS, `WSARecv`/`WSASend`, `XNetTsAddrToInAddr` offline limpo) implementado em `uch_xnet_lan` | ⏳ ISOs não disponíveis neste ambiente — System Link preparado; matchmaking ranqueado depende de servidores proprietários Demonware LSP | ⏳ Aguarda validação com ISOs legais do usuário em System Link |
 
 ---
 
@@ -139,6 +142,8 @@ Nos dois computadores na mesma sub-rede (ex.: `192.168.1.x`), libere as seguinte
 |---|---|---|
 | `36091` | TCP | API HTTP Hub-to-Hub LAN autenticada por HMAC-SHA256 |
 | `36092` | UDP | Descoberta automática LAN (`239.255.36.92` multicast + broadcast) |
+| `36093` | UDP | UDP Relay embutido `UCHR` (`UCH_RELAY_PORT`, fallback/NAT traversal) |
+| `1000` | UDP | Tráfego VDP/UDP de jogos QNet / Xbox Live (ex.: *Minecraft 584111F7*, *Call of Duty* VDP) |
 | `3074` | UDP | Tráfego System Link UDP/VDP do Xbox 360 (`--uch_xnet_system_link_port`) |
 | `3174` | UDP | Responder UDP QoS (`sl_port + 100`) |
 
@@ -146,10 +151,10 @@ Nos dois computadores na mesma sub-rede (ex.: `192.168.1.x`), libere as seguinte
 
 ### 5.2 Pareamento Diretamente Dentro do Xbox 360 (Controle)
 1. Inicie o **Universal Console Hub** e abra o **Xbox 360** nos dois PCs.
-2. No PC B, abra o **Xbox Guide** (botão Guide do controle) → **Join Xbox Live** → **Mais Opções** → **LAN & Sessões** → **Rede LAN & Pareamento** e anote o **PIN de 6 dígitos**.
-3. No PC A, abra o mesmo menu **Rede LAN & Pareamento**: o PC B aparecerá listado automaticamente como `[DESCOBERTO]`.
-4. Selecione **Parear Peer**, digite o PIN de 6 dígitos usando o teclado virtual nativo do Xbox 360 (`XamShowKeyboardUI`) e confirme.
-5. Ambos os consoles exibirão **`[PAREADO/ON]`** e começarão a sincronizar presença, pedidos de amizade, mensagens, sessões e convites automaticamente com notificações nativas (`XNotifyQueueUI`).
+2. No PC B, abra o **Xbox Guide** (botão Guide do controle) → **Amigos** → **Rede Local (LAN)** e anote o **PIN de 6 dígitos**.
+3. No PC A, abra o mesmo menu **Rede Local (LAN)**: o PC B aparecerá listado automaticamente como `[DESCOBERTO]`.
+4. Selecione **Parear Peer**, digite o PIN de 6 dígitos usando o teclado virtual nativo do Xbox 360 (`vk.xex` / `XamShowKeyboardUI`) e confirme.
+5. Ambos os consoles exibirão **`[PAREADO/ON]`** e começarão a sincronizar presença, pedidos de amizade, mensagens, avatares 3D (`1000 B`), Parties, sessões `XSession` e convites de jogo automaticamente com notificações nativas (`XNotifyQueueUI`).
 
 ### 5.3 Executando 2 Instâncias Independentes no Mesmo PC (Desenvolvimento / Diagnóstico)
 Use variáveis de ambiente para isolar diretórios de dados e portas sem alterar sua instalação pessoal:
@@ -157,19 +162,35 @@ Use variáveis de ambiente para isolar diretórios de dados e portas sem alterar
 ```powershell
 # Terminal 1 — Instância A
 $env:UCH_DATA_DIR="C:\temp\uch_a"; $env:UCH_HTTP_PORT="36790"; $env:UCH_LAN_PORT="36791"
-$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_SYSTEM_LINK_PORT="30750"; $env:UCH_HUB_NAME="Hub-Alpha"
+$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_RELAY_PORT="36793"; $env:UCH_SYSTEM_LINK_PORT="30750"; $env:UCH_HUB_NAME="Hub-Alpha"
 .\src-tauri\target\release\universal-console-hub.exe
 
 # Terminal 2 — Instância B
 $env:UCH_DATA_DIR="C:\temp\uch_b"; $env:UCH_HTTP_PORT="36890"; $env:UCH_LAN_PORT="36891"
-$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_SYSTEM_LINK_PORT="30751"; $env:UCH_HUB_NAME="Hub-Beta"
+$env:UCH_DISCOVERY_PORT="36792"; $env:UCH_RELAY_PORT="36893"; $env:UCH_SYSTEM_LINK_PORT="30751"; $env:UCH_HUB_NAME="Hub-Beta"
 .\src-tauri\target\release\universal-console-hub.exe
 ```
 
 ---
 
-## 6. Limitações Conhecidas e Transparência Técnica
+## 6. Validação em Campo (2 PCs Físicos — LAN & Internet) e Alternativas de Voz
 
-1. **System Link vs. Xbox Live `XSession*` Matchmaking**: A camada `uch_xnet_lan` cobre XNet, VDP/UDP, broadcast System Link fan-out, NAT virtual e QoS para jogos compatíveis com **System Link** (ex.: *Halo 3*, *Halo: Reach*, *Call of Duty*, *Gears of War*, *Borderlands*, *Left 4 Dead*). Títulos XBLA que dependem exclusivamente de matchmaking Xbox Live (`XSessionCreate` / `XSessionSearch` / `XLive*`, como *Minecraft: Xbox 360 Edition*) não possuem navegador de lobby System Link clássico e continuarão exigindo uma camada dedicada de sessão/matchmaking `XOnline` em fase futura.
-2. **Validação em Dois PCs Físicos**: Todo o stack de rede LAN e System Link foi verificado em testes automatizados reais (2 bancos SQLite + 2 servidores HTTP/UDP reais) e em execução ao vivo de 2 processos `universal-console-hub.exe` + 2 processos `xenia_canary.exe` na mesma máquina; o teste final de partida jogável em **dois PCs físicos distintos** com um título System Link permanece como etapa de validação de campo do usuário.
-3. **Sem WAN / Sem Servidores Microsoft**: O sistema é 100% independente e local/LAN; túneis WAN (VPN/ZeroTier/WireGuard) ou voz VoIP não estão implementados nesta fase.
+### 6.1 Pareamento entre PCs via Interface do Hub ou Script de Diagnóstico
+1. Abra **Universal Xbox Live → Rede & API** nos dois PCs para visualizar seu IP local, revelar/rotacionar o PIN de 6 dígitos (TTL de 10 minutos, proteção contra força bruta `429 Retry-After`), configurar `Public Relay Endpoint` (`host:36093`) / `Public Hub Endpoint` (`https://...`) para jogos pela Internet e executar **Diagnóstico de Rede** ou **Field Test (Relay + HMAC)**.
+2. Para validação automatizada de campo entre dois PCs físicos (sem vazar PINs ou tokens), execute:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uch_field_test_multiplayer.ps1 -PeerHost <IP_OU_HOSTNAME_DO_OUTRO_PC>
+```
+3. Para teste prolongado de estabilidade (10, 30 ou 60 minutos) de *Minecraft* em duas instâncias locais:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uch_minecraft_soak_test.ps1 -DurationMinutes 10
+```
+
+### 6.2 Limitações Conhecidas e Transparência Técnica
+
+1. **Minecraft (`584111F7`) vs. Call of Duty (Demonware LSP)**:
+   - **Minecraft: Xbox 360 Edition (`584111F7`)** usa puramente `XSession*` + `XFriends` + `XNet` QoS (`232 B`) + VDP porta `1000` (sem servidor proprietário de terceiros) e foi **validado ao vivo em 2 instâncias locais por 10 minutos contínuos (`20/20` amostras, `0` falhas, zero memory leak) + convite ao vivo (`XN_LIVE_INVITE_ACCEPTED`)**.
+   - **Call of Duty: Black Ops III (`4156091D`)** no disco retail base não possui mapas `.ff` jogáveis de MP/Zombies (exige Compatibility Packs 1–4 + TU0 fornecidos legalmente pelo usuário) e matchmaking online exige servidores Demonware LSP.
+   - **Call of Duty BO2 (`415608C3`), MW3 (`415608CB`), BO1 (`41560855`) e MW2 (`41560817`)** possuem modo **System Link** com todos os ganchos `XNet`/`XLiveBase` corrigidos (`XNetReplaceKey`, `XNetServerToInAddr`, `XNetGetConnectStatus`, `FillGuestFromAddr` porta `3074`, `XNetQosServiceLookup`, `XTitleServerCreateEnumerator 0x00058039`), aguardando testes ao vivo com ISOs legais do usuário. Matchmaking ranqueado Xbox Live exige Demonware LSP proprietário (fora de escopo).
+2. **Validação em Dois PCs Físicos**: Todo o stack de rede LAN/Internet, `XSession`, `UCHR` Relay (`0x05/0x06` + `AUTH1`), segurança negativa (`10/10`) e soak de 10 min de *Minecraft* foi verificado localmente; o teste final em **dois PCs físicos distintos (LAN e Internet)** permanece como etapa de validação de campo usando `scripts/uch_field_test_multiplayer.ps1`.
+3. **Sem Servidores Microsoft / Alternativas Externas para Chat de Voz**: O sistema é 100% independente (`officialMicrosoftLive: false`). Como o chat de voz nativo XHV/VoIP não é emulado no Xenia (`voiceChatSupported: false`), recomenda-se usar **Discord** ou **Mumble** em paralelo enquanto utiliza a Party nativa do console para presença, avatares 3D e convites de sessão.
