@@ -1,50 +1,71 @@
-# Universal Console Hub 3.0
+# Universal Console Hub (UCH)
 
-**The Authentic Multi-Console Ecosystem for Windows 10/11**
+O **Universal Console Hub (UCH)** é um projeto criado para trazer de volta a experiência de utilizar um console de verdade no PC.
 
-Universal Console Hub é um aplicativo desktop local-first (Tauri 2 + Rust + SQLite + React + TypeScript + Vite) projetado para unificar emulação autêntica de consoles, biblioteca multiplataforma, perfil universal de jogador, estatísticas reais de sessões, ecossistema de controles Windows e central de troféus/conquistas.
+A ideia é ir além de simplesmente abrir jogos em emuladores. O objetivo é construir um ambiente completo inspirado na experiência original do Xbox 360, com dashboard, Xbox Guide, perfis, conquistas, amigos, mensagens, grupos (Party), sessões e multiplayer real.
 
-## Filosofia de Produto
+O projeto utiliza o Xenia como base para executar jogos de Xbox 360 e desenvolve uma estrutura própria de serviços para conectar todas essas funcionalidades, sem utilizar servidores oficiais da Microsoft e sem distribuir arquivos proprietários.
 
-- **Fidelidade máxima aos consoles reais:** O Hub organiza, valida e inicia emuladores reais preservando inicializações, dashboards, sons e menus originais sempre que suportados pela emulação.
-- **Zero dashboards falsas:** O Hub tem sua própria interface desktop de gerenciamento; nunca substitui ou simula o sistema operacional original de um console fingindo ser emulação.
-- **Zero ativos proprietários:** Este repositório não contém nem distribui BIOS, firmware (`PS3UPDAT.PUP`), NAND, MCPX, chaves criptográficas ou jogos protegidos. O usuário fornece seus próprios arquivos obtidos legalmente.
-- **Transparência técnica:** Capacidades de consoles e emuladores são modeladas por funcionalidade independente e distinguem documentação upstream, presença de arquivos, construção de comando e confirmação em tempo de execução.
+## O que já foi desenvolvido
 
-## Stack Tecnológica
+### Experiência Xbox 360 (Retail 17559)
+- Integração com a Dashboard Metro original do Xbox 360 (`dash.xex` fornecida legalmente pelo usuário), incluindo as 8 abas nativas em PT-BR.
+- Abertura e navegação completa pelo Xbox Guide (`hud.xex`) usando o botão Guide do controle.
+- Integração nativa com perfil, Gamertag (`vk.xex`), Avatar 3D, Avatar Editor e Avatar Marketplace.
+- Party nativa com suporte de 2 a 8 avatares 3D, exibição da sessão ativa (`BubbleR`) e convite de grupo para jogos.
+- Leitura e sincronização de conquistas (`.gpd` / XDBF) e histórico de jogos.
 
-- **Desktop & Backend:** Tauri 2 + Rust (`x86_64-pc-windows-msvc`)
-- **Banco de Dados:** SQLite embarcado (`rusqlite` bundled, WAL, `STRICT`, `foreign_keys = ON`, migrations versionadas, backup/restauração via `VACUUM INTO`)
-- **Frontend:** React + TypeScript estrito + Vite + CSS Modular
-- **Testes:** Rust Unit (`cargo test --lib`), Real Backend Integration (`cargo test --test '*'`), Frontend Unit (Vitest), UI E2E (Playwright)
+### Perfis e recursos sociais
+- Sistema próprio de perfis e identidade Xbox (XUID local e online determinístico).
+- Lista de amigos, pedidos de amizade mútuos e bloqueios.
+- Envio e recebimento de mensagens.
+- Status de presença e atividade nos jogos.
+- Notificações nativas (`XNotifyQueueUI`) exibidas dentro da experiência do Xbox 360.
+- Sistema próprio de sessões (`XSession*`), privacidade (`public`, `friends_only`, `invite_only`) e convites ao vivo (`XN_LIVE_INVITE_ACCEPTED`).
 
-## Documentação
+### Rede Universal Live (LAN & Internet)
+O UCH possui uma infraestrutura própria de serviços, 100% independente dos servidores oficiais da Microsoft (`officialMicrosoftLive: false`).
 
-- [Arquitetura](docs/ARCHITECTURE.md) · [ADR-001](docs/adr/0001-clean-architecture-tauri2.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Matriz de Compatibilidade](docs/COMPATIBILITY_MATRIX.md)
-- [Integração de Emuladores](docs/EMULATOR_INTEGRATION.md)
-- [Sistema de Troféus](docs/TROPHY_SYSTEM.md)
-- [Perfil Universal](docs/UNIVERSAL_PROFILE.md)
-- [Arquitetura de Temas](docs/THEME_ARCHITECTURE.md)
-- [Navegação por Controle & Modo TV](docs/GAMEPAD_NAVIGATION.md)
-- [Schema do Banco de Dados](docs/DATABASE_SCHEMA.md)
-- [Universal Live Takeover & LAN/System Link](docs/xbox-lan-system-link.md) · [Matriz Universal Live](docs/UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md) · [ADR-0008](docs/adr/0008-universal-xbox-live-lan-and-system-link.md) · [ADR-0009](docs/adr/0009-guide-online-state-and-system-link-hardening.md) · [ADR-0010](docs/adr/0010-phase6-universal-live-takeover.md) · [ADR-0011](docs/adr/0011-phase7-complete-xbox360-experience.md) · [Patch do Fork Xenia](docs/xenia-fork/README.md)
-- [Integração SystemUpdate 17559](docs/SYSTEMUPDATE_17559_INTEGRATION.md) · [Sistema de Avatares](docs/AVATAR_SYSTEM.md) · [Integração Xbox Guide](docs/XBOX_GUIDE_INTEGRATION.md) · [Roadmap Fase 7](docs/PHASE7_ROADMAP.md) · [Inventário 17559 & Ativos](docs/xbox360-original-assets/SYSTEMUPDATE_INVENTORY.md)
-- [Estratégia de Testes](docs/TESTING.md)
-- [Skills & Workflow](docs/SKILLS_AND_WORKFLOW.md)
-- [Limitações Conhecidas](docs/KNOWN_LIMITATIONS.md)
+Entre os recursos desenvolvidos estão:
+- Conexão segura entre diferentes instalações do UCH em rede local (LAN) ou pela Internet (`IPv4`, `DNS`, `http://` e `https://`).
+- Descoberta automática de outros usuários na rede local (multicast/broadcast UDP `36092`).
+- Pareamento seguro entre computadores por PIN de 6 dígitos (TTL de 10 min, proteção contra força bruta `429 Retry-After`, rotação automática e autenticação HMAC-SHA256).
+- Sincronização de amigos, mensagens, presença, avatares 3D, Parties, sessões e convites.
+- Relay UDP embutido (`UCHR`, porta `36093`) com descoberta reflexiva de NAT (`0x05/0x06`), autenticação opcional `AUTH1` e proteção anti-spoofing/anti-reflexão.
+- Camada de transporte `XNet` / VDP / QoS / System Link no fork do Xenia e diagnóstico automatizado de rede (`Rede & API` + `scripts/uch_field_test_multiplayer.ps1`).
 
-## Status Atual
+### Marketplace e conteúdo
+- Catálogo próprio e manifests EPIX dinâmicos servidos diretamente para a Dashboard 17559.
+- Sistema de download com suporte a pausa, retomada (HTTP Range) e verificação de integridade SHA-256.
+- Instalação não destrutiva de conteúdo STFS e itens de Avatar com confinamento de caminhos.
 
-- **Fase 1 (Project Foundation):** Concluída e auditada (`10` commits preservados em `main`: `d7b059a..00488f8`) — fundação Tauri 2/Rust/React/SQLite (`19` tabelas `STRICT`), contrato de adaptadores, preparação RPCS3 em 4 estágios, Design System "Obsidian Hardware" e telas base.
-- **Fase 2 (Universal Player, Console Environments & Sessions Foundation — Opção A):** Concluída e auditada (`11` commits em `main`: `c5f6660..a85a6f2`) — `Migration 0002` (`22` tabelas `STRICT` + índices aditivos), ambientes independentes por console (`ConsoleEnvironmentPage`), scanner assíncrono com parser binário `PARAM.SFO`, `CoverCache` seguro via `protocol-asset`, `GameDetailsPage`, `StatisticsPage`, recuperação idempotente de sessões órfãs via `last_heartbeat_at` e restauração SQLite ao vivo pela UI com confirmação e rollback automático.
-- **Fase 3 (Perfis Reais de Console + Integração Ao Vivo PS3 via RPCS3 — Opção A):** Concluída e auditada (`12` commits em `main`: `1b221cf..e46719b`) — `Migration 0003` (`24` tabelas `STRICT`: `console_profiles` #23 e `console_local_users` #24), `Ps3ProfileProvider` somente leitura, `ConsoleProfileSyncService` idempotente preservando histórico em `missing_on_disk`, `LiveEmulatorRunner` + `WindowsWindowManager`, `LiveSessionOrchestrator` (sessão única, heartbeat 60s, pós-sync, 7 verificações independentes), 38 comandos IPC e remoção completa do formulário manual da `LibraryPage`. *Nota honesta:* a confirmação runtime final do XMB (`original_dashboard`) e da compatibilidade individual de títulos (`per_game_compatibility`) depende de execução manual com `rpcs3.exe`, firmware `PS3UPDAT.PUP` e jogos PS3 do usuário.
-- **Fase 4 (Central Universal de Troféus integrada às Sessões Reais do PS3 — Opção A):** Concluída e verificada nas 3 camadas automatizadas + auditoria prática no `.exe` standalone (`7` Tasks TDD) — `Migration 0004` (`25` tabelas `STRICT`: `trophy_sets` #25 + `trophies.trophy_set_id`/`is_hidden` + ativação do `EmulatorAchievementProvider` offline), `Rpcs3TrophyReader` estritamente somente leitura (`TROPCONF.SFM`/`TROP.SFM` XML + `TROPUSR.DAT` binário big-endian checado por limites + `ICON0.PNG`/`TROPxxx.PNG`), `TrophySyncService` idempotente (nunca regride desbloqueios, preserva timestamp UTC mais antigo, vincula `console_local_user_id`, cacheia ícones via `CoverCache`, recalcula `completion_percent`), acoplamento automático pós-sessão no `LiveSessionOrchestrator`, 41 comandos IPC + eventos `trophies:synced`/`trophies:unlocked`, e `TrophiesPage` completa (progresso geral/por jogo, Platina/Ouro/Prata/Bronze, filtros, ocultação de spoilers com toggle explícito, raridade honesta `Local / Offline` e linha do tempo cronológica).
-- **Reformulação Visual Completa, Sistema de Temas Extensível & Experiência 100% por Controle (v3.0):** Concluída e verificada — Motor de temas declarativo seguro (backend Rust `ThemePackageService` validando manifesto JSON e magic bytes PNG/JPEG/WebP sem execução de código arbitrário, `assetProtocol` `$APPLOCALDATA/themes/**`, 4 temas nativos com layouts distintos: *Universal Modern*, *Console Classic*, *Minimal* e *XMB Inspired* sem ativos proprietários, prévia ao vivo, personalização por tema e importação/remoção local), navegação completa por controle (monitor XInput não-exclusivo nativo Windows + fallback W3C Gamepad API, hot-plug, glyphs dinâmicos Xbox/PlayStation/Nintendo/Genérico, deadzone radial, anti-repetição, mapeamento configurável, foco espacial 2D, pilha de foco em modais e handoff com pausa/dreno de 350ms integrado ao `LiveSessionOrchestrator`), modos **Desktop ↔ Fullscreen TV (10-foot)** preservando estado e página, 45 comandos IPC, `ThemesPage` dedicada e `SettingsPage` reorganizada em 8 categorias reais.
-- **Fase 5.1 — Primeiro Console Adicional Ao Vivo: Xbox 360 via Xenia Canary (`xenia-canary`):** Concluída e verificada nas 3 camadas automatizadas + build standalone Windows — generalização multi-emulador (`AdapterRegistry::with_default_adapters`, `inspect_emulator` — 47 comandos IPC, `EmulatorsPage` multi-emulador, `ReadinessTracker` e `ConsoleBootCurtain` dinâmicos), `XeniaCanaryAdapter` (detecção portátil `portable.txt` vs `Documents\Xenia`, leitura não destrutiva de `xenia-canary.config.toml`/`xenia.log`, CLI `--fullscreen=true` sem shell e validação opcional `XEX2` para `dash.xex` como `PARTIAL_DASHBOARD`), parser binário seguro `XEX2` + `STFS/GOD/XBLA` (`Xbox360GameDiscovery` com deduplicação `default.xex`, exclusão de `dash.xex`/`.data`/saves e extração de ícones PNG embutidos no `CoverCache`) e `XeniaCanaryProfileProvider` somente leitura (perfis `E000...` sem chaves proprietárias + contagem real de saves).
-- **Fase 5 — Universal Xbox Live LAN Network + System Link Multiplayer:** Concluída na camada de infraestrutura local/LAN e no fork `xenia-guide-hud` (`Migration 0007`, `49` tabelas `STRICT`, descoberta automática UDP `239.255.36.92:36092`, servidor LAN dedicado `0.0.0.0:36091` com pareamento PIN de 6 dígitos + HMAC-SHA256 + tokens expiráveis + anti-replay `409`, sincronização cross-Hub de amigos/mensagens/presença/sessões/convites com toasts nativos `XNotifyQueueUI`, correção de `Join Xbox Live` sem `d000000f`, preservação de presença `playing`, blade nativa `Rede LAN & Pareamento` no Xbox Guide 17559 e camada real XNet + System Link UDP/VDP + QoS com 58 hooks `NetDll_*` em `uch_xnet_lan.{h,cc}`). *Nota honesta:* verificado nas camadas automatizadas e ao vivo com `2x universal-console-hub.exe` + `2x xenia_canary.exe` na mesma máquina; a validação de partida multiplayer System Link entre **dois PCs físicos** exige um segundo computador na LAN e um título com suporte clássico a System Link (veja [docs/xbox-lan-system-link.md](docs/xbox-lan-system-link.md)).
-- **Fase 5.1 — Estado Online Nativo no Xbox Guide 17559 + Endurecimento XNet / System Link:** Concluída e verificada ao vivo ([ADR-0009](docs/adr/0009-guide-online-state-and-system-link-hardening.md)) — fonte única de verdade `XboxLiveConnectionState` (`/api/v1/console/connection-state`) ↔ `UchConnectionState` unificando LLE (`uch_live_bridge`) e HLE (`xam_user.cc`/`xlivebase_app.cc`), XUID online determinístico independente `00090000...`, isolamento estrito de `hud.xex` (`XamUserGetSigninState=2`, `mask=4` Guest preservado como `E_NO_SUCH_USER`, `XLiveBaseLogonGetHR=0x001510F0`, `XamUserIsOnlineEnabled=1`) desbloqueando nativamente **`Friends`**, **`Party`**, **`Messages`**, **`Beacons & Activity`** e **`Chat`** no **Xbox Guide Retail 17559** sem `d000000f`, abertura da blade `Universal Xbox Live - Amigos` diretamente a partir de `Friends`, transição coerente offline (`Join Xbox Live`) ↔ reconexão automática (`Universal Xbox Live reconectado`), correção de 5 bugs reais em `uch_xnet_lan.cc` (`FillGuestFromAddr`, `HleXNetQosLookup`, `NetDll_getsockname`, `WSAWaitForMultipleEvents` + `WSAEnumNetworkEvents`, fan-out dual-instância), telemetria `[UCH-XNet-PKT]` + `/api/v1/console/systemlink/telemetry` e sondas UDP `UCHQ`/`UCHR` QoS verificadas ao vivo em 2 processos Xenia simultâneos (`0.74ms`/`0.76ms` RTT). *Nota honesta:* a validação de partida multiplayer System Link entre **dois PCs físicos** exige um segundo computador na LAN e um título com suporte clássico a System Link (veja [docs/xbox-lan-system-link.md](docs/xbox-lan-system-link.md)).
-- **Fase 6 — Universal Live Takeover (Substituição Integral da Infraestrutura Xbox Live no Xbox 360):** Concluída e verificada ao vivo ([ADR-0010](docs/adr/0010-phase6-universal-live-takeover.md) · [Matriz Honesta Universal Live](docs/UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md)) — substituição integral do backend Xbox Live atrás do **Dashboard Metro Retail 17559 (`dash.xex`)**, do **Xbox Guide 17559 (`hud.xex`)** e dos jogos sem nenhuma interface falsa em React e com **zero conexões à Microsoft**: novo gerador de manifesto EPIX dinâmico (`dashhome.xml` + sub-manifestos) e encoder PNG RFC 1951 Fixed-Huffman LZ77 `< 32 KB` em Rust (`universal_live_epix.rs`) hidratados em tempo real pelo SQLite v7; adaptador completo `NetDll_XHttp*` (18 exports no ABI XDK Xbox 360, `CrackUrlW`, `DoWork` assíncrono) + política de isolamento Microsoft em 3 vias + auditoria `[UCH-NetAudit]` (`/api/v1/console/network-audit`) em `uch_xhttp_bridge.{h,cc}`; redirecionamento `XamQueryLiveHiveW/A`, verificação loopback `XamVerifyXSignerSignature` (zero chaves RSA proprietárias), transições ao vivo `XN_LIVE_CONNECTIONCHANGED`/`XN_LIVE_LINK_STATE_CHANGED`, eliminação visual comprovada dos cards offline nas 6 abas do Metro (`home`, `social`, `games`, `movies & tv`, `apps`, `settings`), reconexão automática após queda do Hub e reflexão ao vivo de amigos/mensagens/sessões LAN pareados diretamente nos tiles do Dashboard Metro 17559. *Nota honesta:* partida System Link jogável em **2 PCs físicos** aguarda validação de campo com 2º PC e título System Link clássico; Voice Chat (XHV/VoIP) e matchmaking `XSession*` completo permanecem fora de escopo.
-- **Fase 7 + Auditoria Visual & Fidelidade Metro NXE (`dash.xex` + `hud.xex` Retail `2.0.17559.0`):** Concluída e verificada ao vivo nas 3 camadas automatizadas + execução real D3D12 ([ADR-0011](docs/adr/0011-phase7-complete-xbox360-experience.md) · [Integração 17559](docs/SYSTEMUPDATE_17559_INTEGRATION.md) · [Sistema de Avatares](docs/AVATAR_SYSTEM.md) · [Integração Xbox Guide](docs/XBOX_GUIDE_INTEGRATION.md) · [Matriz A–H](docs/UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md)) — experiência 100% autêntica em **PT-BR nativo** (`--uch_console_locale=pt-BR`) com todas as **8 abas Metro NXE originais** (`bing` via `Template20HD`+`Dash.Search.xex`, `início`, `social`, `jogos`, `filmes e tv`, `música`, `apps` com `Template19HD` 9 slots, `configurações`), **zero tiles de Universal Live/LAN/Isolamento na Dashboard principal**, capas reais de jogos Xbox 360 do `CoverCache` nos destaques de `início` e `jogos` (com fallback limpo para tiles verdes nativos), fontes suplementares `.xttp` carregadas nativamente (`XamGetLanguageTypefacePatch` + fallback VFS `.xttp1`/`.xttp2` → `.xttp`) restaurando o glifo **`Ⓖ` (`U+E00A`)**, cabeçalho `MiniGamerCardScene` (`👤 N  ✉ M  GS Ⓖ`) e Xbox Guide Retail `hud.xex` (`Amigos N`, `Mensagens M`) alimentados ao vivo pelo SQLite via `XMsgInProcessCall(0xFC, 0x58020/0x58024)` + `XamEnumerate`, toasts 100% naturais de console, blades PT-BR nativos sem branding paralelo (com `Rede Local (LAN)` integrada dentro de `Amigos`), upgrade em RAM de `HubChannel.lub` (sem alterar `dash.xex` em disco), `Migration 0008` (`56` tabelas `STRICT`), leitor XDBF `FFFE07D1.gpd` (`0x63E83FFF`), Grupo/Party até 8 jogadores, Sinalizadores & Feed de Atividades, Bloqueio, Avatar Awards (`0xB0071`), `XSession*` (`0xB0010..15`) e pass-through nativo para `gamerprofile.xex` e `AvatarEditor.xex` (`584D07D1`). *Nota honesta:* `Dash.Search.lex` e `Dash.Social.lex` estão ausentes no USB 17559; a verificação RSA completa do `AvatarAssetPack` em `AvatarEditor.xex` (`XeKeysVerifyRSASignature`) exige `se_17489_hv_kernel.bin` legal do próprio usuário em `emulators/XENIA_GUIDE_HUD/support/`; Chat de Voz XHV/VoIP permanece indisponível no Xenia e a partida System Link entre 2 PCs físicos aguarda validação em campo.
-- **Próximas Etapas:** Validação em campo de System Link em 2 PCs físicos, validação opcional de customização completa no `AvatarEditor.xex` com `se_17489_hv_kernel.bin` local do usuário e consoles adicionais um por vez (PlayStation 2 via PCSX2 Qt, Nintendo Wii via Dolphin, Xbox Original via xemu e PlayStation 4 via shadPS4 Experimental).
+### Segurança e confiabilidade
+- Autenticação Bearer fail-closed na API local do console, proteção anti-CSRF (`Origin`), verificação de ownership em perfis/sessões/convites/Parties e isolamento cross-peer na sincronização LAN.
+- Recuperação automática de banco SQLite WAL após encerramento abrupto, proteção SSRF e suíte dedicada de testes negativos de segurança.
+
+## Testes realizados e transparência técnica
+
+- **Testes automatizados (Unitários + Integração Real)**: `76/76` testes unitários Rust, `44/44` testes frontend Vitest (`tsc --noEmit` com 0 erros), `cargo clippy --all-targets -- -D warnings` com 0 warnings e `93/93` testes reais de integração backend (SQLite `v12` real + servidores HTTP/LAN/HMAC/Relay reais, incluindo `10/10` testes negativos de segurança e recuperação WAL).
+- **Minecraft: Xbox 360 Edition (`584111F7`) ao vivo em 2 instâncias locais**: Validado com 2× `universal-console-hub.exe` + 2× `xenia_canary.exe` pareados simultaneamente, incluindo convite ao vivo (`XN_LIVE_INVITE_ACCEPTED`) e teste prolongado de estabilidade de **10 minutos contínuos** (`20/20` amostras conectadas, `0` falhas e sem vazamento de memória).
+- **Call of Duty**: Correções de System Link/XNet aplicadas para *BO2 / MW3 / BO1 / MW2* (aguardando validação ao vivo com ISOs legais do usuário). *Black Ops III* (`4156091D`) no disco retail sem patch exige Compatibility Packs + TU0 legais do usuário e servidores Demonware LSP para matchmaking online.
+- **2 PCs físicos (LAN e Internet)**: Toda a infraestrutura, UI `Rede & API` e o script `scripts/uch_field_test_multiplayer.ps1` estão prontos; a validação final entre dois computadores físicos distintos permanece como etapa de teste em campo.
+- **Chat de voz (XHV/VoIP)**: Indisponível no Xenia (limitação upstream); recomenda-se utilizar **Discord** ou **Mumble** em paralelo à Party nativa.
+
+## Documentação técnica
+
+- [Arquitetura](docs/ARCHITECTURE.md) · [ADRs](docs/adr/0001-clean-architecture-tauri2.md)
+- [Universal Live LAN, Internet & System Link](docs/xbox-lan-system-link.md)
+- [Matriz Honesta de Compatibilidade Universal Live](docs/UNIVERSAL_LIVE_COMPATIBILITY_MATRIX.md)
+- [Patch do Fork Xenia](docs/xenia-fork/README.md)
+- [Integração SystemUpdate 17559](docs/SYSTEMUPDATE_17559_INTEGRATION.md) · [Avatares](docs/AVATAR_SYSTEM.md) · [Xbox Guide](docs/XBOX_GUIDE_INTEGRATION.md)
+- [Schema do Banco de Dados](docs/DATABASE_SCHEMA.md) · [Testes](docs/TESTING.md) · [Limitações Conhecidas](docs/KNOWN_LIMITATIONS.md)
+
+## Filosofia do projeto
+
+O objetivo do UCH não é substituir a experiência do Xbox 360 por uma interface moderna de PC.
+
+A proposta é preservar a identidade do console: o dashboard original, o Guide, os controles, os perfis e a maneira como os recursos se conectam dentro do próprio ambiente do Xbox.
+
+O Hub funciona como a infraestrutura que torna tudo isso possível, enquanto o Xenia permite executar os jogos.
+
+**A ideia é fazer o PC se comportar cada vez mais como um Xbox 360 completo, e não apenas como um computador rodando jogos de Xbox 360.**
